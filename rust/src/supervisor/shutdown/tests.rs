@@ -68,8 +68,17 @@ fn asked_by(area: &Area, request: Request, writer: ProcessId) -> Request {
 fn done(reason: Reason) -> Reclaim {
     Reclaim { reason, outcome: Outcome::Reclaimed, unsaved_bytes: 0 }
 }
-fn reclaim(area: &Area, request: &Request, target: &Target) -> io::Result<()> {
-    reclaimed(&area.0, request, target.birth, &done(Reason::Saved))
+fn word_of(area: &Area, target: &Target, said: &Reclaim) -> io::Result<()> {
+    reclaimed_by(target.holder, &area.0, target.birth, said)
+}
+fn reclaim(area: &Area, target: &Target) -> io::Result<()> {
+    word_of(area, target, &done(Reason::Saved))
+}
+/// The end of a shutdown, as the next start does it.
+fn cleared(area: &Area, request: &Request) -> bool {
+    let done = clear(&area.0, request).unwrap();
+    sweep(&area.0).unwrap();
+    done
 }
 fn open(area: &Area, request: &Request) -> Vec<Target> {
     standing(&area.0, request).open()
@@ -99,35 +108,39 @@ fn a_shutdown_is_accepted_once_and_before_any_save() {
 /// FR-20: all seats, those too that were started while an older shutdown
 /// was still open. The older one stays as it is.
 #[test]
-fn seats_started_later_are_asked_for_by_a_request_of_their_own() {
+fn an_older_shutdown_does_not_stand_in_for_this_one() {
     let area = Area::new();
-    let old = seats(2);
+    let mut old = seats(3);
+    let mut holder = Process::new();
+    old[2].holder = holder.1;
     let mut writer = Process::new();
     let first = asked_by(&area, accepted(&area, &old), writer.1);
     writer.end();
-    reclaim(&area, &first, &old[0]).unwrap();
-    let holder = Process::new();
-    // One of them on the seat of an old one.
-    let new: Vec<_> = old.iter().map(|t| Target { birth: Uuid::new_v4(), holder: holder.1, ..t.clone() }).collect();
+    reclaim(&area, &old[0]).unwrap();
+    // One of the new ones is on the seat of an old one.
+    let new: Vec<_> = old[..2].iter().map(|t| Target { birth: Uuid::new_v4(), holder: holder.1, ..t.clone() }).collect();
     for target in &new {
         assert!(Watch::new(&area.0, target.birth).poll().unwrap().is_none(), "the old request is not about it");
     }
-    let held: Vec<_> = old[1..].iter().chain(&new).cloned().collect();
-    let asked = accept(&area.0, Uuid::new_v4(), held.clone()).unwrap();
-    let [again, second] = &asked[..] else { panic!("{asked:?}") };
-    assert_eq!((again, &second.targets), (&first, &new));
-    assert_eq!(accept(&area.0, Uuid::new_v4(), held).unwrap().len(), 2);
+    let held: Vec<_> = old[2..].iter().chain(&new).cloned().collect();
+    let second = accepted(&area, &held);
+    assert_eq!(second.targets, held);
+    assert_eq!(accepted(&area, &held), second);
     // Each has its own save, and nobody speaks for the writer before.
     assert!(saved(&area.0, &first, Save::Done).is_err());
-    saved(&area.0, second, Save::Done).unwrap();
-    assert_eq!(standing(&area.0, &first).saved, Word::None);
-    let why = |birth| Watch::new(&area.0, birth).poll().unwrap().map(|(r, reason)| (r.id, reason));
-    assert_eq!(why(old[1].birth), Some((first.id, Reason::WriterGone)));
-    assert_eq!(why(new[0].birth), Some((second.id, Reason::Saved)));
+    saved(&area.0, &second, Save::Failed).unwrap();
+    assert_eq!((standing(&area.0, &first).saved, standing(&area.0, &second).saved), (Word::None, Word::Is(Save::Failed)));
+    let why = |birth| Watch::new(&area.0, birth).poll().unwrap();
+    assert_eq!([why(old[1].birth), why(new[0].birth)], [Some(Reason::WriterGone), Some(Reason::Saved)]);
+    // What is said of a seat is said to both.
+    reclaim(&area, &old[2]).unwrap();
+    holder.end();
+    assert_eq!((open(&area, &first), open(&area, &second)), (old[1..2].to_vec(), new.clone()));
+    gone(&area.0, old[1].birth, "looked").unwrap();
     // Each goes when its own seats are confirmed.
-    reclaim(&area, &first, &old[1]).unwrap();
-    assert!(clear(&area.0, &first).unwrap() && !clear(&area.0, second).unwrap());
-    assert_eq!(requests(&area.0).unwrap(), only(second));
+    assert!(cleared(&area, &first) && !cleared(&area, &second));
+    assert_eq!(requests(&area.0).unwrap(), only(&second));
+    assert!(clear(&area.0, &first).unwrap(), "it is gone, and that is no 'not yet'");
 }
 
 #[test]
@@ -151,6 +164,7 @@ fn a_request_that_cannot_be_written_is_no_request() {
     fs::write(quit(&area.0), "x").unwrap();
     assert!(accept(&area.0, Uuid::new_v4(), seats(1)).is_err());
     assert!(requests(&area.0).is_err() && sweep(&area.0).is_err());
+    assert!(reclaim(&area, &seats(1)[0]).is_err());
     assert!(Watch::new(&area.0, Uuid::new_v4()).poll().is_err());
     assert_eq!(fs::read(quit(&area.0)).unwrap(), b"x");
     // Cut off before the rename: never accepted, and no matter to the next.
@@ -189,14 +203,15 @@ fn what_cannot_be_relied_on_is_neither_a_request_nor_none() {
         let bad = Requests { readable: vec![], unreadable: vec![request.id] };
         assert_eq!(requests(&area.0).unwrap(), bad, "{name}");
         assert!(Watch::new(&area.0, me[0].birth).poll().is_err(), "{name}: not taken for none");
-        assert!(reclaim(&area, &request, &me[0]).is_err(), "{name}");
+        assert!(reclaim(&area, &me[0]).is_err(), "{name}");
         sweep(&area.0).unwrap();
         assert!(file.exists(), "{name}: it stays, for the restore to be held");
+        assert!(clear(&area.0, &request).is_err() && file.exists(), "{name}");
         // It does not keep the user from quitting: the seats are asked for anew.
         let again = accepted(&area, &me);
         assert_eq!(Watch::new(&area.0, me[0].birth).poll().unwrap(), None, "{name}");
         saved(&area.0, &again, Save::Done).unwrap();
-        assert_eq!(Watch::new(&area.0, me[0].birth).poll().unwrap(), Some((again, Reason::Saved)), "{name}");
+        assert_eq!(Watch::new(&area.0, me[0].birth).poll().unwrap(), Some(Reason::Saved), "{name}");
     }
     #[cfg(unix)]
     {
@@ -210,7 +225,7 @@ fn what_cannot_be_relied_on_is_neither_a_request_nor_none() {
         fs::create_dir_all(dir(&area.0, request.id)).unwrap();
         symlink(real.join(REQUEST), dir(&area.0, request.id).join(REQUEST)).unwrap();
         assert_eq!(requests(&area.0).unwrap().unreadable, [request.id]);
-        assert!(reclaim(&area, &request, &me[0]).is_err());
+        assert!(reclaim(&area, &me[0]).is_err());
         let area = Area::new();
         fs::create_dir(quit(&area.0)).unwrap();
         symlink(&real, dir(&area.0, request.id)).unwrap();
@@ -218,7 +233,11 @@ fn what_cannot_be_relied_on_is_neither_a_request_nor_none() {
         assert!(sweep(&area.0).is_err());
         let area = Area::new();
         symlink(quit(&elsewhere.0), quit(&area.0)).unwrap();
-        assert!(requests(&area.0).is_err() && accept(&area.0, Uuid::new_v4(), me).is_err());
+        assert!(requests(&area.0).is_err() && accept(&area.0, Uuid::new_v4(), me.clone()).is_err());
+        let area = Area::new();
+        fs::remove_dir(area.state()).unwrap();
+        symlink(elsewhere.state(), area.state()).unwrap();
+        assert!(requests(&area.0).is_err() && sweep(&area.0).is_err() && accept(&area.0, Uuid::new_v4(), me).is_err());
         assert_eq!(names(&real), [REQUEST]);
     }
 }
@@ -246,8 +265,14 @@ fn a_field_more_is_read_past() {
             "targets": [{ "seat": "00000000", "birth": me[0].birth.to_string(), "holder": { "pid": holder.pid, "created": holder.created } }],
         })
     );
-    let words = [Save::Done, Save::Failed, Save::NotKept].map(|s| serde_json::to_value(s).unwrap());
-    assert_eq!(words, ["done", "failed", "not_kept"]);
+    let file = dir(&area.0, request.id).join(SAVED);
+    for (how, said) in [(Save::Done, "done"), (Save::Failed, "failed"), (Save::NotKept, "not_kept")] {
+        asked_by(&area, request.clone(), request.writer);
+        saved(&area.0, &request, how).unwrap();
+        assert_eq!(load::<serde_json::Value>(&file).unwrap(), Some(serde_json::json!({ "how": said })));
+        save(&file, &serde_json::json!({ "how": said, "tabs": 3 })).unwrap();
+        assert_eq!(standing(&area.0, &request).saved, Word::Is(how));
+    }
 }
 
 #[test]
@@ -260,7 +285,7 @@ fn the_watch_goes_by_the_save_the_writers_end_or_the_grace() {
     let ask = |watch: &mut Watch, from: u64, to: u64| {
         let mut last = None;
         for at in from..=to {
-            last = watch.poll_at(start + Duration::from_secs(at)).unwrap().map(|(_, reason)| (at, reason));
+            last = watch.poll_at(start + Duration::from_secs(at)).unwrap().map(|reason| (at, reason));
             if last.is_some() {
                 break;
             }
@@ -316,7 +341,7 @@ fn the_seats_end_whenever_the_writer_is_lost() {
         let mut left = &targets[..];
         if lost_after == "some seats" {
             saved(&area.0, &request, Save::Done).unwrap();
-            reclaim(&area, &request, &targets[0]).unwrap();
+            reclaim(&area, &targets[0]).unwrap();
             left = &targets[1..];
         }
         request = asked_by(&area, request, writer.1);
@@ -324,15 +349,15 @@ fn the_seats_end_whenever_the_writer_is_lost() {
         assert_eq!(watches.iter_mut().all(|w| w.poll().unwrap().is_none()), lost_after == "request", "{lost_after}");
         writer.end();
         for (target, watch) in left.iter().zip(&mut watches) {
-            let (seen, reason) = watch.poll().unwrap().expect(lost_after);
-            assert_eq!((&seen, reason), (&request, if lost_after == "some seats" { Reason::Saved } else { Reason::WriterGone }));
-            reclaimed(&area.0, &seen, target.birth, &done(reason)).unwrap();
+            let reason = watch.poll().unwrap().expect(lost_after);
+            assert_eq!(reason, if lost_after == "some seats" { Reason::Saved } else { Reason::WriterGone });
+            word_of(&area, target, &done(reason)).unwrap();
         }
         // The next start tells the save from the seats.
         let now = standing(&area.0, &request);
         assert_eq!(now.saved, if lost_after == "some seats" { Word::Is(Save::Done) } else { Word::None });
         assert_eq!((now.open(), now.left), (vec![], Word::None));
-        assert!(clear(&area.0, &request).unwrap());
+        assert!(cleared(&area, &request));
         assert!(!area.state().exists());
     }
 }
@@ -347,12 +372,14 @@ fn the_request_stays_until_every_seat_is_confirmed() {
     let request = accepted(&area, &targets);
     saved(&area.0, &request, Save::Failed).unwrap();
     let failed = Reclaim { outcome: Outcome::Unconfirmed("a child is left".into()), unsaved_bytes: 7, ..done(Reason::Saved) };
-    reclaim(&area, &request, &targets[0]).unwrap();
-    reclaim(&area, &request, &targets[1]).unwrap();
-    reclaimed(&area.0, &request, targets[2].birth, &failed).unwrap();
+    reclaim(&area, &targets[0]).unwrap();
+    reclaim(&area, &targets[1]).unwrap();
+    word_of(&area, &targets[2], &failed).unwrap();
     fs::write(dir(&area.0, request.id).join(targets[5].birth.to_string()), "{").unwrap();
-    gone(&area.0, &request, targets[6].birth, "after a restart of the system").unwrap();
-    assert!(gone(&area.0, &request, targets[3].birth, "x").is_err(), "its holder is there");
+    gone(&area.0, targets[6].birth, "after a restart of the system").unwrap();
+    assert!(gone(&area.0, targets[3].birth, "x").is_err(), "its holder is there");
+    assert!(gone(&area.0, targets[4].birth, "").is_err(), "no evidence");
+    assert!(reclaimed(&area.0, targets[4].birth, &done(Reason::Saved)).is_err(), "this is not its holder");
     let kinds: Vec<_> = standing(&area.0, &request).seats.into_iter().map(|(_, seat)| seat).collect();
     let said = done(Reason::Saved);
     let seen = Gone { by: ProcessId::current(), evidence: "after a restart of the system".into() };
@@ -372,14 +399,14 @@ fn the_request_stays_until_every_seat_is_confirmed() {
         assert!(!clear(&area.0, &request).unwrap());
         assert_eq!(requests(&area.0).unwrap(), only(&request));
         if by_holder {
-            reclaim(&area, &request, &targets[target]).unwrap();
+            reclaim(&area, &targets[target]).unwrap();
         } else {
-            gone(&area.0, &request, targets[target].birth, "looked").unwrap();
+            gone(&area.0, targets[target].birth, "looked").unwrap();
         }
     }
     // What the save came to is lost, and is no reason to stay for good.
     fs::write(dir(&area.0, request.id).join(SAVED), "{").unwrap();
-    assert!(clear(&area.0, &request).unwrap());
+    assert!(cleared(&area, &request));
     assert!(!area.state().exists());
 }
 
@@ -387,14 +414,18 @@ fn the_request_stays_until_every_seat_is_confirmed() {
 fn the_wait_ends_with_the_last_seat() {
     assert_eq!(RECLAIM_WAIT, Duration::from_secs(15), "the owner's decision of 2026-12-24");
     let area = Area::new();
-    let targets = seats(2);
+    let mut holder = Process::new();
+    let mut targets = seats(2);
+    targets.iter_mut().for_each(|t| t.holder = holder.1);
     let request = accepted(&area, &targets);
-    let (path, asked) = (area.0.clone(), request.clone());
+    let (path, asked) = (Area(area.0.clone()), request.clone());
     let holders = std::thread::spawn(move || {
         for target in &asked.targets {
             std::thread::sleep(Duration::from_millis(80));
-            reclaimed(&path, &asked, target.birth, &done(Reason::Saved)).unwrap();
+            reclaim(&path, target).unwrap();
         }
+        holder.end();
+        std::mem::forget(path); // (not this one's to remove)
     });
     let started = Instant::now();
     let (now, recorded) = wait(&area.0, std::slice::from_ref(&request), RECLAIM_WAIT);
@@ -407,10 +438,17 @@ fn the_wait_ends_with_the_last_seat() {
     fs::create_dir_all(dir(&area.0, request.id).join(LEFT).join("x")).unwrap();
     let (now, recorded) = wait(&area.0, std::slice::from_ref(&request), Duration::ZERO);
     assert!(now[0].open().is_empty() && recorded.is_err());
-    // An earlier writer's request gets no word of this one.
+    // A holder that is gone and has said nothing will say nothing.
     let area = Area::new();
-    let request = asked_by(&area, accepted(&area, &targets), ended());
-    assert!(wait(&area.0, &[request.clone()], Duration::ZERO).1.is_ok());
+    let request = accepted(&area, &seats(1));
+    let started = Instant::now();
+    let (now, _) = wait(&area.0, std::slice::from_ref(&request), RECLAIM_WAIT);
+    assert_eq!((&now[0].seats[0].1, now[0].open().len()), (&Seat::Lost, 1));
+    assert!(started.elapsed() < RECLAIM_WAIT / 2);
+    // An earlier writer's request gets no word of this one.
+    let request = asked_by(&area, request, ended());
+    fs::remove_file(dir(&area.0, request.id).join(LEFT)).unwrap();
+    assert!(wait(&area.0, std::slice::from_ref(&request), Duration::ZERO).1.is_err());
     assert_eq!(standing(&area.0, &request).left, Word::None);
 }
 
@@ -422,7 +460,7 @@ fn a_cleared_request_has_no_effect_on_later_starts() {
     let request = accepted(&area, &targets);
     saved(&area.0, &request, Save::Done).unwrap();
     for target in &targets {
-        reclaim(&area, &request, target).unwrap();
+        reclaim(&area, target).unwrap();
     }
     // Cut off right after the request was removed.
     fs::remove_file(dir(&area.0, request.id).join(REQUEST)).unwrap();
@@ -430,21 +468,42 @@ fn a_cleared_request_has_no_effect_on_later_starts() {
     assert_eq!(requests(&area.0).unwrap(), Requests::default());
     assert!(Watch::new(&area.0, targets[0].birth).poll().unwrap().is_none());
     // A late word brings nothing back.
-    assert!(reclaim(&area, &request, &targets[0]).is_err());
+    assert!(reclaim(&area, &targets[0]).is_err());
     assert!(saved(&area.0, &request, Save::Done).is_err());
-    assert!(gone(&area.0, &request, targets[0].birth, "x").is_err());
+    assert!(gone(&area.0, targets[0].birth, "x").is_err());
     // The next shutdown starts from nothing: no save, no seat done.
     let again = accepted(&area, &targets);
     let now = standing(&area.0, &again);
     assert_eq!((now.saved.clone(), now.open()), (Word::None, targets.clone()));
-    assert!(reclaim(&area, &request, &targets[0]).is_err(), "about the old request");
-    assert_eq!(open(&area, &again), targets);
-    let stranger = Uuid::new_v4();
-    assert!(reclaimed(&area.0, &again, stranger, &done(Reason::Saved)).is_err());
-    assert!(gone(&area.0, &again, stranger, "x").is_err());
+        assert_eq!(open(&area, &again), targets);
+    let stranger = Target { birth: Uuid::new_v4(), ..targets[0].clone() };
+    assert!(reclaim(&area, &stranger).is_err() && gone(&area.0, stranger.birth, "x").is_err());
     assert_eq!(area.files(&again), [REQUEST]);
     sweep(&area.0).unwrap();
     assert_eq!(names(&quit(&area.0)), [again.id.to_string()]);
+}
+
+/// Ctrl+C and the tray's Quit at once, while the start is still clearing up.
+#[test]
+fn quitting_and_clearing_up_do_not_get_in_each_others_way() {
+    let area = Area::new();
+    let targets = seats(2);
+    // (The state is there as long as a seat is held.)
+    fs::create_dir(area.state().join("seat")).unwrap();
+    let over = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                sweep(&area.0).unwrap();
+            }
+        });
+        let both: Vec<_> = (0..2).map(|_| s.spawn(|| (0..40).map(|_| accept(&area.0, Uuid::new_v4(), targets.clone()).map_err(|e| e.to_string())).collect::<Vec<_>>())).collect();
+        let answers: Vec<_> = both.into_iter().flat_map(|t| t.join().unwrap()).collect();
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        let first = answers[0].as_ref().unwrap();
+        assert!(answers.iter().all(|a| a.as_ref() == Ok(first)), "one request for all of them");
+        assert_eq!(requests(&area.0).unwrap(), only(&first[0]));
+    });
 }
 
 /// Cut off while it is taken away: never a request whose results are gone,
@@ -455,11 +514,11 @@ fn the_request_is_the_first_to_go() {
     let area = Area::new();
     let targets = seats(1);
     let request = accepted(&area, &targets);
-    reclaim(&area, &request, &targets[0]).unwrap();
+    reclaim(&area, &targets[0]).unwrap();
     // (What stops the rest here stands in for the crash.)
     let stop = quit(&area.0).join(Uuid::nil().to_string());
     std::os::unix::fs::symlink(&area.0, &stop).unwrap();
-    assert!(clear(&area.0, &request).is_err());
+    assert!(clear(&area.0, &request).unwrap() && sweep(&area.0).is_err());
     assert_eq!(area.files(&request), [targets[0].birth.to_string()]);
     fs::remove_file(stop).unwrap();
     sweep(&area.0).unwrap();
@@ -476,8 +535,8 @@ fn what_is_not_known_is_never_removed() {
     let own = dir(&area.0, request.id);
     fs::write(own.join("notes.txt"), "mine").unwrap();
     fs::create_dir(own.join(SAVED)).unwrap();
-    reclaim(&area, &request, &targets[0]).unwrap();
-    assert!(clear(&area.0, &request).unwrap());
+    reclaim(&area, &targets[0]).unwrap();
+    assert!(cleared(&area, &request));
     assert_eq!(names(&own), ["notes.txt", SAVED]);
     assert_eq!(names(&quit(&area.0)).len(), 2);
     assert_eq!(requests(&area.0).unwrap(), Requests::default());
@@ -492,14 +551,14 @@ fn the_restore_is_held_as_long_as_the_request_is_there() {
     let other = area.state().join("seat");
     fs::create_dir(&other).unwrap();
     let request = accepted(&area, &targets);
-    reclaim(&area, &request, &targets[0]).unwrap();
+    reclaim(&area, &targets[0]).unwrap();
     assert!(super::super::check(&area.0).is_err());
-    assert!(clear(&area.0, &request).unwrap());
+    assert!(cleared(&area, &request));
     assert_eq!(names(&area.state()), ["seat"]);
     assert!(super::super::check(&area.0).is_err());
     fs::remove_dir(other).unwrap();
     let request = accepted(&area, &targets);
-    reclaim(&area, &request, &targets[0]).unwrap();
-    assert!(clear(&area.0, &request).unwrap());
+    reclaim(&area, &targets[0]).unwrap();
+    assert!(cleared(&area, &request));
     assert!(super::super::check(&area.0).is_ok());
 }

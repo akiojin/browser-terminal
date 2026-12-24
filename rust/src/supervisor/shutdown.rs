@@ -12,8 +12,9 @@
 //! | `<birth>.gone` | any later writer | it saw for itself that all of the seat is gone |
 //! | `left` | the writer that asked, before it exits | what it could not confirm in its time |
 //!
-//! Seats that were started while an older request was still open are asked
-//! for by a request of their own; the older one stays as it is.
+//! A writer never touches the request of one before it. Where that is still
+//! open, it asks for all that is held once more, itself, and has its own
+//! results. What is said of a seat is said to every request that names it.
 //!
 //! A request goes when all of it is confirmed, and its `request` file goes
 //! first: from then on nothing is asked of anybody, and what a crash
@@ -21,16 +22,17 @@
 //! `pty-supervisor/`, and a restore is deferred (BT-001 FR-17).
 //!
 //! **The format outlives a version.** A holder reads what a newer host
-//! wrote: `request` and `saved` may gain fields that an old holder can do
-//! without, and nothing else about them may change for as long as a holder
-//! that reads version 1 can be alive.
+//! wrote: `request` (its targets too, but not a [`ProcessId`]) and `saved`
+//! may gain fields that an old holder can do without, and nothing else about
+//! them may change for as long as a holder that reads version 1 can be alive.
 use crate::update::{journal::write_atomically, process::ProcessId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 use uuid::Uuid;
@@ -105,6 +107,11 @@ pub enum Save {
     NotKept,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    how: Save,
+}
+
 /// Why a holder went ahead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,7 +166,7 @@ pub enum Seat {
     Gone(Gone),
     /// The holder says it is done, and its process is still there.
     Ending(Reclaim),
-    /// The holder could not confirm it.
+    /// The holder could not confirm it. It may yet.
     Failed(Reclaim),
     /// No word of it, and its holder is (still) there.
     Silent,
@@ -170,6 +177,10 @@ pub enum Seat {
 impl Seat {
     pub fn confirmed(&self) -> bool {
         matches!(self, Seat::Reclaimed(_) | Seat::Gone(_))
+    }
+    /// Whether time alone can still change it.
+    fn moving(&self) -> bool {
+        !self.confirmed() && *self != Seat::Lost
     }
 }
 
@@ -238,7 +249,29 @@ fn word<T: DeserializeOwned>(path: &Path) -> Word<T> {
 }
 
 fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    write_atomically(path, &serde_json::to_vec(value)?)
+    let bytes = serde_json::to_vec(value)?;
+    patiently(|| write_atomically(path, &bytes))
+}
+
+/// Windows refuses to replace or remove a file for as long as somebody has
+/// it open: the other side that is looking, a virus scanner.
+fn patiently(mut act: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let mut tries = if cfg!(windows) { 40 } else { 1 };
+    loop {
+        tries -= 1;
+        match act() {
+            Err(e) if tries > 0 && e.kind() != io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(25)),
+            other => return other,
+        }
+    }
+}
+
+/// What the one data writer does to the requests of its area, it does one
+/// after the other: Ctrl+C and the tray's Quit can come together, and while
+/// the next start is still clearing up.
+fn turn() -> MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Never brings back a request that was cleared.
@@ -262,7 +295,8 @@ fn directory(path: &Path) -> io::Result<bool> {
 /// in `quit/` is not this module's, and is left alone.
 fn ids(area: &Path) -> io::Result<Vec<Uuid>> {
     let mut ids = Vec::new();
-    if directory(&quit(area))? {
+    // (Both looked at: a link in place of either leads somewhere else.)
+    if directory(&area.join(super::STATE))? && directory(&quit(area))? {
         for entry in fs::read_dir(quit(area))? {
             let entry = entry?;
             let id = entry.file_name().to_str().and_then(|name| Uuid::try_parse(name).ok());
@@ -290,11 +324,10 @@ pub fn requests(area: &Path) -> io::Result<Requests> {
 
 /// FR-21 step 1. The caller owns the data writer and has stopped creating
 /// and taking over seats: `targets` is everything that is held. The final
-/// save is no condition. Returned: every request that covers a target, the
-/// caller's new one (its `writer` is this process) included. There is none
-/// for what an earlier one asks for, so asking twice changes nothing; no
-/// target, no request. On `Err` nothing new was accepted: the caller says
-/// so and ends the seats directly.
+/// save is no condition. Returned: this process's requests about them,
+/// normally one. Asking again for the same changes nothing; no target, no
+/// request. On `Err` nothing new was accepted: the caller says so and ends
+/// the seats directly.
 pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<Request>> {
     if targets.is_empty() {
         return Ok(Vec::new());
@@ -307,8 +340,9 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     if !directory(&area.join(super::STATE))? {
         return Err(invalid("no state of any holder"));
     }
+    let _turn = turn();
     let mut asked: Vec<_> = requests(area)?.readable;
-    asked.retain(|r| r.targets.iter().any(|t| targets.contains(t)));
+    asked.retain(|r| r.writer == writer && r.targets.iter().any(|t| targets.contains(t)));
     let new: Vec<_> = targets.into_iter().filter(|t| !asked.iter().any(|r| r.targets.contains(t))).collect();
     if new.is_empty() {
         return Ok(asked);
@@ -343,7 +377,7 @@ fn private(path: &Path) -> io::Result<()> {
 /// `Err` they go on when this process ends: there is nothing to wait for.
 pub fn saved(area: &Path, request: &Request, how: Save) -> io::Result<()> {
     own(request)?;
-    tell(area, SAVED, request, &how)
+    tell(area, SAVED, request, &Saved { how })
 }
 
 /// (What an earlier writer said, or did not get to say, stays so.)
@@ -366,70 +400,85 @@ impl Waited {
     }
 }
 
-/// One holder's watch for a request about its start. Polled for as long as
+/// One holder's watch for requests about its start. Polled for as long as
 /// the holder lives, with or without a writer, about once a second.
 pub struct Watch {
     area: PathBuf,
     birth: Uuid,
-    seen: Option<(Uuid, Waited)>,
+    seen: BTreeMap<Uuid, Waited>,
 }
 
 impl Watch {
     pub fn new(area: &Path, birth: Uuid) -> Self {
-        Self { area: area.to_owned(), birth, seen: None }
+        Self { area: area.to_owned(), birth, seen: BTreeMap::new() }
     }
 
     /// `Some`: the seat is to be reclaimed now, for that reason. `Err`:
     /// cannot be told now. Ask again; nothing ends for it.
-    pub fn poll(&mut self) -> io::Result<Option<(Request, Reason)>> {
+    pub fn poll(&mut self) -> io::Result<Option<Reason>> {
         self.poll_at(Instant::now())
     }
 
-    fn poll_at(&mut self, now: Instant) -> io::Result<Option<(Request, Reason)>> {
+    fn poll_at(&mut self, now: Instant) -> io::Result<Option<Reason>> {
         let found = requests(&self.area)?;
-        let Some(request) = found.readable.into_iter().find(|r| r.target(self.birth).is_some()) else {
-            if found.unreadable.is_empty() {
-                self.seen = None;
-                return Ok(None);
-            }
+        let mine: Vec<_> = found.readable.iter().filter(|r| r.target(self.birth).is_some()).collect();
+        if mine.is_empty() && !found.unreadable.is_empty() {
             return Err(invalid("a request that cannot be read"));
-        };
-        if self.seen.as_ref().is_none_or(|(id, _)| *id != request.id) {
-            self.seen = Some((request.id, Waited::default()));
         }
-        let waited = self.seen.as_mut().map(|(_, w)| w.at(now)).unwrap_or_default();
-        // A word on the save that cannot be read does not keep the seat
-        // alive: the end of the writer or of the grace does as well.
-        let reason = if let Word::Is(_) = word::<Save>(&dir(&self.area, request.id).join(SAVED)) {
-            Reason::Saved
-        } else if !request.writer.is_running() {
-            Reason::WriterGone
-        } else if waited >= SAVE_GRACE {
-            Reason::GraceOver
-        } else {
-            return Ok(None);
-        };
-        Ok(Some((request, reason)))
+        for request in mine {
+            let waited = self.seen.entry(request.id).or_default().at(now);
+            // A word on the save that cannot be read does not keep the seat
+            // alive: the end of the writer or of the grace does as well.
+            if let Word::Is(_) = word::<Saved>(&dir(&self.area, request.id).join(SAVED)) {
+                return Ok(Some(Reason::Saved));
+            } else if !request.writer.is_running() {
+                return Ok(Some(Reason::WriterGone));
+            } else if waited >= SAVE_GRACE {
+                return Ok(Some(Reason::GraceOver));
+            }
+        }
+        Ok(None)
     }
 }
 
-/// The holder's last word on its seat, before it exits.
-pub fn reclaimed(area: &Path, request: &Request, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
-    request.target(birth).ok_or_else(|| invalid("not asked for"))?;
-    tell(area, &birth.to_string(), request, reclaim)
+/// The last word of the holder of `birth`, which this process is, before it
+/// exits. `Err`: it is not (everywhere) on record. Worth trying again for a
+/// while, but nothing to live on for: a writer can see for itself.
+pub fn reclaimed(area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
+    reclaimed_by(ProcessId::current(), area, birth, reclaim)
+}
+
+fn reclaimed_by(me: ProcessId, area: &Path, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
+    tell_all(area, birth, &birth.to_string(), reclaim, |target| {
+        if target.holder == me { Ok(()) } else { Err(invalid("another process holds it")) }
+    })
 }
 
 /// The data writer has seen for itself that the shell and all descendants
 /// of this start are gone (BT-003 FR-86), where the holder could not say so
 /// any more: it was ended with the system, or its disk was full. That the
 /// holder is gone is checked here.
-pub fn gone(area: &Path, request: &Request, birth: Uuid, evidence: &str) -> io::Result<()> {
-    let target = request.target(birth).ok_or_else(|| invalid("not asked for"))?;
-    if target.holder.is_running() {
-        return Err(invalid("its holder is running"));
+pub fn gone(area: &Path, birth: Uuid, evidence: &str) -> io::Result<()> {
+    if evidence.is_empty() {
+        return Err(invalid("no evidence"));
     }
     let what = Gone { by: ProcessId::current(), evidence: evidence.to_owned() };
-    tell(area, &format!("{birth}{GONE}"), request, &what)
+    tell_all(area, birth, &format!("{birth}{GONE}"), &what, |target| {
+        if target.holder.is_running() { Err(invalid("its holder is running")) } else { Ok(()) }
+    })
+}
+
+/// To every request that names this start.
+fn tell_all(area: &Path, birth: Uuid, name: &str, what: &impl Serialize, allowed: impl Fn(&Target) -> io::Result<()>) -> io::Result<()> {
+    let found = requests(area)?;
+    let mut told = Err(invalid("not asked for"));
+    let mut failed = if found.unreadable.is_empty() { Ok(()) } else { Err(invalid("a request that cannot be read")) };
+    for request in &found.readable {
+        let Some(target) = request.target(birth) else { continue };
+        told = Ok(());
+        failed = failed.and(allowed(target).and_then(|_| tell(area, name, request, what)));
+    }
+    told.and(failed)
 }
 
 /// Everything there is to know about a request. What cannot be read is said
@@ -437,6 +486,7 @@ pub fn gone(area: &Path, request: &Request, birth: Uuid, evidence: &str) -> io::
 pub fn standing(area: &Path, request: &Request) -> Standing {
     let at = dir(area, request.id);
     let seat = |target: &Target| {
+        // (Asked first: what one that is gone has said is all it will say.)
         let running = target.holder.is_running();
         let birth = target.birth;
         match (word::<Gone>(&at.join(format!("{birth}{GONE}"))), word::<Reclaim>(&at.join(birth.to_string()))) {
@@ -450,43 +500,51 @@ pub fn standing(area: &Path, request: &Request) -> Standing {
         }
     };
     Standing {
-        saved: word(&at.join(SAVED)),
+        saved: match word::<Saved>(&at.join(SAVED)) {
+            Word::Is(saved) => Word::Is(saved.how),
+            Word::None => Word::None,
+            Word::Unreadable => Word::Unreadable,
+        },
         seats: request.targets.iter().map(|t| (t.clone(), seat(t))).collect(),
         left: word(&at.join(LEFT)),
         request: request.clone(),
     }
 }
 
-/// FR-21 steps 3 and 4: wait for every seat of these requests, at most
-/// `limit`, and record in this writer's own what could not be confirmed by
+/// FR-21 steps 3 and 4: wait for every seat of these requests of this
+/// process, at most `limit`, and record what could not be confirmed by
 /// then. The seats go on ending without the writer. Returned: how each
 /// stands, whatever happened to the record, and what became of that.
 pub fn wait(area: &Path, requests: &[Request], limit: Duration) -> (Vec<Standing>, io::Result<()>) {
-    let mut waited = Waited::default();
+    let deadline = Instant::now() + limit;
     loop {
         let now: Vec<_> = requests.iter().map(|r| standing(area, r)).collect();
-        if waited.at(Instant::now()) < limit && now.iter().any(|s| !s.open().is_empty()) {
+        if Instant::now() < deadline && now.iter().flat_map(|s| &s.seats).any(|(_, seat)| seat.moving()) {
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
         let mut recorded = Ok(());
-        for s in now.iter().filter(|s| own(&s.request).is_ok()) {
+        for s in &now {
             let open: BTreeSet<_> = s.open().iter().map(|t| t.birth.to_string()).collect();
-            recorded = recorded.and(tell(area, LEFT, &s.request, &open));
+            recorded = recorded.and(own(&s.request).and_then(|_| tell(area, LEFT, &s.request, &open)));
         }
         return (now, recorded);
     }
 }
 
-/// Take a request away, if every seat of it is confirmed. `false`: not yet;
-/// it stays, and so does the hold on the restore. Only for the data writer,
-/// after what [`standing`] says has been shown or logged.
+/// Take a request away, if every seat of it is confirmed; [`sweep`] is next.
+/// `false`: not yet; it stays, and so does the hold on the restore. Only for
+/// the data writer, after what [`standing`] says has been shown or logged.
 pub fn clear(area: &Path, request: &Request) -> io::Result<bool> {
-    if !standing(area, request).open().is_empty() {
-        return Ok(false);
+    let _turn = turn();
+    let file = dir(area, request.id).join(REQUEST);
+    match load::<Request>(&file)? {
+        None => return Ok(true),
+        Some(there) if there != *request => return Err(invalid("another request")),
+        Some(_) if !standing(area, request).open().is_empty() => return Ok(false),
+        Some(_) => {}
     }
-    remove(&dir(area, request.id).join(REQUEST), fs::remove_file)?;
-    sweep(area)?;
+    remove(&file, fs::remove_file)?;
     Ok(true)
 }
 
@@ -495,9 +553,12 @@ pub fn clear(area: &Path, request: &Request) -> io::Result<bool> {
 /// nothing else is in them. Only for the data writer, and not while it
 /// creates seats. Never touches a request, or what this module does not know.
 pub fn sweep(area: &Path) -> io::Result<()> {
+    let _turn = turn();
     for id in ids(area)? {
         let own = dir(area, id);
-        if !directory(&own)? || fs::symlink_metadata(own.join(REQUEST)).is_ok() {
+        // (Only where there positively is none.)
+        let none = matches!(fs::symlink_metadata(own.join(REQUEST)), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if !directory(&own)? || !none {
             continue;
         }
         for entry in fs::read_dir(&own)? {
@@ -507,7 +568,7 @@ pub fn sweep(area: &Path) -> io::Result<()> {
             // (`write_atomically` leaves `<name>.tmp.<pid>` when it is cut off.)
             let base = name.split(".tmp.").next().unwrap_or_default();
             let birth = base.strip_suffix(GONE).unwrap_or(base);
-            let known = [REQUEST, SAVED, LEFT].contains(&base) || Uuid::try_parse(birth).is_ok();
+            let known = name != REQUEST && ([REQUEST, SAVED, LEFT].contains(&base) || Uuid::try_parse(birth).is_ok());
             if known && entry.file_type()?.is_file() {
                 remove(&entry.path(), fs::remove_file)?;
             }
@@ -525,18 +586,10 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Windows refuses for as long as somebody has the file open: a holder that
-/// is looking for its request, a virus scanner.
 fn remove(path: &Path, how: fn(PathBuf) -> io::Result<()>) -> io::Result<()> {
-    let mut tries = if cfg!(windows) { 80 } else { 1 };
-    loop {
-        tries -= 1;
-        match how(path.to_owned()) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(25)),
-            Err(e) => return Err(io::Error::new(e.kind(), format!("removing {}: {e}", path.display()))),
-            Ok(()) => return Ok(()),
-        }
+    match patiently(|| how(path.to_owned())) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(io::Error::new(e.kind(), format!("removing {}: {e}", path.display()))),
+        _ => Ok(()),
     }
 }
 
