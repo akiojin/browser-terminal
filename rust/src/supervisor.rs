@@ -185,6 +185,9 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // product a seat before the rollout gates have been met.
 pub mod replay;
 pub mod output;
+// Files and decisions only (BT-005 FR-21). Nothing calls it yet.
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod shutdown;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
