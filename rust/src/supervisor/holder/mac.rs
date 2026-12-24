@@ -8,6 +8,7 @@ use std::os::{
     },
 };
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use std::{
     fs,
@@ -75,7 +76,7 @@ pub fn first_byte(link: &mut Link, waits: Option<Duration>) -> io::Result<Option
     }
 }
 
-/// How often a listener sees to its place in /tmp.
+/// How often a place in /tmp is seen to.
 const LOOKS: Duration = Duration::from_secs(60);
 
 /// It is asked whether somebody is there before it is waited for, and whoever
@@ -88,61 +89,56 @@ fn listen(place: &Path) -> io::Result<(UnixListener, (u64, u64))> {
     Ok((from, (there.dev(), there.ino())))
 }
 
-pub struct Listener {
+struct Place {
     from: UnixListener,
     /// Which socket that is, on disk.
     own: (u64, u64),
-    place: PathBuf,
+    path: PathBuf,
+}
+
+pub struct Listener {
+    place: Place,
     looks: Duration,
+    /// Lends the place out for as long as somebody is served: for the output
+    /// and the keys that is as long as the host is there. The place has to stay
+    /// for the next one.
+    lent: Arc<Mutex<Option<Place>>>,
+}
+fn held(lent: &Mutex<Option<Place>>) -> MutexGuard<'_, Option<Place>> {
+    lent.lock().unwrap_or_else(|e| e.into_inner())
 }
 impl Listener {
     /// Fails if anybody else has the place already.
     pub fn bind(endpoint: Endpoint) -> io::Result<Self> {
-        let place = folder(endpoint);
-        fs::DirBuilder::new().mode(0o700).create(&place)?;
-        let (from, own) = listen(&place)?;
-        Ok(Self {
-            from,
-            own,
-            place,
-            looks: LOOKS,
-        })
+        Self::that_looks(endpoint, LOOKS)
     }
-    /// A holder may run for weeks, and what is not used for some days goes from
-    /// /tmp. Then no host would find it any more, so it shows that it is there,
-    /// and comes back if it is not.
-    fn stay(&mut self) -> io::Result<()> {
-        let socket = self.place.join("socket");
-        let there = fs::symlink_metadata(&socket);
-        if there.is_ok_and(|there| (there.dev(), there.ino()) == self.own) {
-            for path in [&socket, &self.place] {
-                let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
-                // SAFETY: a path with its end; no times: now.
-                unsafe { libc::utimes(path.as_ptr(), std::ptr::null()) };
-            }
-            return Ok(());
-        }
-        match fs::DirBuilder::new().mode(0o700).create(&self.place) {
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                let place = fs::symlink_metadata(&self.place)?;
-                // SAFETY: it has no preconditions.
-                let mine = place.uid() == unsafe { libc::geteuid() };
-                let private = place.is_dir() && place.mode() & 0o077 == 0;
-                require(mine && private, "its place belongs to somebody else")?;
-            }
-            made => made?,
-        }
-        // (Something else that has its name is not in the way for ever.)
-        if fs::symlink_metadata(&socket).is_ok_and(|there| there.file_type().is_socket()) {
-            fs::remove_file(&socket)?;
-        }
-        (self.from, self.own) = listen(&self.place)?;
-        Ok(())
+    fn that_looks(endpoint: Endpoint, looks: Duration) -> io::Result<Self> {
+        let lent = Arc::new(Mutex::new(None::<Place>));
+        let there = Arc::downgrade(&lent);
+        // (It ends when the listener has gone.)
+        std::thread::Builder::new()
+            .name("holder-place".into())
+            .spawn(move || loop {
+                std::thread::sleep(looks);
+                let Some(lent) = there.upgrade() else { return };
+                let mut place = held(&lent);
+                if let Some(place) = place.as_mut() {
+                    let _ = place.stay();
+                }
+            })?;
+        let path = folder(endpoint);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let (from, own) = listen(&path)?;
+        Ok(Self {
+            place: Place { from, own, path },
+            looks,
+            lent,
+        })
     }
     /// Whether somebody comes before it is time to look.
     fn somebody(&self) -> bool {
         let mut poll = libc::pollfd {
-            fd: self.from.as_raw_fd(),
+            fd: self.place.from.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
         };
@@ -154,10 +150,10 @@ impl Listener {
     pub fn serve(mut self, mut session: impl FnMut(&mut Link, u32) -> bool) {
         loop {
             if !self.somebody() {
-                let _ = self.stay();
+                let _ = self.place.stay();
                 continue;
             }
-            let Ok((mut link, _)) = self.from.accept() else {
+            let Ok((mut link, _)) = self.place.from.accept() else {
                 std::thread::sleep(AFTER_FAILURE);
                 continue;
             };
@@ -173,15 +169,61 @@ impl Listener {
                 continue;
             }
             if let Ok(pid) = peer(&link) {
-                if session(&mut link, pid) {
+                *held(&self.lent) = Some(self.place);
+                let over = session(&mut link, pid);
+                let back = held(&self.lent).take();
+                self.place = back.expect("nobody else takes it");
+                if over {
                     return;
                 }
             }
         }
     }
 }
+impl Place {
+    /// A holder may run for weeks, and what is not used for some days goes from
+    /// /tmp. Then no host would find it any more, so it shows that it is there,
+    /// and comes back if it is not.
+    fn stay(&mut self) -> io::Result<()> {
+        let given_up = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+        if given_up.contains(&self.path) {
+            return Ok(());
+        }
+        let socket = self.path.join("socket");
+        let there = fs::symlink_metadata(&socket);
+        if there.is_ok_and(|there| (there.dev(), there.ino()) == self.own) {
+            for path in [&socket, &self.path] {
+                let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+                // SAFETY: a path with its end; no times: now.
+                unsafe { libc::utimes(path.as_ptr(), std::ptr::null()) };
+            }
+            return Ok(());
+        }
+        match fs::DirBuilder::new().mode(0o700).create(&self.path) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let place = fs::symlink_metadata(&self.path)?;
+                // SAFETY: it has no preconditions.
+                let mine = place.uid() == unsafe { libc::geteuid() };
+                let private = place.is_dir() && place.mode() & 0o077 == 0;
+                require(mine && private, "its place belongs to somebody else")?;
+            }
+            made => made?,
+        }
+        // (Something else that has its name is not in the way for ever.)
+        if fs::symlink_metadata(&socket).is_ok_and(|there| there.file_type().is_socket()) {
+            fs::remove_file(&socket)?;
+        }
+        (self.from, self.own) = listen(&self.path)?;
+        Ok(())
+    }
+}
+/// The places that this process has cleared away: nobody makes them again.
+static GIVEN_UP: Mutex<Vec<PathBuf>> = Mutex::new(vec![]);
+
 pub fn cleanup(endpoint: Endpoint) {
     let path = folder(endpoint);
+    let mut given_up = GIVEN_UP.lock().unwrap_or_else(|e| e.into_inner());
+    given_up.push(path.clone());
     let _ = fs::remove_file(path.join("socket"));
     let _ = fs::remove_dir(path);
 }
@@ -189,52 +231,120 @@ pub fn cleanup(endpoint: Endpoint) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
-    /// Something cleans /tmp while a holder is there.
-    #[test]
-    fn a_listener_that_lost_its_place_comes_back() {
-        let endpoint = Endpoint::Seat(uuid::Uuid::new_v4());
-        let mut listener = Listener::bind(endpoint).unwrap();
-        listener.looks = Duration::from_millis(20);
-        let done = std::thread::spawn(move || listener.serve(|_, _| true));
-        let me = std::process::id();
-        let place = folder(endpoint);
-        let there = || UnixStream::connect(place.join("socket")).is_ok();
-        let comes = || {
+    const SOON: Duration = Duration::from_millis(20);
+
+    struct Tried(Endpoint, PathBuf);
+    impl Tried {
+        fn new() -> Self {
+            let endpoint = Endpoint::Seat(uuid::Uuid::new_v4());
+            Self(endpoint, folder(endpoint))
+        }
+        fn listener(&self) -> Listener {
+            Listener::that_looks(self.0, SOON).unwrap()
+        }
+        fn socket(&self) -> PathBuf {
+            self.1.join("socket")
+        }
+        fn answers(&self) -> bool {
+            UnixStream::connect(self.socket()).is_ok()
+        }
+        fn comes(&self) {
             let until = std::time::Instant::now() + Duration::from_secs(10);
-            while !place.join("socket").exists() && std::time::Instant::now() < until {
+            while !self.socket().exists() {
+                assert!(std::time::Instant::now() < until, "it does not come back");
                 std::thread::sleep(Duration::from_millis(5));
             }
-        };
-        // The socket alone, and all of it.
-        fs::remove_file(place.join("socket")).unwrap();
-        assert!(!there());
-        comes();
-        cleanup(endpoint);
-        comes();
-        let mode = fs::metadata(&place).unwrap().mode();
-        assert_eq!(mode & 0o777, 0o700);
-        // It is not taken for old.
-        let old = fs::metadata(&place).unwrap().mtime_nsec();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_ne!(fs::metadata(&place).unwrap().mtime_nsec(), old);
-        connect(endpoint, me).unwrap();
+        }
+        /// Something cleans /tmp: the socket alone, and all of it.
+        fn is_cleaned(&self) {
+            fs::remove_file(self.socket()).unwrap();
+            self.comes();
+            // (It can come back in between.)
+            while fs::remove_dir_all(&self.1).is_err() {}
+            self.comes();
+            assert_eq!(fs::metadata(&self.1).unwrap().mode() & 0o777, 0o700);
+            // Nor is it taken for old.
+            let old = fs::metadata(self.socket()).unwrap().mtime_nsec();
+            std::thread::sleep(SOON * 5);
+            assert_ne!(fs::metadata(self.socket()).unwrap().mtime_nsec(), old);
+        }
+    }
+    impl Drop for Tried {
+        fn drop(&mut self) {
+            cleanup(self.0);
+        }
+    }
+
+    #[test]
+    fn a_listener_that_lost_its_place_comes_back() {
+        let tried = Tried::new();
+        let listener = tried.listener();
+        let done = std::thread::spawn(move || listener.serve(|_, _| true));
+        tried.is_cleaned();
+        connect(tried.0, std::process::id()).unwrap();
         done.join().unwrap();
-        cleanup(endpoint);
+    }
+
+    /// The same while a host is connected for days: the next one finds it.
+    #[test]
+    fn a_place_stays_while_somebody_is_served() {
+        let tried = Tried::new();
+        let listener = tried.listener();
+        let done = std::thread::spawn(move || {
+            let mut served = 0;
+            listener.serve(|link, _| {
+                served += 1;
+                let _ = link.write_all(&[served]);
+                // Until the host goes.
+                let _ = first_byte(link, None);
+                served == 3
+            });
+        });
+        let me = std::process::id();
+        let served = || {
+            let mut host = connect(tried.0, me).unwrap();
+            let n = first_byte(&mut host, Some(Duration::from_secs(10))).unwrap();
+            (host, n)
+        };
+        let (first, n) = served();
+        assert_eq!(n, Some(1));
+        tried.is_cleaned();
+        // One that comes meanwhile waits for its turn, as before.
+        let mut second = connect(tried.0, me).unwrap();
+        let waits = Some(SOON * 5);
+        assert_eq!(first_byte(&mut second, waits).unwrap(), None);
+        drop(first);
+        let waits = Some(Duration::from_secs(10));
+        assert_eq!(first_byte(&mut second, waits).unwrap(), Some(2));
+        tried.is_cleaned();
+        drop(second);
+        let (third, n) = served();
+        assert_eq!(n, Some(3));
+        // Cleared away for good: it does not come back under anybody's hands.
+        cleanup(tried.0);
+        std::thread::sleep(SOON * 5);
+        assert!(!tried.1.exists());
+        drop(third);
+        done.join().unwrap();
+        assert!(!tried.1.exists());
+    }
+
+    #[test]
+    fn a_place_is_taken_back_from_a_socket_and_not_from_somebody_else() {
         // Another socket under its name is not taken for its own.
-        let mut listener = Listener::bind(endpoint).unwrap();
-        fs::remove_file(place.join("socket")).unwrap();
-        drop(UnixListener::bind(place.join("socket")).unwrap());
-        assert!(!there());
-        listener.stay().unwrap();
-        assert!(there());
-        cleanup(endpoint);
+        let tried = Tried::new();
+        let mut listener = tried.listener();
+        fs::remove_file(tried.socket()).unwrap();
+        drop(UnixListener::bind(tried.socket()).unwrap());
+        assert!(!tried.answers());
+        listener.place.stay().unwrap();
+        assert!(tried.answers());
         // Somebody else's place is left alone.
-        let mut listener = Listener::bind(endpoint).unwrap();
-        cleanup(endpoint);
-        fs::DirBuilder::new().mode(0o755).create(&place).unwrap();
-        assert!(listener.stay().is_err());
-        assert!(!place.join("socket").exists());
-        fs::remove_dir(&place).unwrap();
+        fs::remove_dir_all(&tried.1).unwrap();
+        fs::DirBuilder::new().mode(0o755).create(&tried.1).unwrap();
+        assert!(listener.place.stay().is_err());
+        assert!(!tried.socket().exists());
     }
 }

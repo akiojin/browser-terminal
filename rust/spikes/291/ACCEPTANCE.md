@@ -31,25 +31,34 @@ GitHub の検査と、実機の上で機械だけで進む。
 
 - **使うアカウント**は、そのログオンでサインイン済みの Claude Code と Codex。`ANTHROPIC_API_KEY`、`OPENAI_API_KEY` などが環境にあれば、始めずに止まる（キーに課金されるため）。
 - **利用枠を使う。** 量は測っていない。1 回の試験で 10〜20 回のやり取り、12 回で 100〜250 回ほどと見ている。枠を超えると追加料金になる設定なら、費用が出る。**モデル（`BT_ACCEPT_MODEL`）と回数を持ち主に確かめてから始める。** 途中で失敗したら、次の回へ進まずに止まる。
-- **本人の設定は使わない。** Claude Code は `--safe-mode --setting-sources= --strict-mcp-config` で、フック、MCP、CLAUDE.md、プラグイン、設定にある許可を外す。動かせる道具は Bash だけで、聞かずに動くのは頼まれた 1 つのコマンドだけである。Codex は、`notify`、フック、アプリ、メモリー、MCP の各サーバーを `-c` で切る。会社などが管理する設定は、どちらも外れない。
-- **Codex は、作業フォルダーの中ならどのコマンドも聞かずに動かす**（`--ask-for-approval never --sandbox workspace-write`）。書けるのはそのフォルダーと一時フォルダーだけで、ネットワークは使えない。
+- **本人の設定は使わない。** Claude Code は `--safe-mode --setting-sources= --strict-mcp-config` で、フック、MCP、CLAUDE.md、プラグイン、設定にある許可を外す。動かせる道具は Bash だけで、許してあるのは頼まれた 1 つのコマンドだけである（読むだけの一部のコマンドは、Claude Code が自分の判断で聞かずに動かすことがある）。Codex は、**この試験専用の `CODEX_HOME`** で動かし、本人の `~/.codex`（設定、フック、`notify`、MCP、プラグイン、AGENTS.md）を初めから読ませない。その上で同じものを `-c` でも切る。会社などが機械全体に入れた設定は、どちらも外れない。
+- **Codex は、作業フォルダーの中ならどのコマンドも聞かずに動かす**（`--ask-for-approval never --sandbox workspace-write`）。書けるのはそのフォルダーと一時フォルダーだけで（専用の `CODEX_HOME` に、書ける場所を足す設定がないため）、ネットワークは使えない。
 - CLI のセッションの記録とシェルの履歴に、打った行が残る。普段使いの bt には触れない。
 
 #### 始める前に（モデルは呼ばない）
 
-1. 試験専用の空のフォルダーを作り、そこで CLI を開いて、フォルダーを信頼するかの質問に**本人が**答える。Codex の更新の質問も、このとき済ませる。
-2. 何で始めるかを見る。Codex では、切れていない MCP サーバーがあれば失敗する。
+**普段どおりに `claude` や `codex` とだけ打って開かない。** それだけで、本人のフックと MCP サーバーが動く。
+
+1. 試験専用の空のフォルダーを 2 つ作る。CLI が作業する所（`BT_ACCEPT_DIR`）と、Codex の置き場（`CODEX_HOME`）。
+2. 設定する。Claude Code では `CODEX_HOME` は要らない。
 
 ```sh
 cd rust/conformance && npm ci && cd ..
 export BT_ACCEPT_CLI=claude            # 次に codex
 export BT_ACCEPT_MODEL=<確かめたモデル>
-export BT_ACCEPT_DIR=<信頼済みの、試験専用のフォルダー>
+export BT_ACCEPT_DIR=<試験専用の、作業のフォルダー>
 export BT_ACCEPT_OUT=<結果を置くフォルダー>
+export CODEX_HOME=<試験専用の、Codex の置き場>
+```
+
+3. **Codex だけ、本人が**同じ窓で `codex login` を打ってサインインする。普段の `auth.json` を写さない。代わりにサインインもしない。
+4. 何で始めるかを出す。CLI もモデルも始まらない（Codex は `codex mcp list` だけを動かす）。`CODEX_HOME` に試験に要らない物があるときや、切れていない MCP サーバーがあるときは、ここで失敗する。
+
+```sh
 cargo test --locked --features supervisor-lab --test update_e2e what_a_real_cli -- --ignored --nocapture
 ```
 
-3. フックが 1 つも動かないことを、その機械で確かめる（Codex の指定は公開の説明から書いたもので、まだ実物で見ていない）。CLI を上の指定で開き、`/hooks` と `/mcp` を見て閉じる。
+5. `BT_ACCEPT_DIR` に移り、**4 で出た `command` の行をそのまま打って**開く。フォルダーを信頼するかの質問に**本人が**答える。`/hooks` と `/mcp` を見て、何も入っていないことを確かめ、何も頼まずに閉じる。Codex の指定は公開の説明から書いたもので、まだ実物で見ていない。1 つでも入っていれば、始めずに知らせる。
 
 #### 動かす
 
@@ -61,7 +70,13 @@ PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows �
 
 1 回につき `results.jsonl` に、始めた行（コミット、bt と CLI の版、OS のビルド、始めたコマンド）と結果の行、画面の写真 4 枚、文字の記録が残る。**結果の 12 行すべてが `"counts": true, "passed": true`** で、途中で失敗した行も、始めたきりの行もないこと。やり直したときは、その前の分も記録に残す。写真で、列数を変えたあとに同じ行が重なっていないかを人が見る。`BT_ACCEPT_CLI=stand-in`、`BT_ACCEPT_COMMAND`、`BT_ACCEPT_PAGE=0` は試験そのものの確認用で、合格に数えない。
 
-途中で止めたとき（Ctrl+C）は、保持側と CLI が残る。同じ `BT_ACCEPT_OUT` でもう一度始めると、始める前にそれを終わらせる。もう動かさないなら `BT_ACCEPT_CLI=stand-in` で始めればよい。
+途中で止めたとき（Ctrl+C や強制終了）は、保持側と CLI、場合によっては本体と一時フォルダーが残る。同じ `BT_ACCEPT_OUT` でもう一度始めると、始める前にそれを終わらせて片付ける。もう動かさないなら `BT_ACCEPT_CLI=stand-in` で始めればよい。同じ `BT_ACCEPT_OUT` で 2 つ同時には始められない（後の方が断る）。
+
+#### 終わったあとの片付け
+
+1. 続いている物がないこと：`BT_ACCEPT_OUT` に `running` がない。
+2. Codex：同じ窓で**本人が** `codex logout` を打ってから、専用の `CODEX_HOME` のフォルダーを消す。サインインの情報が入っているので、残したり、ほかへ写したりしない。先に `echo $CODEX_HOME`（PowerShell は `$env:CODEX_HOME`）で、普段の `~/.codex` でないことを見る。`codex logout` がほかの所のサインインに影響するかは、公開の説明では分からない。気になるときは、フォルダーを消すだけでよい。
+3. `BT_ACCEPT_DIR` のフォルダーを消す。Claude Code には、そこを信頼した記録と会話の記録が残る。
 
 まだ自動で見ないもの：
 

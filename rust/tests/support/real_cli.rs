@@ -8,6 +8,7 @@
 //! it asks whether that is trusted, so open it there once before.
 //! `BT_ACCEPT_OUT`: where the results and pictures go. `BT_ACCEPT_RUNS`: of each
 //! kind (3). `BT_ACCEPT_WAY`: only `handover` or only `lost`.
+//! For Codex `CODEX_HOME` has to be a folder for this test only, too.
 //! `BT_ACCEPT_PAGE=0`: without a browser, and `BT_ACCEPT_COMMAND`: something
 //! else in place of the CLI. Neither counts.
 //!
@@ -17,6 +18,9 @@ use super::*;
 const KEEP: (&str, &str) = ("BT_DEBUG_KEEP_TERMINALS", "1");
 const AWAY: Duration = Duration::from_secs(30);
 const GONE: Duration = Duration::from_secs(10);
+/// How [`World`] calls its folder and the one of its config.
+const ROOT: &str = "bt 更新 e2e-";
+const CONFIG_DIR: &str = "config dir";
 
 fn setting(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -86,9 +90,58 @@ fn ready_for(cli: &str) {
         return;
     }
     assert!(setting("BT_ACCEPT_DIR").is_some(), "BT_ACCEPT_DIR: a folder that the CLI trusts already");
+    if cli == "codex" {
+        let home = setting("CODEX_HOME").expect("CODEX_HOME: a folder for this test only, so that nothing of your own Codex runs");
+        assert_eq!(not_for_a_test(Path::new(&home)), Vec::<String>::new(), "CODEX_HOME is not for this test only");
+    }
     for key in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"] {
         assert!(setting(key).is_none(), "{key} is set: the runs would be charged to that key");
     }
+}
+
+/// What makes `home` more than a place to be signed in and to trust a folder:
+/// a Codex that starts there would do or read something else besides.
+fn not_for_a_test(home: &Path) -> Vec<String> {
+    let mut found = vec![];
+    let own = std::env::home_dir().map(|own| own.join(".codex"));
+    let real = |path: &Path| fs::canonicalize(path).unwrap_or(path.to_owned());
+    if own.is_some_and(|own| real(&own) == real(home)) {
+        found.push("your own".into());
+    }
+    for name in ["hooks.json", "AGENTS.md", "AGENTS.override.md", "plugins", "prompts", "rules"] {
+        let path = home.join(name);
+        let empty = fs::read_dir(&path).is_ok_and(|mut dir| dir.next().is_none());
+        if path.exists() && !empty {
+            found.push(name.into());
+        }
+    }
+    // (Codex writes there itself which folder is trusted, and what it has
+    // shown already.)
+    let config = fs::read_to_string(home.join("config.toml")).unwrap_or_default();
+    match config.parse::<toml::Table>() {
+        Ok(config) => found.extend(config.keys().filter(|key| !["projects", "notice", "tui"].contains(&key.as_str())).map(|key| format!("config.toml: {key}"))),
+        Err(_) => found.push("config.toml, which cannot be read".into()),
+    }
+    found
+}
+
+#[test]
+fn a_codex_home_with_anything_else_in_it_is_refused() {
+    let home = std::env::temp_dir().join(format!("bt-codex-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&home).unwrap();
+    let none: [&str; 0] = [];
+    assert_eq!(not_for_a_test(&home), none);
+    fs::write(home.join("auth.json"), "{}").unwrap();
+    fs::write(home.join("config.toml"), "[projects.\"/x\"]\ntrust_level = \"trusted\"\n").unwrap();
+    assert_eq!(not_for_a_test(&home), none);
+    fs::write(home.join("config.toml"), "notify = [\"x\"]\n[mcp_servers.a]\ncommand = \"x\"\n").unwrap();
+    fs::write(home.join("hooks.json"), "{}").unwrap();
+    assert_eq!(not_for_a_test(&home), ["hooks.json", "config.toml: mcp_servers", "config.toml: notify"]);
+    fs::write(home.join("config.toml"), "[").unwrap();
+    assert_eq!(not_for_a_test(&home), ["hooks.json", "config.toml, which cannot be read"]);
+    fs::remove_dir_all(&home).unwrap();
+    let own = std::env::home_dir().unwrap().join(".codex");
+    assert!(not_for_a_test(&own).contains(&"your own".to_string()));
 }
 
 /// For the record beside the results (BT-008 AC-9).
@@ -318,18 +371,40 @@ impl Drop for Trial {
     }
 }
 
-/// Names the terminals of a run that is under way: one that is broken off
-/// (Ctrl+C) leaves them, and the next start of this test ends them.
+/// What a run that is under way has started: one that is broken off leaves
+/// that, and the next start of this test ends it.
+fn note_what_runs(note: &Path, world: &World, host: Option<ProcessId>) {
+    let host = host.into_iter().chain(note_of(note).map(|(_, _, hosts)| hosts).unwrap_or_default());
+    let hosts: Vec<_> = host.map(|p| json!({"pid": p.pid, "created": p.created})).collect();
+    let me = ProcessId::current();
+    let said = json!({"test": {"pid": me.pid, "created": me.created}, "root": world.root, "hosts": hosts});
+    fs::write(note, said.to_string()).unwrap();
+}
+/// The test, its folder and its hosts.
+fn note_of(note: &Path) -> Option<(ProcessId, PathBuf, Vec<ProcessId>)> {
+    let said: Value = serde_json::from_slice(&fs::read(note).ok()?).ok()?;
+    let who = |v: &Value| Some(ProcessId { pid: v["pid"].as_u64()? as u32, created: v["created"].as_u64()? });
+    let hosts = said["hosts"].as_array()?.iter().filter_map(who).collect();
+    Some((who(&said["test"])?, said["root"].as_str()?.into(), hosts))
+}
 fn end_what_a_broken_run_left(note: &Path) {
-    if let Ok(area) = fs::read_to_string(note) {
-        end_all_in(Path::new(&area));
-        fs::remove_file(note).unwrap();
+    let Some((test, root, hosts)) = note_of(note) else { return };
+    assert!(!test.is_running(), "another run of this test uses {}", note.parent().unwrap().display());
+    for host in hosts {
+        host.kill();
     }
+    end_all_in(&root.join(CONFIG_DIR).join("pty-supervisor"));
+    // (Its token is in there. Only what this test makes is taken away.)
+    let made = root.file_name().is_some_and(|name| name.to_string_lossy().starts_with(ROOT));
+    if made && root.parent() == Some(std::env::temp_dir().as_path()) {
+        let _ = fs::remove_dir_all(&root);
+    }
+    fs::remove_file(note).unwrap();
 }
 
 /// The folder is this test's own: whatever else is in it stays, and stops it.
 fn take_folder(work: &Path) {
-    const OWN: [&str; 6] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "log", "nonce", "stop"];
+    const OWN: [&str; 8] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "log", "nonce", "stop", "watch", "seen"];
     fs::create_dir_all(work).unwrap();
     let names = fs::read_dir(work).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
     // (A CLI has a folder of its own there.)
@@ -338,7 +413,7 @@ fn take_folder(work: &Path) {
     let strange = if taken { other } else { OWN[1..].iter().map(|n| n.to_string()).filter(|n| work.join(n).exists()).chain(other).collect() };
     assert!(strange.is_empty(), "{} is not this test's own: {strange:?}", work.display());
     fs::write(work.join(OWN[0]), "for rust/tests/support/real_cli.rs only\n").unwrap();
-    for name in ["log", "nonce", "stop"] {
+    for name in ["log", "nonce", "stop", "watch", "seen"] {
         let _ = fs::remove_file(work.join(name));
     }
 }
@@ -358,7 +433,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     let work = setting("BT_ACCEPT_DIR").map_or(world.root.join("work"), PathBuf::from);
     take_folder(&work);
     let note = out.join("running");
-    fs::write(&note, world.config_dir.join("pty-supervisor").to_str().unwrap()).unwrap();
+    note_what_runs(&note, &world, None);
     let spike = Path::new(env!("CARGO_MANIFEST_DIR")).join("spikes/291");
     for name in ["step.cjs", "stand-in.cjs"] {
         fs::copy(spike.join(name), work.join(name)).unwrap();
@@ -375,6 +450,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     let mut t = Trial { world, session: String::new(), work, page: None, note };
     let mut host = t.world.start_host(extra);
     let first = known(t.world.wait_serving(OLD)).unwrap();
+    note_what_runs(&t.note, &t.world, Some(first));
     let other = t.world.create_session("another tab");
     t.session = t.world.create_session(cli);
     if with_page() {
@@ -420,6 +496,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     wait_for("the host to be gone", Duration::from_secs(20), || !first.is_running());
     let gone = now_ms();
     let after = number();
+    fs::write(t.work.join("watch"), &after).unwrap();
     fs::write(t.work.join("nonce"), &after).unwrap();
     let asked = now_ms();
     let made_now = now_as_process();
@@ -432,7 +509,11 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         std::thread::sleep(Duration::from_millis(200));
         let all = t.arg_starts(&after);
         for step in &all[looked..] {
-            let way = up_to(&itself, step["pid"].as_u64().unwrap() as u32);
+            let pid = step["pid"].as_u64().unwrap() as u32;
+            let way = up_to(&itself, pid);
+            // (It waits for this.)
+            let mut seen = fs::OpenOptions::new().create(true).append(true).open(t.work.join("seen")).unwrap();
+            writeln!(seen, "{pid}").unwrap();
             if way.is_some_and(|way| way.iter().all(|p| p.created >= made_now.created)) {
                 own.push(step.clone());
             }
@@ -440,11 +521,13 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         looked = all.len();
     }
     let alone = t.arg_starts(&after);
+    fs::remove_file(t.work.join("watch")).unwrap();
     let starts = now_ms();
 
     // Back.
     let _next = t.world.start_host(&[KEEP]);
     let second = known(t.world.wait_serving(to)).unwrap();
+    note_what_runs(&t.note, &t.world, Some(second));
     let served = now_ms();
     let back = t.page.as_mut().map(|page| page.asked(json!({"do": "back"})));
     eprintln!("back: {back:?}");

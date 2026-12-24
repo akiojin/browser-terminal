@@ -14,8 +14,18 @@ const count = log.length;
 const bulk = count % 3 === 2 ? 2000 : 0;
 fs.appendFileSync(at('log'), `${JSON.stringify({ arg: process.argv[2] || '', started, bulk, pid: process.pid, parent: process.ppid })}\n`);
 for (let i = 0; i < bulk; i++) console.log(`bulk ${count} line ${i} ${'.'.repeat(60)}`);
-setTimeout(() => {
+// While nobody serves, the test has to see who runs this: it stays until the
+// test says so, for a while. (To list the processes can take seconds.)
+const until = started + 20000;
+const looked = () => {
+  const watched = read('watch');
+  if (!watched || !(process.argv[2] || '').startsWith(watched)) return true;
+  return Date.now() > until || read('seen').split('\n').includes(String(process.pid));
+};
+const answer = () => {
+  if (!looked()) return void setTimeout(answer, 50);
   // (The number backwards: an answer that nobody typed.)
   const back = [...(process.argv[2] || '')].reverse().join('');
   console.log(read('stop') ? `stop ${back}` : `next ${read('nonce')}${count}`);
-}, 3000);
+};
+setTimeout(answer, 1000);
