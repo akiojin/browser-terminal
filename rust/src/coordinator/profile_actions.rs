@@ -175,11 +175,8 @@ impl Core {
         session.pty = Some(worker);
         session.alive = true;
         session.away.clear();
-        session.osc7 = Osc7Tracker::default();
-        session.titles = TitleTracker::default();
+        session.readers.shell_restarted();
         session.title.clear();
-        session.bells = BellTracker::default();
-        session.commands.shell_restarted();
         session.images.restart();
         session.sized(INITIAL_COLS, INITIAL_ROWS);
         let suffix = restore_suffix(&session.scrollback);

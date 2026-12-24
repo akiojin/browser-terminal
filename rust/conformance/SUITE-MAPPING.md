@@ -144,7 +144,7 @@ Despite the name, this file tests only `src/spawn-helper.js` (node-pty `spawn-he
 
 | Node test (line) | aspect | class | harness / unit | note |
 |---|---|---|---|---|
-| osc7: * / osc7 tracker: * (31-43) | OSC 7 parsing, split sequences | U | `osc7.rs payload_parsing`, `tracker_finds_sequences_with_either_terminator`, `tracker_joins_a_sequence_split_across_chunks` | |
+| osc7: * / osc7 tracker: * (31-43) | OSC 7 parsing, split sequences | U | `osc7.rs payload_parsing`, `readers.rs osc_7_says_where_the_shell_is_ended_by_bel_or_st` (every split), `a_directory_that_was_cut_is_not_used` | |
 | proc: / lsof: (48-55) | OS cwd readers | NA | — | not in Rust (see §1 cwd row) |
 | idle: * / sweep: * (60-71) | `idleTimeoutMs`, `isIdle`, `sweepIntervalMs` | NA (not in 0.5.0) | — | the idle timeout is not part of the Rust server (BT-003 FR-34, owner's decision of 2026-12-05) |
 | plist: / unit: / plan: (76-104) | service helper | NA | — | autostart/service helper: BT-005 (Phase 3) |
