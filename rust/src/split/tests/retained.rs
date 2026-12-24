@@ -1633,6 +1633,41 @@ fn a_record_that_cannot_be_read_for_a_moment_is_not_none() {
     }
 }
 
+/// What the host before this one left behind the place that its record proves
+/// is written again before there is a receipt, however often the record could
+/// not be read before, and whatever else was refused meanwhile.
+#[test]
+fn a_tail_that_no_record_proves_is_written_again() {
+    let crash = |step| {
+        let mut host = saved_once();
+        host.put_out(200_000);
+        let done = fault::at(step, Stop::Crash, || host.save()).0;
+        (done.is_none() && host.restored().unwrap().behind == 200_000).then_some(host)
+    };
+    let crashed = (0..40).find(|&step| crash(step).is_some()).unwrap();
+    for unread in 0..3 {
+        for refused in 0..12 {
+            let mut host = crash(crashed).unwrap();
+            let proven = host.brought;
+            host.taken_over();
+            for _ in 0..unread {
+                let kept = fault::at(0, Stop::Full(1), || host.save()).0.unwrap();
+                assert!(kept.saved.is_ok() && kept.seats[0].is_err());
+            }
+            host.put_out(5_000);
+            let _ = fault::at(0, Stop::Full(refused), || host.save());
+            let file = host.dir.history("open-seat-7.log");
+            let mut bytes = fs::read(&file).unwrap();
+            bytes[16 + proven + 4_096..][..4_096].fill(0);
+            fs::write(&file, &bytes).unwrap();
+            if host.save().seats[0].is_ok() && refused > 0 {
+                let right = host.whole() == (host.stream.clone(), 0);
+                assert!(right, "{unread} {refused}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_snapshot_that_ends_too_early_does_not_take_confirmed_history_back() {
     let mut host = saved_once();

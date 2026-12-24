@@ -2113,6 +2113,7 @@ impl Writer {
         if !std::mem::replace(&mut self.recalled, true) {
             // (Its tab may be opened again before the first save.)
             let before = load_index(&self.index).ok().flatten();
+            let before = before.or_else(|| load_index(&with_suffix(&self.index, ".bak")).ok().flatten());
             let past = before.into_iter().flat_map(|index| index.past_sessions);
             self.elsewhere.extend(past.filter(|p| p.history.file.starts_with("open-")).map(|p| (p.id, p.history.file)));
         }

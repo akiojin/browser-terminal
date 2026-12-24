@@ -488,7 +488,7 @@ impl Writer {
                 return;
             }
         };
-        self.unread.remove(&name);
+        let was_unread = self.unread.remove(&name);
         let proof = before.as_ref().map_or(
             Proof {
                 from,
@@ -507,6 +507,9 @@ impl Writer {
         };
         self.proofs.insert(name.clone(), proof);
         let good = match (self.suspect.get(&name), before) {
+            // (While it was not read, a write that failed could not tell how
+            // much of what was there before is good.)
+            (Some(_), Some(before)) if was_unread => before.history_end,
             (Some(&good), Some(before)) => good.max(before.history_end),
             (Some(&good), None) => good,
             // What the host before this one left.
