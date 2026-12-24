@@ -587,6 +587,23 @@ fn the_request_is_the_first_to_go() {
     assert!(!area.state().exists());
 }
 
+/// What is said about an open request stays, and one that cannot be read
+/// keeps nobody from saying it.
+#[test]
+fn clearing_up_takes_nothing_from_an_open_request() {
+    let area = Area::new();
+    let targets = seats(2);
+    let bad = accepted(&area, &seats(1));
+    fs::write(dir(&area.0, bad.id).join(REQUEST), "{").unwrap();
+    let request = accepted(&area, &targets);
+    saved(&area.0, &request, Save::Done).unwrap();
+    assert!(reclaim(&area, &targets[0]).is_err(), "it may be asked for there too");
+    sweep(&area.0).unwrap();
+    let now = standing(&area.0, &request);
+    assert_eq!((now.saved.clone(), now.open()), (Word::Is(Save::Done), targets[1..].to_vec()));
+    assert_eq!(requests(&area.0).unwrap(), Requests { unreadable: vec![bad.id], ..only(&request) });
+}
+
 #[test]
 fn what_is_not_known_is_never_removed() {
     let area = Area::new();
