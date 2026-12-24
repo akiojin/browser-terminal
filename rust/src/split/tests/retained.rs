@@ -518,7 +518,7 @@ fn a_tab_that_ends_leaves_no_piece_that_is_not_right() {
             host.memory = 1_000;
             let snapshot = host.snapshot();
             let done = fault::at(step, Stop::Full(1), || {
-                host.writer.mend(ID);
+                host.writer.mend(ID, 0);
                 host.writer.save(&snapshot)
             });
             if done.0.unwrap().is_err() {
@@ -1836,4 +1836,113 @@ fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
         assert!(host.true_to_the_stream(), "{round} {log:?}");
     }
     fault::linkless(false);
+}
+
+/// The tab `ID`, whose PTY a holder kept, is closed with nothing new.
+fn closes(host: &mut Host, unwritten: &mut crate::split::Unwritten, done: impl FnOnce(&mut Writer, &Snapshot)) -> Snapshot {
+    let (start, end) = (host.stream.len() - host.memory, host.stream.len());
+    let mut record = past(ID, &host.stream[start..]);
+    let last = open(ID, start as u64, end as u64, b"");
+    Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from: 0 });
+    let mut snapshot = Snapshot { past: vec![record], ..Snapshot::default() };
+    unwritten.join(&mut host.writer, &mut snapshot, &mut []);
+    done(&mut host.writer, &snapshot);
+    snapshot
+}
+
+fn seats_of(host: &Host) -> Vec<Retained> {
+    vec![Retained { seat: host.seat.clone(), point: host.point(), started: host.started, lost_to: None }]
+}
+
+/// The record can't be read once, at the first save of the next host, and the
+/// tab is closed before another save: all of it had its receipt.
+#[test]
+fn a_record_that_cannot_be_read_once_does_not_cost_a_closed_tab_its_history() {
+    let mut host = saved_once();
+    host.put_out(300_000);
+    host.saved();
+    host.taken_over();
+    host.memory = 70_000;
+    let retained = std::collections::HashSet::from([ID.to_owned()]);
+    let mut unwritten = crate::split::Unwritten::default();
+    let (store, records, mut seats) = (host.dir.store(), records(&host.dir), seats_of(&host));
+    let mut snapshot = host.snapshot();
+    unwritten.join(&mut host.writer, &mut snapshot, &mut seats);
+    let kept = fault::at(0, Stop::Full(1), || host.writer.save_retained(&snapshot, &store, &records, &seats)).0.unwrap();
+    assert!(kept.saved.is_ok() && kept.seats[0].is_err());
+    let left_out = host.writer.left_out(&snapshot, &retained);
+    unwritten.keep(&mut snapshot, &left_out, &retained, &Default::default());
+    closes(&mut host, &mut unwritten, |writer, snapshot| {
+        writer.save(snapshot).unwrap();
+        writer.save(snapshot).unwrap();
+    });
+    assert!(all_there(&host, "past_sessions"));
+}
+
+/// The flush of an append fails, the tab is closed, and the file can't be cut
+/// back at that save: the next save takes the output off all the same.
+#[test]
+fn a_closed_tab_keeps_what_a_flush_failed_for() {
+    let mut lost = Vec::new();
+    for step in 0..20 {
+        let mut host = saved_once();
+        host.put_out(300_000);
+        host.memory = 1_000;
+        let retained = std::collections::HashSet::from([ID.to_owned()]);
+        let mut unwritten = crate::split::Unwritten::default();
+        let (store, records, mut seats) = (host.dir.store(), records(&host.dir), seats_of(&host));
+        let mut snapshot = host.snapshot();
+        unwritten.join(&mut host.writer, &mut snapshot, &mut seats);
+        let kept = fault::at(step, Stop::Full(1), || host.writer.save_retained(&snapshot, &store, &records, &seats)).0.unwrap();
+        if kept.seats[0].is_ok() {
+            continue;
+        }
+        let settled = Default::default();
+        let left_out = host.writer.left_out(&snapshot, &retained);
+        unwritten.keep(&mut snapshot, &left_out, &retained, &settled);
+        let stage = |host: &mut Host, unwritten: &mut crate::split::Unwritten, stop: usize| {
+            let (start, end) = (host.stream.len() - host.memory, host.stream.len());
+            let mut record = past(ID, &host.stream[start..]);
+            let last = open(ID, start as u64, end as u64, b"");
+            Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from: 0 });
+            let mut snapshot = Snapshot { past: vec![record], ..Snapshot::default() };
+            let done = fault::at(stop, Stop::Full(1), || {
+                unwritten.join(&mut host.writer, &mut snapshot, &mut []);
+                host.writer.save(&snapshot)
+            });
+            let left_out = host.writer.left_out(&snapshot, &retained);
+            unwritten.keep(&mut snapshot, &left_out, &retained, &settled);
+            done.0.unwrap().is_ok()
+        };
+        let first = stage(&mut host, &mut unwritten, 0);
+        let whole = all_there(&host, "past_sessions");
+        stage(&mut host, &mut unwritten, usize::MAX);
+        if !all_there(&host, "past_sessions") {
+            lost.push((step, first, whole));
+        }
+    }
+    assert!(lost.is_empty(), "(step, the closing save was ok, it was all there then): {lost:?}");
+}
+
+/// The store's directory can't be reached at the one save that says which
+/// session a tab was opened again from: its history is still taken over.
+#[test]
+fn a_directory_that_is_away_for_a_while_does_not_cost_the_history() {
+    let mut host = saved_once();
+    let end = host.stream.len();
+    let start = end - 1_000;
+    let last = open(ID, start as u64, end as u64, b"");
+    let closed = Some(crate::split::Closed { last, disk_from: 0 });
+    let dir = crate::split::history_dir(&host.dir.store());
+    let away = host.dir.0.join("away");
+    fs::rename(&dir, &away).unwrap();
+    fs::write(&dir, b"").unwrap();
+    let first = opened_again(end, start, &host.stream, closed);
+    assert!(host.writer.save(&first).is_err());
+    fs::remove_file(&dir).unwrap();
+    fs::rename(&away, &dir).unwrap();
+    for _ in 0..4 {
+        host.writer.save(&opened_again(start, start, &host.stream, None)).unwrap();
+    }
+    assert!(all_there(&host, "sessions"));
 }

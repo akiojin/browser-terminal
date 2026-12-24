@@ -481,12 +481,14 @@ impl Writer {
                     recorded: true,
                 };
                 self.proofs.insert(name.clone(), all);
-                if !self.flushed.contains(&name) {
-                    self.suspect.entry(name).or_insert(start);
+                // (Not known to be bad either: nothing is taken off for it.)
+                if !self.flushed.contains(&name) && !self.suspect.contains_key(&name) {
+                    self.unread.insert(name);
                 }
                 return;
             }
         };
+        self.unread.remove(&name);
         let proof = before.as_ref().map_or(
             Proof {
                 from,
@@ -546,10 +548,13 @@ impl Writer {
     }
 
     /// For the history of a tab that has no seat in this save any more: what
-    /// a write that failed left of it is taken off, to be written again.
-    pub(super) fn mend(&mut self, id: &str) {
+    /// a write that failed left of it is taken off, to be written again. Only
+    /// what this save brings again (it does `from..`), and unless it was put
+    /// right and has the past session's name by now.
+    pub(super) fn mend(&mut self, id: &str, from: u64) {
         let name = file_name("open", id);
-        if let Some(&good) = self.suspect.get(&name) {
+        let good = self.suspect.get(&name).filter(|&&good| from <= good);
+        if let Some(&good) = good.filter(|_| !self.past.contains(&file_name("past", id))) {
             let _ = self.cut_back(&name, good);
         }
     }
@@ -557,7 +562,7 @@ impl Writer {
     fn flush(&mut self, store: &Path, id: &str) -> io::Result<()> {
         let name = file_name("open", id);
         // (What this save itself could not write.)
-        check(!self.suspect.contains_key(&name))?;
+        check(!self.suspect.contains_key(&name) && !self.unread.contains(&name))?;
         if !self.flushed.contains(&name) {
             fault::step()?;
             OpenOptions::new()

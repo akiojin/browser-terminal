@@ -1331,6 +1331,9 @@ pub struct Writer {
     /// offset up to which they were good before. What lies behind it may be
     /// right to read and never get to the disk, however often it is flushed.
     suspect: HashMap<String, u64>,
+    /// The histories of the host before of which nothing is known to be bad or
+    /// good: their record is there, and could not be read. No receipt.
+    unread: HashSet<String>,
     /// The open histories that the last save could not write.
     failed: HashSet<String>,
     /// The last save got as far as its index.
@@ -1453,6 +1456,7 @@ impl Writer {
             origins: HashMap::new(),
             flushed: HashSet::new(),
             suspect: HashMap::new(),
+            unread: HashSet::new(),
             failed: HashSet::new(),
             indexed: false,
         }
@@ -1508,7 +1512,7 @@ impl Writer {
         }
         let suspect = self.suspect.get(name).copied();
         // (The next save mends the file of a seat first.)
-        if proven && suspect.is_some() {
+        if proven && (suspect.is_some() || self.unread.contains(name)) {
             return Ok(());
         }
         let first = !self.ends.contains(name);
@@ -1554,7 +1558,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), patience: self.patience, elsewhere: HashMap::new(), went_on: HashMap::new(), recalled: true, origins: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), known: HashSet::new(), refused: HashMap::new(), patience: self.patience, elsewhere: HashMap::new(), went_on: HashMap::new(), recalled: true, origins: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), unread: HashSet::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1604,6 +1608,7 @@ impl Writer {
         fs::rename(&tmp, &path)?;
         self.flushed.insert(name.to_string());
         self.suspect.remove(name);
+        self.unread.remove(name);
         self.files.insert(name.to_string(), FileState { origin, len: bytes.len() as u64 });
         Ok(())
     }
@@ -1626,7 +1631,9 @@ impl Writer {
         file.sync_all()?;
         if good == end {
             self.suspect.remove(name);
-            self.flushed.insert(name.to_string());
+            if !self.unread.contains(name) {
+                self.flushed.insert(name.to_string());
+            }
         }
         self.files.insert(name.to_string(), FileState { origin: state.origin, len: keep + bytes.len() as u64 });
         Ok(())
@@ -1667,6 +1674,7 @@ impl Writer {
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
         self.flushed.remove(name);
         self.suspect.remove(name);
+        self.unread.remove(name);
         // (Its marks go with it: a piece is read as the file is.)
         if fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file))).is_err() {
             let _ = fs::remove_file(self.dir.join(marks_name(name)));
@@ -1706,6 +1714,7 @@ impl Writer {
         self.refused.remove(name);
         self.flushed.remove(name);
         self.suspect.remove(name);
+        self.unread.remove(name);
         self.known.remove(name);
         Ok(None)
     }
@@ -1881,7 +1890,7 @@ impl Writer {
             Some(state)
                 if open.from <= open.start
                     && open.from > state.origin + state.len
-                    && self.proofs.get(&name).is_none_or(|proof| open.from <= proof.reached && !self.suspect.contains_key(&name)) =>
+                    && self.proofs.get(&name).is_none_or(|proof| open.from <= proof.reached && !self.suspect.contains_key(&name) && !self.unread.contains(&name)) =>
             {
                 begun = true;
                 self.begin_again(&name, state, open.from, &open.bytes)?;
@@ -1989,6 +1998,7 @@ impl Writer {
         self.files.remove(name);
         self.flushed.remove(name);
         self.suspect.remove(name);
+        self.unread.remove(name);
         self.ends.remove(name);
         let main = pieces.is_empty() || state.is_some() || self.read_state(source)?.is_some();
         let mut mine = Vec::with_capacity(pieces.len());
@@ -2096,8 +2106,6 @@ impl Writer {
         self.failed.clear();
         self.indexed = false;
         self.leave(&snapshot.held);
-        create_private_dir(&self.dir)?;
-        self.judge();
         let mut saved = Saved::default();
         let mut failed: Option<io::Error> = None;
         // A history that is to stay as it is, and nothing is known of it now.
@@ -2136,6 +2144,8 @@ impl Writer {
         }
         self.elsewhere.retain(|id, _| wanted.contains(id));
         self.went_on.retain(|id, _| wanted.contains(id));
+        create_private_dir(&self.dir)?;
+        self.judge();
         let mut sessions = Vec::with_capacity(snapshot.open.len());
         for open in &snapshot.open {
             let history = match self.save_open(open, &mut saved) {
@@ -2364,6 +2374,7 @@ impl Writer {
                     self.files.remove(&name);
                     self.flushed.remove(&name);
                     self.suspect.remove(&name);
+                    self.unread.remove(&name);
                     self.known.remove(&name);
                     self.past.remove(&name);
                     if let (Some((of, piece)), Some(pieces)) = (piece_of(&name), self.pieces.as_mut()) {
@@ -2399,6 +2410,7 @@ pub fn set_aside(store: &Path, stamp: &str) {
 mod tests {
     use super::*;
 
+    mod model;
     mod recovery;
     mod retained;
 
