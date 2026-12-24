@@ -13,6 +13,8 @@ pub(super) enum KeptNow {
         why: String,
         /// Its holder, if it answers: then the tab can be closed.
         link: Option<Arc<dyn Retained>>,
+        /// As [`GoOn::lock_unsure`].
+        lock_unsure: bool,
     },
 }
 
@@ -33,6 +35,8 @@ impl KeptNow {
     fn hold(why: impl Into<String>, link: Option<Arc<dyn Retained>>) -> Self {
         Self::Hold {
             why: why.into(),
+            // (Without its holder nothing can be done to the tab.)
+            lock_unsure: false,
             link,
         }
     }
@@ -40,7 +44,11 @@ impl KeptNow {
     /// A restart of its shell was under way when the server ended.
     pub(super) fn interrupted(self) -> Self {
         match self {
-            Self::GoOn(on) => Self::hold("a restart of its shell was interrupted", Some(on.link)),
+            Self::GoOn(on) => Self::Hold {
+                why: "a restart of its shell was interrupted".into(),
+                link: Some(on.link),
+                lock_unsure: on.lock_unsure,
+            },
             hold => hold,
         }
     }
@@ -65,15 +73,40 @@ impl KeptNow {
             LeftNow::Unsure(why) => return Some(Self::hold(why, None)),
             LeftNow::Here(link) => link,
         };
-        let now = Self::continued(&left.id, &link, reading);
-        Some(now.unwrap_or_else(|why| Self::hold(why, Some(link))))
+        // Whatever becomes of the tab, a key that is not known to be the
+        // newest one opens nothing: also a tab that is held can be closed.
+        let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == left.id));
+        let kept = link.lock();
+        let sure = match (&kept, stored.map(|s| &s.lock)) {
+            // (It had only just been started.)
+            (Ok(None), Some(_)) => true,
+            (Ok(None | Some(None)), None | Some(None)) => true,
+            (Ok(Some(Some(kept))), Some(Some(stored))) => kept.agrees(stored),
+            // (Not in the store: nobody knows whom its key was given to.)
+            _ => false,
+        };
+        let now = match kept {
+            Ok(_) => Self::continued(&left.id, &link, reading),
+            Err(e) => Err(format!("its lock cannot be read ({e})")),
+        };
+        Some(match now {
+            Ok(mut on) => {
+                on.lock_unsure |= !sure;
+                Self::GoOn(on)
+            }
+            Err(why) => Self::Hold {
+                why,
+                link: Some(link),
+                lock_unsure: !sure,
+            },
+        })
     }
 
     fn continued(
         id: &str,
         link: &Arc<dyn Retained>,
         reading: Option<&StoreReading>,
-    ) -> Result<Self, String> {
+    ) -> Result<GoOn, String> {
         let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == id));
         let Some((reading, stored)) = reading.zip(stored) else {
             // The server went before it had saved the new tab for the first
@@ -99,43 +132,32 @@ impl KeptNow {
             Err(why) => return Err(why.to_string()),
         };
         let proof = link.witness(found.raw, found.out);
-        let proof = proof.map_err(|e| format!("its terminal does not answer: {e}"))?;
+        let proof = proof.map_err(|e| format!("its terminal does not answer ({e})"))?;
         let proof = proof.ok_or("its terminal cannot prove where the saved history ends")?;
-        let lock = link
-            .lock()
-            .map_err(|e| format!("its lock cannot be read: {e}"))?;
-        let agrees = match (&lock, &stored.lock) {
-            // (It had only just been started.)
-            (None, _) | (Some(None), None) => true,
-            (Some(Some(kept)), Some(stored)) => kept.agrees(stored),
-            _ => false,
-        };
         if !found.launch_agrees {
             return Err("it is not certain which profile it runs with".into());
         }
-        Ok(Self::GoOn(GoOn {
+        Ok(GoOn {
             link: link.clone(),
             from: found.point(proof).map_err(|e| e.to_string())?,
             start: found.seat.history_start,
             end: Some(found.history_end),
-            lock_unsure: !(found.lock_agrees && agrees),
-        }))
+            lock_unsure: !found.lock_agrees,
+        })
     }
 
-    fn begun(link: &Arc<dyn Retained>) -> Result<Self, String> {
-        let no = |e| format!("its terminal does not answer: {e}");
-        let lock = link.lock().map_err(no)?;
+    fn begun(link: &Arc<dyn Retained>) -> Result<GoOn, String> {
+        let no = |e| format!("its terminal does not answer ({e})");
         if link.witness(0, 0).map_err(no)?.is_none() {
             return Err("its output was saved, but there is no history of it".into());
         }
-        Ok(Self::GoOn(GoOn {
+        Ok(GoOn {
             link: link.clone(),
             from: link.origin().map_err(no)?,
             start: 0,
             end: None,
-            // (Nobody knows whom its key was given to.)
-            lock_unsure: lock.flatten().is_some(),
-        }))
+            lock_unsure: false,
+        })
     }
 }
 
@@ -193,7 +215,7 @@ impl Core {
     }
 
     fn say(&self, line: &str) {
-        eprintln!("session persistence: {line}");
+        crate::log_warn!("session persistence: {line}");
         self.audit("server", "server", line);
     }
 
@@ -202,7 +224,7 @@ impl Core {
         for (id, now) in kept {
             let past = self.past.iter().any(|p| p.id == id);
             match now {
-                KeptNow::Hold { why, link: None } => {
+                KeptNow::Hold { why, link: None, .. } => {
                     self.say(&format!(
                         "a terminal of no open tab ({id}) is left alone: {why}"
                     ));
@@ -230,6 +252,19 @@ impl Core {
         }
     }
 
+    /// Whoever has a key of it: it opens nothing. The owner takes the tab over
+    /// on the page.
+    fn doubt_lock(&self, session: &mut Session) {
+        let owner = session.lock.as_ref().map(|l| l.info.owner.clone());
+        session.lock = Some(Lock::issue(owner.unwrap_or_else(|| "unknown".into())).0);
+        session.keep_lock();
+        self.audit(
+            &session.name,
+            "server",
+            "lock: it could not be confirmed after the server's restart",
+        );
+    }
+
     /// The tab goes on: its history up to the place that was agreed on, and
     /// what its holder has after that. Or it is held.
     pub(super) fn go_on(
@@ -249,7 +284,11 @@ impl Core {
         };
         let mut held = None;
         match now {
-            KeptNow::Hold { why, link } => held = Some((why, link)),
+            KeptNow::Hold {
+                why,
+                link,
+                lock_unsure,
+            } => held = Some((why, link, lock_unsure)),
             KeptNow::GoOn(on) => {
                 let fits = on
                     .end
@@ -277,24 +316,14 @@ impl Core {
                             place: Some((on.start, on.from)),
                         });
                         if on.lock_unsure {
-                            // Whoever has a key of it: it opens nothing. The
-                            // owner takes the tab over on the page.
-                            let owner = session.lock.as_ref().map(|l| l.info.owner.clone());
-                            session.lock =
-                                Some(Lock::issue(owner.unwrap_or_else(|| "unknown".into())).0);
-                            session.keep_lock();
-                            self.audit(
-                                &session.name,
-                                "server",
-                                "lock: it could not be confirmed after the server's restart",
-                            );
+                            self.doubt_lock(session);
                         }
                     }
-                    Err(why) => held = Some((why, Some(on.link))),
+                    Err(why) => held = Some((why, Some(on.link), on.lock_unsure)),
                 }
             }
         }
-        if let Some((why, link)) = held {
+        if let Some((why, link, lock_unsure)) = held {
             self.say(&format!("{} ({}) is held: {why}", session.name, session.id));
             session.kept = link.map(|link| KeptSeat {
                 link: split::Link(link),
@@ -302,6 +331,9 @@ impl Core {
                 place: None,
             });
             session.held = Some(why);
+            if lock_unsure {
+                self.doubt_lock(session);
+            }
         }
         let cap = self.cfg.scrollback_cap;
         if let Some(cwd) = session.osc7.feed(&bytes) {

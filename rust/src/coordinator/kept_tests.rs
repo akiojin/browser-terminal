@@ -1,6 +1,6 @@
 use super::*;
 use crate::pty::{Identity, Left, LeftNow, Retained};
-use crate::split::recovery;
+use crate::split::{fault, recovery};
 use crate::supervisor::output::{Keep, Next, Output, LIMITS};
 use crate::update::process::ProcessId;
 
@@ -77,6 +77,12 @@ impl Holder {
     }
 }
 impl Retained for Holder {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn pid(&self) -> Option<u32> {
+        Some(4242)
+    }
     fn identity(&self) -> Identity {
         Identity {
             area: [1; 16],
@@ -700,9 +706,167 @@ fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
     }
 }
 
-/// R3: a save can go through although it left a history out.
+/// What waits to be written goes to a disk that refuses `many` steps from
+/// `step` on. Answers how many there were.
+fn refused(rig: &mut Rig, p: &Persisted, step: usize, many: usize) -> usize {
+    let target = rig.core.cfg.store.clone().unwrap();
+    let release = p.hold_writes();
+    rig.core.persist_now();
+    let mut waiting = target.pending.lock().unwrap().take().unwrap();
+    drop(release);
+    p.disk.flush();
+    fault::at(step, fault::Stop::Full(many), || target.write(&mut waiting)).1
+}
+
+/// The system forgets what it could not write: what is read is right for a
+/// while, and then it is not.
+fn forgotten(rig: &Rig, p: &Persisted, id: &str, good: usize) {
+    let target = rig.core.cfg.store.as_ref().unwrap();
+    let file = split::history_dir(&p.store()).join(format!("open-{id}.log"));
+    if target.writer.lock().unwrap().doubts(id) {
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[16 + good..].fill(b'?');
+        std::fs::write(&file, &bytes).unwrap();
+    }
+}
+
+/// Everything there is of the tab `id`, and the bytes that are missing.
+fn whole(p: &Persisted, id: &str, end: usize) -> (Vec<u8>, u64) {
+    let (mut bytes, mut gap) = (vec![], 0);
+    let all = |part: split::Whole| {
+        match part {
+            split::Whole::Bytes(_, b) => bytes.extend_from_slice(b),
+            split::Whole::Gap(n) => gap += n,
+        }
+        true
+    };
+    let history = split::history_dir(&p.store());
+    split::read_whole(Some(&history), id, (end as u64, b""), all).unwrap();
+    (bytes, gap)
+}
+
+/// The second audit of #387, N1: the disk refuses a history for a while, and
+/// memory lets go of more than the holder is told of.
 #[test]
-fn a_save_that_left_a_history_out_releases_nothing() {
+fn a_tab_is_saved_again_after_its_history_could_not_be() {
+    let lines = |from: usize| -> Vec<u8> {
+        (from..from + 500)
+            .flat_map(|n| format!("line {n}\r\n").into_bytes())
+            .collect()
+    };
+    let mut steps = 12;
+    for step in 0.. {
+        if step >= steps {
+            break;
+        }
+        for ends in [false, true] {
+            let p = Persisted::new();
+            let mut rig = started(&p);
+            rig.core.cfg.scrollback_cap = 1_000;
+            let id = rig.attach_new().session();
+            rig.attach_new();
+            let mut all = lines(0);
+            writes(&mut rig, 0, &all);
+            writes(&mut rig, 1, b"other");
+            save(&mut rig, &p);
+            for more in 1..4 {
+                let new = lines(more * 500);
+                all.extend(&new);
+                writes(&mut rig, 0, &new);
+                // (Of a tab that ends, only the last one: half of it is there.)
+                match (ends, more) {
+                    (true, 1 | 2) => save(&mut rig, &p),
+                    (true, _) => drop(refused(&mut rig, &p, step, 1)),
+                    _ => steps = steps.max(refused(&mut rig, &p, step, 1 + more)),
+                }
+            }
+            let new = lines(2_000);
+            all.extend(&new);
+            writes(&mut rig, 0, &new);
+            let (seat, total) = (holder(&rig, 0), all.len());
+            // (All that is certain is what the holder was told.)
+            let told = seat.heard().last().unwrap().clone();
+            let good = told.rsplit(' ').next().unwrap().parse().unwrap();
+            forgotten(&rig, &p, &id, good);
+            if ends {
+                rig.emit(0, PtyEvent::Exited);
+                if refused(&mut rig, &p, step, 1) > step && !seat.released() {
+                    forgotten(&rig, &p, &id, good);
+                }
+                save(&mut rig, &p);
+                assert!(seat.released(), "{step}");
+                let past = store::read_store(&p.store()).plan.past;
+                let past = past.iter().find(|r| r.id == id).unwrap();
+                let read = String::from_utf8(past.history().unwrap().to_vec()).unwrap();
+                assert!(read.contains("line 2499") && !read.contains('?'), "{step}");
+                let history = split::history_dir(&p.store());
+                for file in std::fs::read_dir(history).unwrap().flatten() {
+                    let bytes = std::fs::read(file.path()).unwrap();
+                    let log = file.path().extension().is_some_and(|x| x == "log");
+                    assert!(!log || !bytes[16..].contains(&b'?'), "{step}");
+                }
+                continue;
+            }
+            save(&mut rig, &p);
+            save(&mut rig, &p);
+            assert_eq!(
+                seat.heard().last().unwrap(),
+                &format!("saved {total} {total}"),
+                "{step}"
+            );
+            assert!(whole(&p, &id, total) == (all, 0), "{step}");
+            assert!(!p.audit_lines().iter().any(|l| l.contains("history:")));
+        }
+    }
+    assert!(steps > 12, "{steps}");
+}
+
+/// N1: what is in nobody's memory any more is a hole, and the tab goes on.
+#[test]
+fn a_hole_that_nobody_can_fill_is_said_and_does_not_end_the_saving() {
+    for step in 0..40 {
+        a_hole(step);
+    }
+}
+fn a_hole(step: usize) {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.core.cfg.scrollback_cap = 100_000;
+    let mut client = rig.attach_new();
+    let id = client.session();
+    writes(&mut rig, 0, b"first ");
+    save(&mut rig, &p);
+    let target = rig.core.cfg.store.clone().unwrap();
+    writes(&mut rig, 0, &[b'x'; 300_000]);
+    rig.core.session_mut(&id).unwrap().scrollback.take_unsaved();
+    rig.core.session_mut(&id).unwrap().saved_to = None;
+    target.lost.lock().unwrap().push((id.clone(), 200_000));
+    client.drain();
+    save(&mut rig, &p);
+    let said = client.drain();
+    assert!(
+        matches!(&said[..], [Outbound::Text(t)] if t.contains("history_lost")),
+        "{said:?}"
+    );
+    let seat = holder(&rig, 0);
+    assert_eq!(seat.heard(), ["saved 6 6"]);
+    // (Whatever goes wrong with the save that accepts it.)
+    refused(&mut rig, &p, step, 1);
+    save(&mut rig, &p);
+    assert_eq!(seat.heard().last().unwrap(), "saved 300006 300006");
+    writes(&mut rig, 0, b" last");
+    save(&mut rig, &p);
+    assert_eq!(seat.heard().last().unwrap(), "saved 300011 300011");
+    let (bytes, gap) = whole(&p, &id, 300_011);
+    assert_eq!(bytes.len() as u64 + gap, 300_011);
+    assert!(gap > 0 && bytes.starts_with(b"first ") && bytes.ends_with(b"xx last"));
+    let found = restored(&p, &seat);
+    assert_eq!((found.out, found.history_end), (300_011, 300_011));
+}
+
+/// N1: a tab whose history is not written keeps its own holder, and no other.
+#[test]
+fn a_history_that_was_left_out_holds_back_only_its_own_tab() {
     let p = Persisted::new();
     let mut rig = started(&p);
     rig.attach_new();
@@ -711,20 +875,23 @@ fn a_save_that_left_a_history_out_releases_nothing() {
     writes(&mut rig, 1, b"other ");
     save(&mut rig, &p);
     let target = rig.core.cfg.store.clone().unwrap();
+    let (gone, stays) = (holder(&rig, 0), holder(&rig, 1));
     let release = p.hold_writes();
     writes(&mut rig, 0, b"last");
+    writes(&mut rig, 1, b"more");
     rig.emit(0, PtyEvent::Exited);
     // The save that was asked for is written by hand, with something of the
-    // other tab missing.
+    // other tab missing, and a PTY that was before in it.
     let mut waiting = target.pending.lock().unwrap().take().unwrap();
     waiting.open[0].from += 100;
+    waiting.over.push(split::Link(stays.clone()));
     drop(release);
     p.disk.flush();
-    let seat = holder(&rig, 0);
-    target.write(&mut waiting).unwrap();
-    assert!(!seat.released(), "{:?}", seat.heard());
+    target.write(&mut waiting);
+    assert_eq!(gone.heard().last().unwrap(), "release");
+    assert_eq!(stays.heard(), ["saved 6 6"]);
     save(&mut rig, &p);
-    assert!(seat.released());
+    assert_eq!(stays.heard().last().unwrap(), "release");
 }
 
 /// R3: a snapshot that is older than the release names a PTY that is gone.
@@ -740,7 +907,7 @@ fn no_record_is_written_for_a_pty_that_was_released() {
     let _ = std::fs::remove_dir_all(seat.records());
     seat.release();
     let target = rig.core.cfg.store.clone().unwrap();
-    target.write(&mut old).unwrap();
+    target.write(&mut old);
     assert_eq!(seat.heard(), ["release"]);
     let records = std::fs::read_dir(seat.records()).map_or(0, |d| d.count());
     assert_eq!(records, 0);
@@ -872,4 +1039,126 @@ fn a_lock_that_only_the_holder_knows_opens_to_no_key() {
     let rig = after(&p, rig, here);
     let tab = rig.core.sessions.iter().find(|s| s.id == new).unwrap();
     assert!(tab.alive && !tab.lock.as_ref().unwrap().accepts(Some(&key)));
+}
+
+/// The second audit of #387, N2: the tab is open by the time it is known that
+/// its shell does not come.
+#[test]
+fn a_tab_whose_shell_does_not_come_after_all_stays_and_can_be_started() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut client = rig.attach_new();
+    let id = client.session();
+    client.drain();
+    rig.emit(0, PtyEvent::NotStarted("no \x1b[31mroom".into()));
+    let said = client.drain();
+    let said = said.iter().find_map(|o| match o {
+        Outbound::Binary(b) => Some(String::from_utf8(b.clone()).unwrap()),
+        _ => None,
+    });
+    assert!(
+        said.as_ref()
+            .unwrap()
+            .contains("not be started: no  [31mroom"),
+        "{said:?}"
+    );
+    let tab = &rig.list()[0];
+    assert!(!tab.alive && tab.binding.profile_pending);
+    p.disk.flush();
+    assert_eq!(holder(&rig, 0).heard(), ["release"]);
+    holder(&rig, 0).goes(&mut rig);
+    // (The event of a start that is over says nothing about the next one.)
+    let start = serde_json::json!({"session": id, "profile_id": null});
+    rig.core.manage("/profiles/start", start, None).unwrap();
+    rig.emit(0, PtyEvent::NotStarted("late".into()));
+    assert!(rig.list()[0].alive);
+}
+
+/// The holder says neither that the shell has ended nor that it goes.
+#[test]
+fn a_restart_does_not_wait_for_a_holder_that_is_silent() {
+    let p = Persisted::new();
+    let mut rig = restart_tests::setup(&p, true);
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    let id = rig.attach_new().session();
+    let generation = rig.core.sessions[0].generation;
+    let mut answer = restart_tests::restart(&mut rig, &id, None, "saved");
+    p.disk.flush();
+    while let Ok(command) = rig.rx.try_recv() {
+        rig.core.handle(command);
+    }
+    let other = Command::RestartOverdue {
+        generation: uuid::Uuid::new_v4(),
+    };
+    rig.core.handle(other);
+    assert!(rig.core.restart.as_ref().unwrap().stopping(generation));
+    rig.core.handle(Command::RestartOverdue { generation });
+    p.disk.flush();
+    let seat = holder(&rig, 0);
+    assert!(seat.released());
+    seat.answers(&mut rig, false);
+    let refused = answer.try_recv().unwrap();
+    assert!(matches!(refused, Err(crate::profiles::Error::Unavailable)));
+    assert!(rig.core.restart.is_none());
+    let tab = &rig.list()[0];
+    assert!(!tab.alive && !tab.restarting && tab.binding.profile_pending);
+    // Its end comes after all: nothing more happens to the tab.
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(rig.list().len(), 1);
+}
+
+/// The audit of #396, R4: a tab that is held can be closed, which ends its
+/// program. A key that is not known to be the newest one does not do that.
+#[test]
+fn a_held_tab_opens_to_no_key_that_may_be_an_old_one() {
+    let damaged = |seat: &Holder| {
+        let record = seat.records().join(format!("{}.json", seat.birth));
+        std::fs::write(record, b"{}").unwrap();
+    };
+    // What the store has, and what is beside the PTY.
+    for case in ["another", "only the holder", "only the store", "the same"] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        writes(&mut rig, 0, b"text");
+        let (old, key) = Lock::issue("line".into());
+        let seat = holder(&rig, 0);
+        if case != "only the holder" {
+            rig.core.sessions[0].lock = Some(old.clone());
+            seat.locked(Some(old.clone()));
+        }
+        save(&mut rig, &p);
+        match case {
+            "another" | "only the holder" => seat.locked(Some(Lock::issue("me".into()).0)),
+            "only the store" => seat.locked(None),
+            _ => {}
+        }
+        damaged(&seat);
+        let mut rig = after(&p, rig, here);
+        assert!(rig.list()[0].held.is_some());
+        let mut closed = |key: Option<&str>| rig.core.act(&id, key, Action::Kill(false)).is_ok();
+        assert!(!closed(None), "{case}");
+        assert_eq!(closed(Some(&key)), case == "the same", "{case}");
+        p.disk.flush();
+        assert_eq!(seat.released(), case == "the same", "{case}");
+    }
+}
+
+/// Output that was lost while there was no host is said to the first page.
+#[test]
+fn what_was_lost_while_no_page_was_there_is_said_later() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.core.create(None, None, None).unwrap().id;
+    let seat = holder(&rig, 0);
+    let mut small = LIMITS;
+    (small.memory, small.disk, small.part) = (64, 128, 16);
+    *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
+    writes(&mut rig, 0, &[b'x'; 1000]);
+    let said = |rig: &mut Rig| {
+        let sent = rig.attach_to(&id).drain();
+        let lost = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("history_lost"));
+        sent.iter().filter(|m| lost(m)).count()
+    };
+    assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
 }

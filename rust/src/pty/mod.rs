@@ -64,6 +64,9 @@ pub enum PtyEvent {
     /// after every `Output` — including the tail that only arrives once the
     /// pseudo console is closed (spike S5).
     Exited,
+    /// In place of all of it: the program could not be started, and why.
+    /// Only where the start took longer than the caller waited.
+    NotStarted(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;
@@ -116,6 +119,10 @@ pub struct Identity {
 /// A PTY that a process of its own keeps (BT-001 FR-14). It keeps the output
 /// too, until it is told that it was saved.
 pub trait Retained: Send + Sync {
+    /// The seat: the session's id.
+    fn id(&self) -> &str;
+    /// The program's. `None`: it has not started yet.
+    fn pid(&self) -> Option<u32>;
     fn identity(&self) -> Identity;
     /// The directory of the recovery records.
     fn records(&self) -> PathBuf;
@@ -295,8 +302,9 @@ impl PtyWorker {
         let _ = self.tx.send(op);
     }
 
+    /// (No process has the number that stands for one still to come.)
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.retained.as_ref().map_or(self.pid, |kept| kept.pid().unwrap_or(u32::MAX))
     }
 
     pub fn retained(&self) -> Option<&Arc<dyn Retained>> {

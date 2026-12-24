@@ -93,5 +93,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
 ] }
+
+# A debug build reads itself through this for every kept terminal.
+[profile.dev.package.sha2]
+opt-level = 3

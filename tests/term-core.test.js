@@ -3336,10 +3336,13 @@ else {
   const waits = { name: "shell-6", alive: false, held: "its terminal does not answer" };
   eq([h.sessionOptionLabel(waits), h.sessionHeld(waits), h.sessionHeld({ ...waits, alive: true }), h.sessionHeld({ alive: false }), h.sessionHeld(null)].join("|"), "shell-6 (on hold)|its terminal does not answer|||", "held: a tab on hold has not exited");
   ok(h.sessionTabTip(waits).startsWith("shell-6 (on hold) — On hold: its terminal does not answer. ") && /Restart the server .* close the tab/.test(h.sessionTabTip(waits)), "held: the tooltip says why, and what can be done");
+  // The name first, the number last, the state after both (Issue #256).
+  eq([h.sessionOptionLabel({ ...named, alive: false }), h.sessionOptionLabel({ name: "shell-5", alive: false }), h.sessionOptionLabel({ name: "shell-6", user_name: "  ", alive: true })].join("|"),
+     "Build · shell-4 (exited)|shell-5 (exited)|shell-6", "order: name, number, state; without a name the number alone");
   // The number and the name are what the tab is called: the title is never in that.
-  eq([h.sessionOptionLabel(plain), h.sessionOptionLabel(named)].join("|"), "shell-3|shell-4 · Build", "title: what a tab is called has no title in it");
+  eq([h.sessionOptionLabel(plain), h.sessionOptionLabel(named)].join("|"), "shell-3|Build · shell-4", "title: what a tab is called has no title in it");
   eq([h.sessionTabTip(plain), h.sessionTabTip(named), h.sessionTabTip({ name: "shell-5", alive: false, profile: "" })].join("|"),
-     "shell-3 — vim README.md|shell-4 · Build (PowerShell) — make -j8|shell-5 (exited)", "title: the tooltip says it, after the profile");
+     "shell-3 — vim README.md|Build · shell-4 (PowerShell) — make -j8|shell-5 (exited)", "title: the tooltip says it, after the profile");
   ok(h.sessionMatches(plain, "readme") && h.sessionMatches(named, "MAKE build") && !h.sessionMatches(plain, "make"), "title: the list of the tabs is filtered by it too");
 }
 
@@ -3600,7 +3603,7 @@ else {
     eq(c.castTargets(set("b", "d"), list, "a").join(","), "", "cast: the shown tab is not of the set: it alone");
     eq(c.castTargets(set("a", "gone"), list, "a").join(","), "", "cast: one that is not there is none");
     eq(c.castTargets(set(), list, "a").join(",") + "|" + c.castTargets(set("a", "b"), list, null).join(","), "|", "cast: no set, no tab");
-    eq(JSON.stringify(c.castSaid(set("a", "b", "d"), list, "a")), JSON.stringify({ show: true, on: true, text: "Typing into 3 tabs: shell-1, shell-2 · build, shell-4" }), "cast: said while it is on");
+    eq(JSON.stringify(c.castSaid(set("a", "b", "d"), list, "a")), JSON.stringify({ show: true, on: true, text: "Typing into 3 tabs: shell-1, build · shell-2, shell-4" }), "cast: said while it is on");
     eq(JSON.stringify(c.castSaid(set("b", "d"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (2 other tabs are typed into together)" }), "cast: said in a tab outside the set");
     eq(JSON.stringify(c.castSaid(set("a"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (no other tab is marked yet)" }), "cast: one tab alone");
     eq(JSON.stringify(c.castSaid(set("b"), list, "a")), JSON.stringify({ show: true, on: false, text: "Typing into this tab only (1 other tab is marked)" }), "cast: one other tab alone");
@@ -3611,7 +3614,7 @@ else {
   }
   // Before a tab in which a program runs is closed (BT-009 FR-38).
   const closeAsk = new Function(html.slice(hBegin, hEnd) + "\nreturn closeAsk;")();
-  eq(JSON.stringify(closeAsk("shell-3 · build", true)), JSON.stringify({ title: "A program is running in shell-3 · build", note: "Closing the tab ends it. What it has printed is kept under Past sessions." }), "close: what is asked");
+  eq(JSON.stringify(closeAsk("build · shell-3", true)), JSON.stringify({ title: "A program is running in build · shell-3", note: "Closing the tab ends it. What it has printed is kept under Past sessions." }), "close: what is asked");
   eq(JSON.stringify(closeAsk("", false)), JSON.stringify({ title: "A program is running in this tab", note: "Closing the tab ends it." }), "close: a server that keeps nothing");
   eq(h.uploadSaid(1, [], "/srv/app"), "Uploaded 1 file to /srv/app.", "upload: one file");
   eq(h.uploadSaid(1, [{ name: "photos", why: "folder" }, { name: "huge.bin", why: "too-big" }], "/w"), "Uploaded 1 file to /w. Not uploaded: photos (a folder), huge.bin (larger than 1 GiB).", "upload: what did not go, and why");

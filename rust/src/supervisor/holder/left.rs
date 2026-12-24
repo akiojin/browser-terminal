@@ -6,7 +6,8 @@
 use super::*;
 use crate::session_lock::Lock;
 
-/// In the seat's folder: which process the PTY was started with.
+/// In the seat's folder: which process the PTY was started with; null from
+/// just before that. Without it there never was a program.
 pub(super) const SHELL: &str = "shell";
 /// The lock of its tab, as the host changed it last.
 pub(super) const LOCK: &str = "lock";
@@ -38,7 +39,7 @@ impl Controller<'_> {
             // (If it fails its folder is still there, or the receipt: the
             // seat cannot be used again before that.)
             if let Err(e) = placement::resume(&self.install, self.area, &seat, None) {
-                eprintln!("terminal {seat}: clearing it away failed: {e}");
+                crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
             }
         }
         let state = self.area.join(super::super::STATE);
@@ -51,7 +52,8 @@ impl Controller<'_> {
         for entry in fs::read_dir(&state)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name == super::super::RECORDS {
+            // (The second one is the Finder's.)
+            if name == super::super::RECORDS || name == ".DS_Store" {
                 continue;
             }
             let known = seat_dir(self.area, &name).is_ok() && entry.file_type()?.is_dir();
@@ -93,8 +95,13 @@ impl Controller<'_> {
 
     /// Of a seat whose holder was lost: an error if anything of it may still
     /// run.
-    pub fn clear(&self, seat: &str) -> io::Result<()> {
+    pub fn clear(&self, seat: &str, birth: Uuid) -> io::Result<()> {
         let _owner = self.active()?;
+        let dir = seat_dir(self.area, seat)?;
+        let known = |dir| load::<Intent>(dir).is_ok_and(|i| i.birth != birth.to_string());
+        if !dir.try_exists()? || known(&dir.join("intent")) {
+            return Ok(()); // (that is another one's)
+        }
         match self.look(seat).now {
             Now::Gone => Ok(()),
             Now::Here(_) => Err(io::Error::other("its holder answers")),
@@ -106,7 +113,7 @@ impl Controller<'_> {
         let mut birth = None;
         let now = self
             .judge(seat, &mut birth)
-            .unwrap_or_else(|e| Now::Unsure(e.to_string()));
+            .unwrap_or_else(|e| Now::Unsure(said(&e)));
         Found {
             seat: seat.to_owned(),
             birth,
@@ -116,8 +123,10 @@ impl Controller<'_> {
 
     fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
         let dir = seat_dir(self.area, seat)?;
-        if fs::read_dir(&dir)?.next().is_none() {
-            // The host went before it could say what it was about to start.
+        let half = placement::cut_off(&dir)?;
+        if fs::read_dir(&dir)?.count() == half.len() {
+            // It could not even be said what was about to start.
+            half.iter().try_for_each(fs::remove_file)?;
             fs::remove_dir(&dir)?;
             return Ok(Now::Gone);
         }
@@ -129,21 +138,28 @@ impl Controller<'_> {
             Ok(Now::Gone)
         };
         let nobody = ProcessId { pid: 0, created: 0 };
-        let shell = match load::<ProcessId>(&dir.join(SHELL)) {
-            Ok(shell) => Some(shell),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
         let holder = identity(&dir);
         if intent.boot != super::super::identity::boot()? {
-            return gone(holder.unwrap_or(nobody), shell.unwrap_or(nobody));
+            return gone(holder.unwrap_or(nobody), nobody);
         }
+        let shell = match load::<Option<ProcessId>>(&dir.join(SHELL)) {
+            Ok(Some(shell)) => Some(shell),
+            Ok(None) if dir.join(NOT_STARTED).try_exists()? => Some(nobody),
+            Ok(None) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(nobody),
+            Err(e) => return Err(e),
+        };
         let Ok(holder) = holder else {
+            // (A program that was started had a holder that can be named.)
+            require(
+                shell == Some(nobody),
+                "it cannot be read which process keeps its terminal",
+            )?;
             // It was being started. It may still come, and then goes.
             let since = fs::metadata(dir.join("intent"))?.modified()?.elapsed();
             require(
                 since.is_ok_and(|since| since > UNDER_WAY),
-                "it was being started when the server ended",
+                "it was still being started",
             )?;
             return gone(nobody, nobody);
         };
@@ -151,13 +167,18 @@ impl Controller<'_> {
             match self.request(&dir, &intent, Action::Inspect) {
                 Ok(status) => return Ok(Now::Here(status)),
                 // (It may have gone just now.)
-                Err(e) if holder.is_running() => return Err(e),
+                Err(_) if holder.is_running() => {
+                    return Err(io::Error::other(
+                        "the process that keeps its terminal does not answer",
+                    ))
+                }
                 Err(_) => {}
             }
         }
-        let Some(shell) = shell else {
+        let shell = shell.ok_or_else(|| io::Error::other("its program may have been started"))?;
+        if shell == nobody {
             return gone(holder, nobody);
-        };
+        }
         if shell.is_running() {
             return Err(io::Error::other(format!(
                 "its program (PID {}) still runs, but its terminal is lost",
@@ -169,6 +190,14 @@ impl Controller<'_> {
             "processes that its program had started still run",
         )?;
         gone(holder, shell)
+    }
+}
+
+/// For a person: what the system calls an error says little.
+fn said(e: &io::Error) -> String {
+    match e.raw_os_error().is_some() || e.kind() == io::ErrorKind::InvalidData {
+        true => format!("what was noted down about its terminal cannot be read ({e})"),
+        false => e.to_string(),
     }
 }
 

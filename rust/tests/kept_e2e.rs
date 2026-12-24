@@ -136,8 +136,17 @@ impl Product {
         serde_json::from_slice(&body).unwrap()
     }
     fn open(&self) -> String {
+        let id = self.made();
+        // (On a busy computer the shell comes to the tab that is open.)
+        self.wait("no shell", || !self.kept || self.begun(&id));
+        id
+    }
+    fn made(&self) -> String {
         let made = self.json("POST", "/api/sessions", "{}");
         made["id"].as_str().unwrap().to_owned()
+    }
+    fn begun(&self, id: &str) -> bool {
+        fs::read(self.seat(id).join("shell")).is_ok_and(|shell| shell != b"null")
     }
     fn text(&self, id: &str) -> String {
         let path = format!("/api/transcript?session={id}&since=0");
@@ -189,6 +198,17 @@ impl Product {
     }
     fn seat(&self, id: &str) -> PathBuf {
         self.dir.join("pty-supervisor").join(id)
+    }
+    fn holder(&self, id: &str) -> u64 {
+        let result = fs::read(self.seat(id).join("result")).unwrap();
+        let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
+        result["started"]["pid"].as_u64().unwrap()
+    }
+    #[cfg(unix)]
+    fn quit(&mut self) {
+        let mut child = self.child.take().unwrap();
+        signal(child.id().into(), "-TERM");
+        child.wait().unwrap();
     }
 }
 impl Drop for Product {
@@ -555,12 +575,25 @@ fn a_program_that_is_not_there_leaves_nothing() {
     let said = [false, true].map(|kept| {
         let product = Product::with_shell(kept, "bt-no-such-program");
         let (status, body) = product.call("POST", "/api/sessions", "{}").unwrap();
-        assert_eq!(status, 500);
+        let mut body = String::from_utf8(body).unwrap();
+        // (Where that took long, the open tab says it.)
+        let late = kept && status == 200;
+        if late {
+            let made: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let id = made["id"].as_str().unwrap();
+            let said = "the shell could not be started: ";
+            product.wait("nothing was said", || product.text(id).contains(said));
+            let text = product.text(id);
+            let why = text.split_once(said).unwrap().1.split_once(']').unwrap().0;
+            body = format!(r#"{{"error":"spawn shell failed: {why}"}}"#);
+            product.call("DELETE", &format!("/sessions/{id}"), "");
+        }
+        assert!(late || status == 500, "{status}");
         product.nothing_is_left();
         let holders = product.dir.join("install/holders");
         assert!(fs::read_dir(holders).map_or(0, |d| d.count()) == 0);
         let dir = product.dir.file_name().unwrap().to_str().unwrap();
-        String::from_utf8(body).unwrap().replace(dir, "here")
+        body.replace(dir, "here")
     });
     assert_eq!(said[0], said[1]);
 }
@@ -643,6 +676,121 @@ fn a_tab_that_ends_slowly_holds_no_other_up() {
     assert!(longest < Duration::from_secs(1), "{longest:?}");
 }
 
+#[cfg(unix)]
+fn signal(pid: u64, what: &str) {
+    let done = Command::new("kill").args([what, &pid.to_string()]).status();
+    assert!(done.unwrap().success());
+}
+
+/// The second audit of #387, N3: nobody tells the end of a holder that was
+/// killed. Its seat goes all the same, and the stop waits for nothing.
+#[test]
+fn a_holder_that_was_killed_leaves_nothing_behind() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut product = Product::new(true);
+    let (id, other) = (product.open(), product.open());
+    product.type_line(&id, "echo here");
+    let shown = |id: &str, word: &str| product.text(id).matches(word).count() >= 2;
+    product.wait("no shell", || shown(&id, "here"));
+    let holder = product.holder(&id);
+    #[cfg(unix)]
+    signal(holder, "-KILL");
+    #[cfg(windows)]
+    {
+        let pid = holder.to_string();
+        let done = Command::new("taskkill").args(["/F", "/PID", &pid]).output();
+        assert!(done.unwrap().status.success());
+    }
+    product.wait("the tab is still open", || product.session(&id).is_none());
+    product.wait("its seat is still there", || !product.seat(&id).exists());
+    let records = product.dir.join("pty-supervisor/records");
+    product.wait("its record is still there", || {
+        fs::read_dir(&records).map_or(0, |d| d.count()) <= 1
+    });
+    product.type_line(&other, "echo there");
+    product.wait("the other tab", || shown(&other, "there"));
+    #[cfg(unix)]
+    {
+        let since = Instant::now();
+        product.quit();
+        assert!(since.elapsed() < Duration::from_secs(8), "{since:?}");
+        assert!(!product.dir.join("pty-supervisor").exists());
+    }
+}
+
+/// N2: a holder stops answering just before it is told to start the shell, and
+/// goes on later. It holds nobody up, and no shell is left that no tab has.
+#[cfg(unix)]
+#[test]
+fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
+    let product = Product::new(true);
+    product.open();
+    let state = product.dir.join("pty-supervisor");
+    let seats = || -> Vec<PathBuf> {
+        let all = fs::read_dir(&state).into_iter().flatten().flatten();
+        all.map(|e| e.path())
+            .filter(|p| p.file_name().is_some_and(|n| n.len() == 8))
+            .collect()
+    };
+    // It is stopped as soon as it can be, which may be too late.
+    let stopped = || -> (String, u64) {
+        for _ in 0..40 {
+            let found = Mutex::new(None);
+            let there = seats();
+            let id = thread::scope(|scope| {
+                scope.spawn(|| loop {
+                    let new = seats().into_iter().find(|seat| !there.contains(seat));
+                    let Some(new) = new else { continue };
+                    if new.join("shell").exists() {
+                        return;
+                    }
+                    let known = fs::read(new.join("startup")).unwrap_or_default();
+                    let known = serde_json::from_slice::<serde_json::Value>(&known);
+                    if let Some(pid) = known.ok().and_then(|v| v["process"]["pid"].as_u64()) {
+                        signal(pid, "-STOP");
+                        *found.lock().unwrap() = Some(pid);
+                        return;
+                    }
+                });
+                let since = Instant::now();
+                let id = product.made();
+                assert!(since.elapsed() < Duration::from_secs(9), "{since:?}");
+                id
+            });
+            let pid = found.lock().unwrap().take();
+            if let Some(pid) = pid.filter(|_| !product.seat(&id).join("shell").exists()) {
+                return (id, pid);
+            }
+            if let Some(pid) = pid {
+                signal(pid, "-CONT");
+            }
+            product.call("DELETE", &format!("/sessions/{id}"), "");
+            product.wait("the tab did not go", || !product.seat(&id).exists());
+        }
+        panic!("it was always too fast");
+    };
+    // It answers before bt has given up: the shell comes to its tab, and gets
+    // what was typed meanwhile.
+    let (id, holder) = stopped();
+    product.type_line(&id, "echo late-$((20 + 1))");
+    let longest = silence(&product, || thread::sleep(Duration::from_secs(1)));
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+    signal(holder, "-CONT");
+    product.wait("no shell", || product.text(&id).contains("late-21"));
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.wait("it did not go", || !product.seat(&id).exists());
+    // It answers when nobody wants it any more.
+    let (id, holder) = stopped();
+    let longest = silence(&product, || {
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+        thread::sleep(Duration::from_secs(35));
+    });
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+    assert!(product.seat(&id).exists());
+    signal(holder, "-CONT");
+    product.wait("it did not go", || !product.seat(&id).exists());
+}
+
 /// The holder of a closed tab does not answer for a while: it goes as soon
 /// as it does, and nobody waits for it.
 #[cfg(unix)]
@@ -650,18 +798,14 @@ fn a_tab_that_ends_slowly_holds_no_other_up() {
 fn a_holder_that_does_not_answer_is_let_go_later() {
     let product = Product::new(true);
     let id = product.open();
-    let holder = product.pids(&id)[0].to_string();
-    let signal = |what: &str| {
-        let done = Command::new("kill").args([what, &holder]).status();
-        assert!(done.unwrap().success());
-    };
+    let holder = product.holder(&id);
     let longest = silence(&product, || {
-        signal("-STOP");
+        signal(holder, "-STOP");
         product.call("DELETE", &format!("/sessions/{id}"), "");
         // Longer than a request waits for its answer.
         thread::sleep(Duration::from_secs(12));
         assert!(product.seat(&id).exists());
-        signal("-CONT");
+        signal(holder, "-CONT");
         product.wait("it is still there", || !product.seat(&id).exists());
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
@@ -677,4 +821,76 @@ fn a_holder_that_is_killed_ends_its_tab_only() {
     product.wait("the tab is still open", || product.session(&id).is_none());
     product.wait("its place was not cleared", || !product.seat(&id).exists());
     assert_eq!(product.session(&other).unwrap()["alive"], true);
+}
+
+/// The audit of #396, R1: a note that cannot be read is no start that was
+/// under way, however old it is. The program runs on, and gets no second one.
+#[test]
+fn a_seat_that_cannot_be_read_gets_no_second_program() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    let pids = product.pids(&id);
+    product.lose_the_host();
+    let seat = product.seat(&id);
+    let result = fs::read(seat.join("result")).unwrap();
+    fs::write(seat.join("result"), b"{").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(600);
+    let intent = fs::File::options().write(true).open(seat.join("intent"));
+    intent.unwrap().set_modified(old).unwrap();
+    product.start();
+    let tab = product.session(&id).unwrap();
+    assert!(tab["alive"] == false && tab["held"].is_string(), "{tab}");
+    product.lose_the_host();
+    // It can be read again: the same program goes on.
+    fs::write(seat.join("result"), result).unwrap();
+    product.start();
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    assert_eq!(product.pids(&id), pids);
+}
+
+/// R3: the server ended in the middle of a write in a seat's folder.
+#[test]
+fn a_write_that_was_cut_off_does_not_hold_a_tab() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    product.lose_the_host();
+    // Of a tab that goes on, and of one that was about to get its shell.
+    fs::write(product.seat(&id).join("lock.tmp.77"), b"half").unwrap();
+    let other = product.dir.join("pty-supervisor").join("a1b2c3d4");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("intent.tmp.77"), b"half").unwrap();
+    product.start();
+    assert!(!other.exists());
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+    let left = fs::read_dir(&product.dir).unwrap().flatten();
+    let left = left.filter(|e| e.file_name().to_string_lossy().contains("release"));
+    assert_eq!(left.count(), 0);
+}
+
+/// R2: a program that does not read what was typed keeps nobody waiting when
+/// the server comes back.
+#[cfg(unix)]
+#[test]
+fn a_program_that_does_not_read_holds_no_start_up() {
+    let mut product = Product::new(true);
+    let (id, other) = (product.open(), product.open());
+    product.type_line(&id, "stty raw -echo; echo r$((1 + 1)); sleep 600");
+    product.wait("no raw mode", || product.text(&id).contains("r2"));
+    let line = "x".repeat(4000);
+    for _ in 0..12 {
+        product.type_line(&id, &line);
+    }
+    thread::sleep(Duration::from_secs(1));
+    product.lose_the_host();
+    let since = Instant::now();
+    product.start();
+    assert!(since.elapsed() < Duration::from_secs(8), "{since:?}");
+    product.type_line(&other, "echo there-$((1 + 1))");
+    product.wait("the other tab", || product.text(&other).contains("there-2"));
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.wait("it did not go", || !product.seat(&id).exists());
 }

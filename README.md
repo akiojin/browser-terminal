@@ -111,7 +111,7 @@ directly. Humans can of course use it as a plain browser terminal too.
 - Double-click the active tab or press F2 to edit its name. To add a second
   line for the task, right-click the tab and choose **Edit name and subtitle…**.
   With a subtitle, the sidebar shows the name, subtitle and shell number in
-  that order. Clearing the subtitle restores the usual `shell-17 · build box`
+  that order. Clearing the subtitle restores the usual `build box · shell-17`
   label. Past sessions keep both fields.
 - Tabs can be put in any order: drag a tab up or down the list (or press
   Ctrl+Shift+↑ / ↓ on the focused tab). The order is kept by the server:
@@ -252,6 +252,12 @@ The config file is `config.toml` in the config directory:
 | Linux | `$XDG_CONFIG_HOME/browser-terminal` (`~/.config/browser-terminal`) |
 
 `sessions.json` (the saved sessions) and `audit.log` are kept beside it.
+
+What the server says about itself is in `logs/bt.log` there (at most about
+4 MB, with the file before it). "Developer mode" in the tray menu makes it
+say more, and adds a "Developer" submenu that opens it; neither needs a
+restart. It never holds what is typed or shown in a terminal, nor the
+token.
 
 The launcher (`bt`, `btw.exe`), the install layout with its two slots, and
 the self-update are described in [rust/README.md](rust/README.md).

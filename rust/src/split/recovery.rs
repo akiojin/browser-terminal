@@ -153,11 +153,7 @@ impl Evidence {
         // short for want of space, or back to the last record, or begun
         // again with more of what is in front, and the index was not written
         // after that. Its own header says where its bytes belong.)
-        check(
-            h.from.is_some_and(|from| from <= h.start)
-                && h.start <= h.end
-                && origin <= h.end,
-        )?;
+        check(h.from.is_some_and(|from| from <= h.start) && h.start <= h.end && origin <= h.end)?;
         let evidence = Evidence {
             file,
             origin,
@@ -384,6 +380,10 @@ pub struct Retained {
     /// This host started the PTY itself. Of any other there must be a
     /// record: one that is gone is not begun anew.
     pub started: bool,
+    /// Nobody has what is missing of the history in front of this place any
+    /// more, the holder included as far as this host can ask it: the history
+    /// goes on behind the hole. Otherwise a hole gets no receipt.
+    pub lost_to: Option<u64>,
 }
 
 /// What came of [`Writer::save_retained`].
@@ -455,7 +455,7 @@ impl Writer {
                     live: kept.seat.clone(),
                     saving: Saving::Enabled,
                 };
-                history.settle(index, &kept.point, kept.started)
+                history.settle(index, kept)
             })
             .collect();
         Kept { saved, seats }
@@ -495,6 +495,10 @@ impl Writer {
                 reached: before.history_end,
             },
         );
+        let proof = Proof {
+            reached: proof.reached.max(kept.lost_to.unwrap_or(0)),
+            ..proof
+        };
         self.proofs.insert(name.clone(), proof);
         let good = match (self.suspect.get(&name), before) {
             (Some(&good), Some(before)) => good.max(before.history_end),
@@ -533,6 +537,15 @@ impl Writer {
         Ok(())
     }
 
+    /// For the history of a tab that has no seat in this save any more: what
+    /// a write that failed left of it is taken off, to be written again.
+    pub(super) fn mend(&mut self, id: &str) {
+        let name = file_name("open", id);
+        if let Some(&good) = self.suspect.get(&name) {
+            let _ = self.cut_back(&name, good);
+        }
+    }
+
     fn flush(&mut self, store: &Path, id: &str) -> io::Result<()> {
         let name = file_name("open", id);
         // (What this save itself could not write.)
@@ -551,14 +564,15 @@ impl Writer {
 
 impl History {
     /// The record for `point`, once the history and `index` end there.
-    fn settle(&self, index: &Index, point: &Point, started: bool) -> io::Result<Receipt> {
+    fn settle(&self, index: &Index, kept: &Retained) -> io::Result<Receipt> {
+        let point = &kept.point;
         let mut disk = self.evidence_in(index)?;
         let to = Record::at(&self.live, point)?;
         check(disk.indexed == to.history_end && disk.end == to.history_end)?;
         disk.compare(to.history_end - point.tail.len() as u64, &point.tail)?;
         let before = match self.read() {
             Ok(before) => Some(before),
-            Err(e) if e.kind() == io::ErrorKind::NotFound && started => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && kept.started => None,
             Err(e) => return Err(e),
         };
         if let Some(before) = &before {
@@ -568,7 +582,7 @@ impl History {
         let reached = before
             .as_ref()
             .map_or(self.live.history_start, |before| before.history_end);
-        check(disk.origin <= reached)?;
+        check(disk.origin <= reached.max(kept.lost_to.unwrap_or(0)))?;
         if before.as_ref() == Some(&to) {
             self.sync_records()?;
         } else {

@@ -175,6 +175,7 @@ impl Core {
         session.cwd = cwd.to_string_lossy().into_owned();
         session.started(worker);
         session.alive = true;
+        session.held = None;
         session.away.clear();
         session.osc7 = Osc7Tracker::default();
         session.titles = TitleTracker::default();
