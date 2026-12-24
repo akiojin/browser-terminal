@@ -654,14 +654,9 @@ fn a_program_prints_on_over_a_restart() {
     let host = world.start_host(&[KEEP]);
     world.wait_serving(OLD);
     let id = world.create_session("build");
-    let count = "i=0; while [ $i -lt 3000 ]; do i=$((i+1)); echo \"<$i>\"; sleep 0.003; done";
-    assert_eq!(world.exec_line(&id, count).status, 200);
-    wait_for("output", Duration::from_secs(20), || world.transcript(&id).contains("<100>"));
+    let counts = Counts::start(world, &id);
     let (said, code) = restart(world);
     assert_eq!(code, 0, "{said}\n{}", host.output());
-    wait_for("the rest", Duration::from_secs(60), || world.transcript(&id).contains("<3000>"));
-    let text = world.transcript(&id);
-    let said: Vec<u32> = text.split('<').filter_map(|t| t.split('>').next()?.parse().ok()).collect();
-    assert!(said.iter().copied().eq(1..=3000), "{said:?}");
+    counts.finish(&host);
     kept.close();
 }
