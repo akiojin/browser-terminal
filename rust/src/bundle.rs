@@ -398,7 +398,7 @@ pub fn assemble(from: &Collected, secrets: &Secrets) -> Value {
             "searched_for": [
                 secrets.about_the_token(),
                 if from.private_values_known {
-                    "The private values of the managed profiles, line by line: no line of 8 characters or more is in it. Shorter ones were not looked for."
+                    "The private values of the managed profiles, line by line: no line of 8 characters or more is in it, except where one is the same as a word this program itself writes (a name, a state, its own version). Shorter ones were not looked for."
                 } else {
                     "NOT the private values of the managed profiles: profiles.json could not be read. (Nothing here is taken from it.)"
                 },
@@ -817,6 +817,8 @@ mod tests {
         });
         let file = assemble(&from, &secrets);
         assert_eq!((&file["sessions"][0]["cwd"], &file["product"]["target"]), (&json!("<redacted>"), &json!(build::TARGET)));
+        // (Such a word is in the file, and the file says so.)
+        assert!(file["contents"]["searched_for"][1].as_str().unwrap().contains("except where one is the same as a word this program itself writes"));
         assert_eq!(secrets.found_in(&serde_json::to_vec(&file).unwrap()), None);
     }
 
