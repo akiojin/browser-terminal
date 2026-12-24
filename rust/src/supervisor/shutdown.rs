@@ -341,7 +341,8 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
         return Err(invalid("no state of any holder"));
     }
     let _turn = turn();
-    let mut asked: Vec<_> = requests(area)?.readable;
+    let found = requests(area)?.readable;
+    let mut asked = found.clone();
     asked.retain(|r| r.writer == writer && r.targets.iter().any(|t| targets.contains(t)));
     let new: Vec<_> = targets.into_iter().filter(|t| !asked.iter().any(|r| r.targets.contains(t))).collect();
     if new.is_empty() {
@@ -356,6 +357,18 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     if let Err(e) = save(&own.join(REQUEST), &request) {
         let _ = fs::remove_dir(&own);
         return Err(e);
+    }
+    // A holder that has said its word to an older request may be gone before
+    // it sees this one. (It looks for this one after its word: see `tell_all`.)
+    for older in &found {
+        for target in request.targets.iter().filter(|t| older.targets.contains(t)) {
+            for name in [target.birth.to_string(), format!("{}{GONE}", target.birth)] {
+                if let Word::Is(said) = word::<serde_json::Value>(&dir(area, older.id).join(&name)) {
+                    // (What is not carried over can still be seen by a writer.)
+                    let _ = save(&own.join(&name), &said);
+                }
+            }
+        }
     }
     asked.push(request);
     Ok(asked)
@@ -377,6 +390,7 @@ fn private(path: &Path) -> io::Result<()> {
 /// `Err` they go on when this process ends: there is nothing to wait for.
 pub fn saved(area: &Path, request: &Request, how: Save) -> io::Result<()> {
     own(request)?;
+    let _turn = turn();
     tell(area, SAVED, request, &Saved { how })
 }
 
@@ -462,23 +476,35 @@ pub fn gone(area: &Path, birth: Uuid, evidence: &str) -> io::Result<()> {
     if evidence.is_empty() {
         return Err(invalid("no evidence"));
     }
+    let _turn = turn();
     let what = Gone { by: ProcessId::current(), evidence: evidence.to_owned() };
     tell_all(area, birth, &format!("{birth}{GONE}"), &what, |target| {
         if target.holder.is_running() { Err(invalid("its holder is running")) } else { Ok(()) }
     })
 }
 
-/// To every request that names this start.
+/// To every request that names this start, one that comes meanwhile too.
 fn tell_all(area: &Path, birth: Uuid, name: &str, what: &impl Serialize, allowed: impl Fn(&Target) -> io::Result<()>) -> io::Result<()> {
-    let found = requests(area)?;
-    let mut told = Err(invalid("not asked for"));
-    let mut failed = if found.unreadable.is_empty() { Ok(()) } else { Err(invalid("a request that cannot be read")) };
-    for request in &found.readable {
-        let Some(target) = request.target(birth) else { continue };
-        told = Ok(());
-        failed = failed.and(allowed(target).and_then(|_| tell(area, name, request, what)));
+    let mut told = BTreeSet::new();
+    let mut failed = Ok(());
+    loop {
+        let found = requests(area)?;
+        let before = told.len();
+        for request in &found.readable {
+            let Some(target) = request.target(birth) else { continue };
+            if told.insert(request.id) {
+                failed = failed.and(allowed(target).and_then(|_| tell(area, name, request, what)));
+            }
+        }
+        if told.len() > before {
+            continue;
+        }
+        return match failed {
+            Ok(()) if told.is_empty() => Err(invalid("not asked for")),
+            Ok(()) if !found.unreadable.is_empty() => Err(invalid("a request that cannot be read")),
+            other => other,
+        };
     }
-    told.and(failed)
 }
 
 /// Everything there is to know about a request. What cannot be read is said
@@ -523,6 +549,7 @@ pub fn wait(area: &Path, requests: &[Request], limit: Duration) -> (Vec<Standing
             std::thread::sleep(Duration::from_millis(50));
             continue;
         }
+        let _turn = turn();
         let mut recorded = Ok(());
         for s in &now {
             let open: BTreeSet<_> = s.open().iter().map(|t| t.birth.to_string()).collect();

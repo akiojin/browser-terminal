@@ -143,6 +143,65 @@ fn an_older_shutdown_does_not_stand_in_for_this_one() {
     assert!(clear(&area.0, &first).unwrap(), "it is gone, and that is no 'not yet'");
 }
 
+/// A holder that has said its word looks no more: the next writer asks
+/// before its process is gone, or a moment after.
+#[test]
+fn a_word_said_before_is_not_lost_to_a_later_request() {
+    let area = Area::new();
+    let mut holder = Process::new();
+    let mut targets = seats(3);
+    targets[0].holder = holder.1;
+    let first = asked_by(&area, accepted(&area, &targets), ended());
+    reclaim(&area, &targets[0]).unwrap();
+    gone(&area.0, targets[1].birth, "looked").unwrap();
+    let second = accepted(&area, &targets);
+    assert!(matches!(standing(&area.0, &second).seats[0].1, Seat::Ending(_)));
+    holder.end();
+    assert_eq!((open(&area, &first), open(&area, &second)), (targets[2..].to_vec(), targets[2..].to_vec()));
+    // The words of another start are not carried over.
+    let other = Target { birth: Uuid::new_v4(), ..targets[0].clone() };
+    let third = accepted(&area, std::slice::from_ref(&other));
+    assert_eq!(open(&area, &third), [other]);
+}
+
+/// …and one that comes while the word is being said hears it too.
+#[test]
+fn a_word_reaches_a_request_that_comes_meanwhile() {
+    for _ in 0..30 {
+        let area = Area::new();
+        let targets = seats(1);
+        let first = asked_by(&area, accepted(&area, &targets), ended());
+        let second = std::thread::scope(|s| {
+            let asked = s.spawn(|| accepted(&area, &targets));
+            // (Whoever is refused, as on Windows, tries again: so does a holder.)
+            while reclaim(&area, &targets[0]).is_err() {}
+            asked.join()
+        });
+        // (`accepted` wants one answer of its own: the older one is another's.)
+        assert_eq!((open(&area, &first), open(&area, &second.unwrap())), (vec![], vec![]));
+    }
+}
+
+/// Two ways to quit at once: both write the same files.
+#[test]
+fn two_quits_at_once_do_not_spoil_each_others_records() {
+    let area = Area::new();
+    let request = accepted(&area, &seats(1));
+    std::thread::scope(|s| {
+        for how in [Save::Done, Save::NotKept] {
+            let (area, request) = (&area, &request);
+            s.spawn(move || {
+                for _ in 0..50 {
+                    saved(&area.0, request, how).unwrap();
+                    assert!(wait(&area.0, std::slice::from_ref(request), Duration::ZERO).1.is_ok());
+                }
+            });
+        }
+    });
+    let now = standing(&area.0, &request);
+    assert!(matches!((now.saved, now.left), (Word::Is(_), Word::Is(_))));
+}
+
 #[test]
 fn nothing_is_written_when_nothing_is_held() {
     let area = Area::new();
@@ -330,7 +389,7 @@ fn the_watch_goes_by_the_save_the_writers_end_or_the_grace() {
 }
 
 /// AC-14: the writer is killed right after the request, during the final
-/// save, or when some of the seats are gone. The others end all the same.
+/// save (on disk the same thing), or when some of the seats are gone. The others end all the same.
 #[test]
 fn the_seats_end_whenever_the_writer_is_lost() {
     for lost_after in ["request", "some seats"] {
