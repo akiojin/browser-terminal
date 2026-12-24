@@ -196,7 +196,12 @@ impl Machine {
     /// `dir`: its own product — the process that answers runs, as the
     /// system says, from one of its slots — or not (FR-20).
     fn serving(&self, dir: &Path) -> Serving {
-        match self.answerer() {
+        self.seen_from(dir, self.answerer())
+    }
+
+    /// What answered, seen from the install in `dir`.
+    fn seen_from(&self, dir: &Path, answered: Answerer) -> Serving {
+        match answered {
             Answerer::Nobody => Serving::Nobody,
             Answerer::Stranger => Serving::Stranger,
             Answerer::Product { pid, version } => {
@@ -217,6 +222,20 @@ impl Machine {
                 }
             }
         }
+    }
+
+    /// The files the processes on the port run from, as the system says:
+    /// of the process that names itself, or of the listeners where it does
+    /// not. `None` for one that cannot be seen.
+    fn images_on_the_port(&self, answered: &Answerer) -> Vec<Option<PathBuf>> {
+        let pids = match answered {
+            Answerer::Nobody => Vec::new(),
+            Answerer::Product { pid, .. } => vec![*pid],
+            Answerer::Stranger => {
+                config::load_existing(&self.config_file).ok().and_then(|loaded| session::listeners(loaded.cfg.port).ok()).unwrap_or_default()
+            }
+        };
+        pids.into_iter().map(process::image_path).collect()
     }
 
     /// The configured port can be bound: nobody holds it.
@@ -1006,9 +1025,49 @@ fn run_node(node: &NodeInstall, verb: Verb) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&ran.stdout).into_owned())
 }
 
+/// Everything on the port is a `node` program, and that is seen.
+fn only_node(images: &[Option<PathBuf>]) -> bool {
+    !images.is_empty() && images.iter().all(|image| upgrade::kind_of(image.as_deref()) == upgrade::Kind::Node)
+}
+
+/// The Rust product is on the port, by the file it runs from.
+fn rust_product(images: &[Option<PathBuf>]) -> bool {
+    images.iter().flatten().any(|image| upgrade::kind_of(Some(image)) == upgrade::Kind::Rust || install::is_product_file(image))
+}
+
+/// The user went back to the Node version (FR-18) after a switch that was
+/// completed: it is registered for the login again, or something that is not
+/// this install's product serves.
+fn node_is_back(machine: &Machine, dir: &Path) -> Result<bool, String> {
+    if machine.registered(dir)?.node_registered() {
+        return Ok(true);
+    }
+    Ok(match machine.serving(dir) {
+        Serving::Nobody | Serving::Ours { .. } => false,
+        Serving::Stranger => true,
+        Serving::Elsewhere { version, image, .. } => image.is_some() || version != crate::update::build::version(),
+    })
+}
+
+/// The install is there and its confirmed slot holds another product than
+/// this one: its record.
+fn another_version_installed(dir: &Path, this: &Path) -> Result<Option<Selection>, String> {
+    let Ok(record) = selection::read(dir) else { return Ok(None) };
+    let confirmed = layout::product_path(dir, record.confirmed());
+    if !confirmed.is_file() || place::same_bytes(this, &confirmed).map_err(|e| format!("cannot compare with {}: {e}", confirmed.display()))? {
+        return Ok(None);
+    }
+    Ok(Some(record))
+}
+
+fn this_file() -> Result<PathBuf, String> {
+    std::env::current_exe().map_err(|e| format!("this program's own file cannot be found: {e}"))
+}
+
 /// Step 1: is everything as the switch needs it? Changes nothing, starts
-/// and stops nothing. Returns how things are.
-fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Initial, String> {
+/// and stops nothing. Returns how things are. `again`: a switch was
+/// completed here before, and the Node version is back (FR-34).
+fn check(options: &Options, node: &NodeInstall, machine: &Machine, again: bool) -> Result<Initial, String> {
     let nothing = "Nothing was changed.";
     // What the login starts comes first: where that is the Rust version,
     // nothing said about the Node version's tree would be of use — or safe.
@@ -1038,18 +1097,49 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
             return Err(why);
         }
     }
+    // This install's own product serves: there is nothing to switch, and the
+    // Node version's `stop` would end it on some systems.
+    if let Serving::Ours { process, version, .. } = machine.seen_from(&options.dir, answered.clone()) {
+        return Err(upgrade::serves_already(&version, process.pid, &node.cli(), &found.node));
+    }
     let who = Who::of(&answered);
     let node_running = match (status.server, who) {
         (Server::Running, Who::Other(_)) => true,
         (Server::Stopped, Who::Nobody) => false,
-        (_, Who::Rust(pid)) => return Err(format!("the Rust version already serves on the port (pid {pid}); there is nothing to switch. {nothing}")),
+        (_, Who::Rust(pid)) => return Err(upgrade::serves_already(crate::update::build::version(), pid, &node.cli(), &found.node)),
         (server, who) => return Err(format!("the Node version says its server is {server:?}, but on the port there is {who:?}. {nothing}")),
     };
     if let Some(other) = &found.elsewhere {
         return Err(upgrade::registered_elsewhere(other, &options.dir));
     }
-    if found.entry {
+    // A Node version that serves or is registered next to the entry is there
+    // to be switched from (FR-34); without one there is nothing to do.
+    if found.entry && !node_running && !found.node_registered() {
         return Err(format!("the fixed entry of {} is already registered for the login; there is nothing to switch. {nothing}", options.dir.display()));
+    }
+    if again || found.entry {
+        // The Rust version was in use here: what holds the port is taken for
+        // the Node version only where it is seen to be one.
+        if node_running && !only_node(&machine.images_on_the_port(&answered)) {
+            return Err(upgrade::not_seen_to_be_node());
+        }
+        // One of this install's that is alive without serving has the data:
+        // this version could not start next to it.
+        if selection::read(&options.dir).is_ok() {
+            match lock::become_host(&options.dir) {
+                Ok(Some(_free)) => {}
+                Ok(None) => return Err(upgrade::alive_without_serving(&options.dir)),
+                Err(e) => return Err(format!("the locks of {} cannot be looked at: {e}. {nothing}", options.dir.display())),
+            }
+        }
+    }
+    if let Some(record) = another_version_installed(&options.dir, &this_file()?)? {
+        let installed = layout::product_path(&options.dir, record.confirmed());
+        let version = install::probe_product(&installed, install::PROBE_TIMEOUT)
+            .map_err(|why| format!("what is installed in {} (slot {}) does not say which version it is: {why}. {nothing}", options.dir.display(), record.confirmed()))?;
+        if let Some(why) = upgrade::refusal(&version, crate::update::build::version(), &options.dir) {
+            return Err(upgrade::switch_with_the_installed(&why, &installed, &options.dir, &node.tree));
+        }
     }
     if machine.in_node_session(who) {
         return Err(session::warning(&node.tree, false));
@@ -1210,6 +1300,9 @@ fn advance(dir: &Path, record: &mut Record, reached: Reached) -> Result<(), Stri
 /// a failed step calls for recovery (FR-11).
 enum SwitchError {
     InNodeSession,
+    /// What is on the port is not the Node version: it is left alone, and
+    /// the switch stays where it got to.
+    NotNode(String),
     Failed(String),
 }
 
@@ -1229,6 +1322,14 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
         match progress::next(record.reached, seen) {
             Next::Place => {
                 fail_at("place")?;
+                // An older version of this product is there: it is brought
+                // up first — files and record only (FR-25); the Node version
+                // goes on serving.
+                let this = this_file()?;
+                if let Some(there) = another_version_installed(dir, &this)? {
+                    let files_only = Options { autostart: false, start: false, ..options.clone() };
+                    bring_up(&files_only, machine, there, &this, false, Serving::Nobody)?;
+                }
                 let placed = place_install(dir)?;
                 say(format!("step 2: {} in {} (slot {})", if placed.fresh { "placed" } else { "already placed" }, dir.display(), placed.slot));
                 advance(dir, record, Reached::Placed)?;
@@ -1246,6 +1347,11 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                 if seen.node_running {
                     if machine.in_node_session(who) {
                         return Err(SwitchError::InNodeSession);
+                    }
+                    // (Also on a run that goes on: who serves may have
+                    // changed since step 1.)
+                    if rust_product(&machine.images_on_the_port(&machine.answerer())) {
+                        return Err(SwitchError::NotNode(upgrade::rust_in_the_way()));
                     }
                     let reading = store::read_store(&store::store_path(&machine.config_dir()));
                     let sessions: Vec<String> = reading.plan.sessions.iter().map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone())).collect();
@@ -1348,7 +1454,11 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
     let tree = std::path::absolute(tree).map_err(|e| format!("{}: {e}", tree.display()))?;
     let node = NodeInstall { node: options.node.clone(), tree, config: machine.config_file.clone() };
     let dir = options.dir.as_path();
-    let mut record = match progress::read(dir).map_err(|e| e.to_string())? {
+    let recorded = progress::read(dir).map_err(|e| e.to_string())?;
+    // The record of a completed switch says nothing about a Node version the
+    // user has gone back to since: that is switched from anew (FR-34).
+    let again = recorded.as_ref().is_some_and(|record| record.reached == Reached::Done) && node_is_back(machine, dir)?;
+    let mut record = match recorded.filter(|_| !again) {
         Some(record) if record.initial.node_tree != node.tree => {
             return Err(format!("a switch from {} was begun here; run the installer with that tree", record.initial.node_tree.display()))
         }
@@ -1364,7 +1474,10 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             record
         }
         None => {
-            let initial = check(options, &node, machine)?;
+            let initial = check(options, &node, machine, again)?;
+            if again {
+                say("a switch was completed here before, and the Node version is back: switching from it again");
+            }
             say(format!(
                 "step 1: the Node version in {} is {} and {} for the login",
                 node.tree.display(),
@@ -1400,6 +1513,7 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             Ok(())
         }
         Err(SwitchError::InNodeSession) => Err(session::warning(&node.tree, true)),
+        Err(SwitchError::NotNode(why)) => Err(why),
         Err(SwitchError::Failed(why)) => {
             if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
                 return Err(format!("{why}\nRecovery deferred. {blocked}"));

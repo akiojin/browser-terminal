@@ -158,6 +158,53 @@ pub fn alive_without_serving(install: &Path) -> String {
     )
 }
 
+/// A switch is asked for, and the Rust version serves already. `registered`:
+/// what is registered for the login of the Node version, described; `cli` is
+/// that version's command line. Its `autostart off` does not stop a server;
+/// what it takes away of the entry's, a first install registers again (and
+/// it does not know macOS's older agent).
+pub fn serves_already(version: &str, pid: u32, cli: &Path, registered: &[String]) -> String {
+    let serves = format!("the Rust version already serves on the port ({version}, pid {pid}); there is nothing to switch.");
+    if registered.is_empty() {
+        return format!("{serves} Nothing was changed.");
+    }
+    let older = super::registrations::NODE_SERVER_AGENT;
+    let agent = if registered.iter().any(|one| one.contains(older)) { format!(", and move {older}.plist out of the LaunchAgents directory") } else { String::new() };
+    format!(
+        "{serves} The Node version is still registered for the login ({}). To take that away, run `node \"{}\" autostart off`{agent}; \
+         then run the installer again without --from-node, which registers the Rust version. Nothing was changed.",
+        registered.join("; "),
+        cli.display()
+    )
+}
+
+/// The Rust version was in use in this install, and what serves now is not
+/// seen to be the Node version (FR-34).
+pub fn not_seen_to_be_node() -> String {
+    "something serves on the configured port, and it is not seen to be the Node version (a `node` program), so the switch does not stop it. \
+     End it yourself, then run the installer again without --from-node. Nothing was changed."
+        .to_string()
+}
+
+/// A switch that was begun goes on, and the Rust product serves where the
+/// Node version did.
+pub fn rust_in_the_way() -> String {
+    "a Rust version of browser-terminal serves on the configured port, not the Node version, so the switch does not stop it. \
+     Quit it (its tray menu's Quit), then run the same command again: the switch goes on from where it is."
+        .to_string()
+}
+
+/// The install holds a version this installer does not replace (`why`): that
+/// version's own file does the switch.
+pub fn switch_with_the_installed(why: &str, installed: &Path, install: &Path, tree: &Path) -> String {
+    format!(
+        "{why} To switch from the Node version to the installed one, run: \"{}\" install --dir \"{}\" --from-node \"{}\"",
+        installed.display(),
+        install.display(),
+        tree.display()
+    )
+}
+
 /// An update is on trial in this install right now.
 pub fn on_trial(install: &Path) -> String {
     format!("an update is being applied in {} right now; run the installer again when that is over. Nothing was changed.", install.display())
