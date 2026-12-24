@@ -191,6 +191,14 @@ fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
+/// The values that are never shown (FR-4), for whoever has to make sure
+/// that a text holds none of them (BT-006 FR-34). Unlike [`Catalog::load`]
+/// this only reads. No file: no values.
+pub fn private_values(path: &Path) -> Result<Vec<String>, Error> {
+    let env = Catalog::read(path)?.data.profiles.into_iter().flat_map(|p| p.env);
+    Ok(env.filter(|v| v.mode == Mode::Private).map(|v| v.value).collect())
+}
+
 impl Catalog {
     // Called by the serving host only, never by a trial candidate.
     pub fn load(path: &Path) -> Result<Self, Error> {

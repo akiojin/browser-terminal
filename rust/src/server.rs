@@ -505,8 +505,14 @@ async fn agent_close(req: Request, query: Option<&str>) -> Option<Close> {
 /// connection with no byte of the answer).
 async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
+    let asked = crate::applog::debug_on().then(|| asked_for(&state, &parts));
     let body = Arc::new(std::sync::Mutex::new(body));
     let response = answer(state, Request::from_parts(parts, Body::new(SharedBody(body.clone())))).await;
+    match asked {
+        Some(Some((from, asked))) => crate::log_debug!("http: {asked} -> {} in {} ms", response.status().as_u16(), from.elapsed().as_millis()),
+        Some(None) => strangers_request(),
+        None => {}
+    }
     // (The handler is done with the request: nobody else holds the body.
     // If somebody did, it is theirs to read.)
     if let Ok(body) = Arc::try_unwrap(body) {
@@ -517,6 +523,28 @@ async fn http(State(state): State<Arc<AppState>>, req: Request) -> Response {
         }
     }
     response
+}
+
+/// A request as the log says it, and when it came; `None` for one without
+/// the token. (The path alone: a query can carry the token, or words
+/// searched for.)
+fn asked_for(state: &AppState, parts: &axum::http::request::Parts) -> Option<(std::time::Instant, String)> {
+    let path = parts.uri.path();
+    is_authorized(state, &parts.method, path, &parts.headers, parts.uri.query(), false)
+        .then(|| (std::time::Instant::now(), format!("{:.16} {}", parts.method.as_str(), crate::applog::clipped(path, 200))))
+}
+
+/// Requests without the token are only counted, and the count is a line
+/// once a minute at the most: who has no token must not be able to push
+/// the other lines out of the log.
+fn strangers_request() {
+    static SEEN: std::sync::Mutex<(u64, Option<std::time::Instant>)> = std::sync::Mutex::new((0, None));
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.0 += 1;
+    if seen.1.is_none_or(|said| said.elapsed() >= Duration::from_secs(60)) {
+        crate::log_debug!("http: {} requests without the token since the last such line", seen.0);
+        *seen = (0, Some(std::time::Instant::now()));
+    }
 }
 
 async fn answer(state: Arc<AppState>, req: Request) -> Response {
@@ -602,7 +630,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 tokio::spawn(async move { resident::apply(&host, &cfg, &coordinator, &body).await })
                     .await
                     .unwrap_or_else(|err| {
-                        eprintln!("update: apply task failed: {err}");
+                        crate::log_warn!("update: apply task failed: {err}");
                         (500, json!({ "state": "error", "error": "update task failed" }))
                     })
             };
@@ -632,7 +660,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
                 page
             }
             Err(e) => {
-                eprintln!("cannot read the UI page: {e}");
+                crate::log_warn!("cannot read the UI page: {e}");
                 empty(StatusCode::INTERNAL_SERVER_ERROR)
             }
         };
@@ -1492,7 +1520,7 @@ async fn history_text(state: &AppState, id: String, tail: Option<usize>) -> Resp
                 Err(e) => {
                     let again = matches!(e, OlderError::NotYet);
                     if !again {
-                        eprintln!("history of {session}: {e:?}");
+                        crate::log_warn!("history of {session}: {e:?}");
                     }
                     // (Nothing was sent: the answer says so. After the
                     // first piece the body just ends.)
@@ -1650,7 +1678,7 @@ async fn older(state: &AppState, id: String, before: u64, max: u64) -> Response 
             Ok(Err(OlderError::Gone)) => empty(StatusCode::GONE),
             Ok(Err(OlderError::NotAPlace)) => empty(StatusCode::CONFLICT),
             Ok(Err(OlderError::Io(e))) => {
-                eprintln!("history of {id}: {e}");
+                crate::log_warn!("history of {id}: {e}");
                 empty(StatusCode::INTERNAL_SERVER_ERROR)
             }
             Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1674,7 +1702,7 @@ async fn past_preview(state: &AppState, id: String) -> Response {
             response
         }
         Ok(Err(e)) => {
-            eprintln!("preview of {id}: {e}");
+            crate::log_warn!("preview of {id}: {e}");
             empty(StatusCode::INTERNAL_SERVER_ERROR)
         }
         Err(_) => empty(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1713,6 +1741,9 @@ async fn ws_upgrade(
     // A plain request to /ws is just an unknown path.
     let Ok(upgrade) = upgrade else { return empty(StatusCode::NOT_FOUND) };
     if !is_authorized(&state, &Method::GET, uri.path(), &headers, uri.query(), true) {
+        if crate::applog::debug_on() {
+            strangers_request();
+        }
         return (StatusCode::UNAUTHORIZED, [(header::CONNECTION, "close")]).into_response();
     }
     // No attach before the restore at start has been executed: the client
@@ -1744,9 +1775,11 @@ async fn ws_upgrade(
     let resume = ResumeRequest::from_query(uri.query());
     // Counted from here: the connection exists before its task first runs.
     let open = state.sockets.enter();
+    crate::log_debug!("ws: a page connected ({} connections)", state.sockets.open());
     upgrade.on_upgrade(move |socket| async move {
         serve_socket(socket, coordinator, target, audit, backlog, resumable, resume).await;
         drop(open);
+        crate::log_debug!("ws: a connection ended ({} connections)", state.sockets.open());
     })
 }
 

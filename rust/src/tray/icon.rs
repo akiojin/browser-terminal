@@ -4,12 +4,14 @@
 //!
 //! The menu is built ONCE, with every item of the model in its place.
 //! From then on a state reaches it only as changes to those items (BT-005
-//! FR-6): nothing is appended, removed or rebuilt.
+//! FR-6): nothing is appended, removed or rebuilt. The one exception is
+//! the submenu for developers (FR-23), which is built once as well and
+//! goes into the menu, and out of it, as a whole.
 
-use super::model::{self, badge, Item, ItemId, State, GROUPS};
+use super::model::{self, badge, Item, ItemId, State, DEVELOPER_ID, DEVELOPER_TITLE, GROUPS};
 use super::ToIcon;
 use std::sync::mpsc;
-use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, MenuItemKind, PredefinedMenuItem, Submenu};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 /// The icons, as the Node version ships them: plain, and with the badge
@@ -119,6 +121,64 @@ pub(super) struct Up {
     entries: Vec<Entry>,
     shown: Vec<Item>,
     badged: bool,
+    developer: Developer,
+}
+
+/// The submenu for developers (FR-23): made once, with its items, and in
+/// the menu while Developer mode is on.
+struct Developer {
+    menu: Menu,
+    submenu: Submenu,
+    entries: Vec<Entry>,
+    shown: Vec<Item>,
+}
+
+impl Developer {
+    fn new(menu: Menu, state: &State) -> Result<Developer, String> {
+        let shown = model::developer_items(state);
+        let entries: Vec<Entry> = shown.iter().map(Entry::new).collect();
+        let submenu = Submenu::with_id(DEVELOPER_ID, DEVELOPER_TITLE, true);
+        for entry in &entries {
+            submenu.append(entry.as_item()).map_err(|e| e.to_string())?;
+        }
+        let developer = Developer { menu, submenu, entries, shown };
+        developer.place(state)?;
+        Ok(developer)
+    }
+
+    /// Where it is in the native menu, if it is there.
+    fn position(&self) -> Option<usize> {
+        self.menu.items().iter().position(|item| item.id().0 == DEVELOPER_ID)
+    }
+
+    /// Put the submenu into the menu — right under "Developer mode" — or
+    /// take it out, as `state` says.
+    fn place(&self, state: &State) -> Result<(), String> {
+        match (model::shows_developer(state), self.position()) {
+            (true, None) => {
+                let above = ItemId::Channel.name();
+                let at = self.menu.items().iter().position(|item| item.id().0 == above).ok_or("the menu has no Developer mode")?;
+                self.menu.insert(&self.submenu, at + 1).map_err(|e| e.to_string())
+            }
+            (false, Some(_)) => self.menu.remove(&self.submenu).map_err(|e| e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
+    fn show(&mut self, state: &State) {
+        let new = model::developer_items(state);
+        for ((entry, old), new) in self.entries.iter().zip(&self.shown).zip(&new) {
+            entry.change(old, new);
+        }
+        self.shown = new;
+        if let Err(why) = self.place(state) {
+            crate::log_warn!("tray: the submenu for developers: {why}");
+        }
+    }
+
+    fn read(&self) -> Option<Vec<Item>> {
+        self.position().map(|_| self.entries.iter().zip(&self.shown).map(|(entry, item)| entry.read(item.id)).collect())
+    }
 }
 
 impl Up {
@@ -131,7 +191,7 @@ impl Up {
         picked: Box<dyn Fn(ItemId) + Send + Sync>,
         opened: Box<dyn Fn() + Send + Sync>,
     ) -> Result<Up, String> {
-        let (tray, entries) = build(state)?;
+        let (tray, entries, developer) = build(state)?;
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
             if let TrayIconEvent::Click { button, button_state, .. } = event {
                 if opens_menu(button, button_state) {
@@ -144,7 +204,7 @@ impl Up {
                 picked(id);
             }
         })));
-        Ok(Up { tray, entries, shown: model::items(state), badged: badge(state) })
+        Ok(Up { tray, entries, shown: model::items(state), badged: badge(state), developer })
     }
 
     /// Carry out everything the owner has sent. `false`: the icon is to
@@ -158,6 +218,7 @@ impl Up {
                         entry.change(old, new);
                     }
                     self.shown = new;
+                    self.developer.show(&state);
                     if badge(&state) != self.badged {
                         self.badged = badge(&state);
                         if let Ok(icon) = icon(self.badged) {
@@ -170,6 +231,13 @@ impl Up {
                 }
                 Ok(ToIcon::Read(reply)) => {
                     let _ = reply.send(self.entries.iter().zip(&self.shown).map(|(entry, item)| entry.read(item.id)).collect());
+                }
+                Ok(ToIcon::ReadOrder(reply)) => {
+                    let named = |item: &MenuItemKind| (!matches!(item, MenuItemKind::Predefined(_))).then(|| item.id().0.clone());
+                    let _ = reply.send(self.developer.menu.items().iter().filter_map(named).collect());
+                }
+                Ok(ToIcon::ReadDeveloper(reply)) => {
+                    let _ = reply.send(self.developer.read());
                 }
                 Ok(ToIcon::Close) | Err(mpsc::TryRecvError::Disconnected) => return false,
                 Err(mpsc::TryRecvError::Empty) => return true,
@@ -197,7 +265,7 @@ fn opens_menu(button: MouseButton, state: MouseButtonState) -> bool {
 }
 
 /// The menu for `state` and its items, in the model's order.
-fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
+fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>, Developer), String> {
     let shown = model::items(state);
     let entries: Vec<Entry> = shown.iter().map(Entry::new).collect();
     let menu = Menu::new();
@@ -211,6 +279,7 @@ fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
             menu.append(entries[at].as_item()).map_err(|e| e.to_string())?;
         }
     }
+    let developer = Developer::new(menu.clone(), state)?;
     let builder = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip(TOOLTIP);
     #[cfg(target_os = "macos")]
     let builder = builder.with_icon_templated(icon(badge(state))?);
@@ -219,7 +288,7 @@ fn build(state: &State) -> Result<(TrayIcon, Vec<Entry>), String> {
     let tray = builder
         .build()
         .map_err(|e| format!("the tray icon could not be created: {e}"))?;
-    Ok((tray, entries))
+    Ok((tray, entries, developer))
 }
 
 /// The icon's thread (Windows).
@@ -320,6 +389,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_native_menu_keeps_its_items_through_every_state() {
+        use crate::diagnostics::{Diagnostics, Memory, Serving, Sessions, StoreSize};
         let mut state = State {
             serving: true,
             has_config: true,
@@ -328,13 +398,23 @@ mod tests {
             rc: false,
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            diagnostics: None,
         };
         let icon = Icon::start(&state, |_| {}).expect("the icon starts");
         assert_eq!(icon.read().unwrap(), model::items(&state));
         assert_eq!(icon.read().unwrap()[0].title, "Check for updates (v0.5.1)");
-        let steps: [&dyn Fn(&mut State); 11] = [
+        let steps: [&dyn Fn(&mut State); 13] = [
             &|s| s.autostart = true,
             &|s| s.rc = true,
+            // What is measured (FR-25): a change to items that are there.
+            &|s| {
+                s.diagnostics = Some(Diagnostics {
+                    uptime: Some(std::time::Duration::from_secs(90)),
+                    memory: Some(Memory { resident: 50 << 20, private: Some(40 << 20) }),
+                    serving: Serving::Now { sessions: Some(Sessions { open: 5, running: 4 }), clients: 2, store: StoreSize::Bytes(3 << 20) },
+                })
+            },
+            &|s| s.diagnostics.as_mut().unwrap().serving = Serving::Stopped,
             &|s| s.update = Update::Checking,
             &|s| s.update = Update::Latest,
             &|s| s.update = Update::UpToDate,
@@ -351,6 +431,9 @@ mod tests {
             let native = icon.read().unwrap();
             assert_eq!(native, model::items(&state), "{state:?}");
             assert_eq!(native.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
+            // The submenu for developers: there in Developer mode only (FR-23).
+            assert_eq!(icon.read_developer().unwrap(), state.rc.then(|| model::developer_items(&state)), "{state:?}");
+            assert_eq!(icon.read_order().unwrap(), model::order(&state), "{state:?}");
         }
         icon.close();
     }
