@@ -989,6 +989,9 @@ fn an_operator_ends_one_tab_through_the_server_that_has_it() {
     product.nothing_is_left();
 }
 
+/// A line of which only the output reads "last-words".
+const LAST_WORDS: &str = if cfg!(windows) { "echo ('last' + '-words')" } else { "echo last''-words" };
+
 /// BT-006 AC-33, BT-010 AC-13: what was ended without a server is found as
 /// that by the next one, and what was not goes on.
 #[test]
@@ -996,8 +999,8 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
     let mut product = Product::new(true);
     let config = product.dir.join("config.toml");
     let [one, locked, other] = [product.open(), product.open(), product.open()];
-    product.type_line(&one, "echo used");
-    product.wait("no output", || product.text(&one).matches("used").count() >= 2);
+    product.type_line(&one, LAST_WORDS);
+    product.wait("no output", || product.text(&one).contains("last-words"));
     let lock = product.json("POST", &format!("/api/sessions/{locked}/lock"), r#"{"owner":"agent-7"}"#);
     product.wait("no lock beside it", || fs::read(product.seat(&locked).join("lock")).is_ok_and(|lock| lock != b"null"));
     product.wait("no recovery records", || product.recorded().len() == 3);
@@ -1044,8 +1047,8 @@ fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
     let mut product = Product::new(true);
     let config = product.dir.join("config.toml");
     let [ended, lost, other] = [product.open(), product.open(), product.open()];
-    product.type_line(&ended, "echo last-words");
-    product.wait("no output", || product.text(&ended).matches("last-words").count() >= 2);
+    product.type_line(&ended, LAST_WORDS);
+    product.wait("no output", || product.text(&ended).contains("last-words"));
     product.wait("no recovery records", || product.recorded().len() == 3);
     thread::sleep(Duration::from_secs(2));
     product.lose_the_host();
