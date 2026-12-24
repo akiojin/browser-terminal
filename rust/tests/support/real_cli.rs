@@ -247,6 +247,24 @@ impl Trial {
         steps.retain(|s| s["arg"].as_str().is_some_and(|a| a.starts_with(with)));
         steps
     }
+    /// For whoever looks at a run that went wrong. (Here the terminal's own
+    /// text is said, so that is for the machine it ran on.)
+    fn tell(&mut self) {
+        let last = |text: &str, n: usize| text.lines().rev().take(n).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        let steps: Vec<_> = self.steps().iter().map(|s| s["arg"].clone()).collect();
+        eprintln!("the commands it ran: {steps:?}");
+        let ask = |path: &str| self.world.request("GET", path, None).ok().map(|r| String::from_utf8_lossy(&r.body).into_owned());
+        eprintln!("the tabs: {:?}", ask("/sessions"));
+        let shown = ask(&format!("/api/transcript?session={}&since=0", self.session)).unwrap_or_default();
+        let shown = serde_json::from_str::<Value>(&shown).map_or(shown, |v| v["text"].as_str().unwrap_or_default().to_owned());
+        eprintln!("the terminal's last lines:\n{}", last(&shown, 30));
+        let log = fs::read_to_string(self.world.config_dir.join("audit.log")).unwrap_or_default();
+        eprintln!("the audit log:\n{}", last(&log, 30));
+        if let Some(page) = &mut self.page {
+            let asked = std::panic::AssertUnwindSafe(|| page.asked(json!({"do": "state"})));
+            eprintln!("the page: {}", std::panic::catch_unwind(asked).unwrap_or_default());
+        }
+    }
     /// It has drawn what it had to, for now.
     fn wait_quiet(&self) {
         let (mut last, mut since) = (String::new(), Instant::now());
@@ -293,6 +311,7 @@ fn end_all_in(area: &Path) {
 impl Drop for Trial {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            self.tell();
             end_all_in(&self.world.config_dir.join("pty-supervisor"));
         }
         let _ = fs::remove_file(&self.note);
@@ -428,6 +447,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     let second = known(t.world.wait_serving(to)).unwrap();
     let served = now_ms();
     let back = t.page.as_mut().map(|page| page.asked(json!({"do": "back"})));
+    eprintln!("back: {back:?}");
     let same = t.seat() == [holder, shell] && stays.iter().all(ProcessId::is_running) && t.world.sessions().len() == 2;
     fs::write(t.work.join("stop"), "stop").unwrap();
     std::thread::sleep(Duration::from_secs(3));

@@ -12,6 +12,7 @@
 //   {"do":"shows","word":…}           waits for a word in the page's own rows
 //   {"do":"sees","words":[…]}         the same for all of them, in this order
 //   {"do":"narrow"}                   other columns and back: rows and pictures
+//   {"do":"state"}                    where the page is, when something went wrong
 //   {"do":"quit"}
 'use strict';
 
@@ -61,6 +62,18 @@ const steps = {
     await sleep(500);
     await page.keyboard.press('Enter');
     return { ok: true };
+  },
+  async state(page) {
+    await picture(page, 'state');
+    return {
+      ok: true,
+      rows: (await allLines(page)).filter((line) => line.trim()).slice(-20),
+      page: await page.evaluate(() => ({
+        title: document.title,
+        focus: document.activeElement && (document.activeElement.id || document.activeElement.tagName),
+        text: document.body.innerText.slice(0, 1500),
+      })),
+    };
   },
   async back(page) {
     const from = Date.now();
