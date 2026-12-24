@@ -403,9 +403,6 @@ struct Resident {
     picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
     /// The server has served and stopped before in this process.
     again: bool,
-    /// The process before this one was asked to end everything, too late to
-    /// do it itself ([`restart::pass_on_quit`]).
-    quit_at_once: bool,
 }
 
 /// How one serving ended.
@@ -438,15 +435,18 @@ fn enter(args: &Args) -> Resident {
     let mut installed = install::current_install().map(|(dir, slot)| Installed { dir, slot, lock: None });
     let mut candidate = None;
     let mut trial_lock = None;
-    let mut quit_at_once = false;
     if let Some(id) = &args.successor {
         // Whatever would keep it from serving is found while its
         // predecessor is still there to go on.
-        let turn = config::load_existing(&cfg_path).map(drop).map_err(|e| format!("the config cannot be used: {}", e.without_content()));
-        let turn = turn.and_then(|_| installed.as_ref().ok_or("--successor works only from an installed copy".into()));
-        match turn.and_then(|installed| restart::take_turn(&installed.dir, id)) {
-            Ok(quit) => quit_at_once = quit,
-            Err(why) => fail(why),
+        restart::listen_early();
+        let Some(installed) = &installed else { fail("--successor works only from an installed copy") };
+        let loaded = config::load_existing(&cfg_path).map_err(|e| format!("the config cannot be used: {}", e.without_content()));
+        let quit = restart::take_turn(&installed.dir, id, loaded.as_ref().map(drop).map_err(Clone::clone)).unwrap_or_else(|why| fail(why));
+        if let (true, Ok(loaded)) = (quit, loaded) {
+            let area = supervisor::data_dir(&loaded.dir).unwrap_or_else(|why| fail(why));
+            let (lines, code) = supervisor::cli::quit_after(&loaded.cfg, &area);
+            lines.iter().for_each(|line| eprintln!("quit: {line}"));
+            std::process::exit(code);
         }
     }
     if let Some(order_file) = &args.trial {
@@ -466,7 +466,9 @@ fn enter(args: &Args) -> Resident {
         let order = trial::read_order(order_file, installed.slot).unwrap_or_else(|e| fail_on_trial(&e, &e));
         candidate = Some(Candidate::new(installed.dir.clone(), installed.slot, order));
     } else if let Some(installed) = installed.as_mut() {
-        match lock::ordinary_start(&installed.dir) {
+        // Its predecessor is gone, and its locks go with it in a moment.
+        let patience = if args.successor.is_some() { 10 } else { 0 };
+        match lock::start_after(&installed.dir, std::time::Duration::from_secs(patience)) {
             Ok(lock::Start::Withdraw) => {
                 println!("an update is being tried in this install; this start does nothing");
                 std::process::exit(0);
@@ -501,7 +503,6 @@ fn enter(args: &Args) -> Resident {
         tray,
         picks,
         again: false,
-        quit_at_once,
     }
 }
 
@@ -1001,7 +1002,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
     let mut restarting = false;
     let stop = loop {
-        if std::mem::take(&mut resident.quit_at_once) {
+        if restart::asked_to_end() {
             break Stop::Asked(Ok(()));
         }
         let event = tokio::select! {

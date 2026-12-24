@@ -6,6 +6,7 @@
     debug_assertions,
     any(windows, target_os = "macos")
 ))]
+use browser_terminal::update::local;
 use bt_install::{
     layout,
     selection::{self, Selection, Slot},
@@ -452,4 +453,80 @@ fn a_holder_that_does_not_answer_is_let_go_later() {
         product.wait("it is still there", || !product.seat(&id).exists());
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// BT-006 FR-30: beside a running server, which then ends the tab itself.
+#[test]
+fn an_operator_ends_one_tab_through_the_server_that_has_it() {
+    let product = Product::new(true);
+    let run = |config: &std::path::Path, args: &[&str]| {
+        let mut command = Command::new(layout::product_path(&product.dir.join("install"), Slot::A));
+        command.args(args).arg("--config").arg(config);
+        command.env_remove("BROWSER_TERMINAL_SESSION").stdin(Stdio::null());
+        // Without a terminal, also where the tests have one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: safe to call between fork and exec.
+            unsafe { command.pre_exec(|| { libc::setsid(); Ok(()) }) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 8;
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        let out = command.output().unwrap();
+        let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).concat();
+        (text, out.status.code().unwrap())
+    };
+    let config = product.dir.join("config.toml");
+    let (one, other) = (product.open(), product.open());
+    // (One that nobody used is no past session.)
+    product.type_line(&other, "echo used");
+    let pid = product.child.as_ref().unwrap().id();
+    let (all, code) = run(&config, &["supervisor", "list"]);
+    assert!(code == 0 && all.contains(&one) && all.contains(&other), "{all}");
+    assert_eq!(all.matches(&format!("the server has it (PID {pid})")).count(), 2, "{all}");
+
+    // The same tab, kept in another folder: not this server's.
+    let elsewhere = product.dir.join("elsewhere");
+    let seat = elsewhere.join("pty-supervisor").join(&one);
+    fs::create_dir_all(&seat).unwrap();
+    fs::copy(&config, elsewhere.join("config.toml")).unwrap();
+    for entry in fs::read_dir(product.seat(&one)).unwrap().flatten() {
+        if entry.path().is_file() && entry.file_name() != "generation" {
+            let _ = fs::copy(entry.path(), seat.join(entry.file_name()));
+        }
+    }
+    let (all, code) = run(&elsewhere.join("config.toml"), &["supervisor", "stop", &one]);
+    assert!(code == 1 && !all.contains("has ended"), "{all}");
+    assert_eq!(product.session(&one).unwrap()["alive"], true);
+
+    // The server's own refusals: a lock, and a quit that is not asked there.
+    let lock = product.json("POST", &format!("/api/sessions/{one}/lock"), r#"{"owner":"agent-7"}"#);
+    let (all, code) = run(&config, &["supervisor", "stop", &one]);
+    assert!(code == 1 && all.contains("no operation key was given on a terminal"), "{all}");
+    let (all, code) = run(&config, &["supervisor", "quit"]);
+    assert!(code == 1 && all.contains(&format!("the server runs (PID {pid})")), "{all}");
+    assert!(product.session(&one).is_some() && lock["key"].is_string());
+
+    let (all, code) = run(&config, &["supervisor", "stop", &other]);
+    assert!(code == 0 && all.contains("the server closed its tab"), "{all}");
+    assert!(product.session(&other).is_none() && product.session(&one).is_some());
+    assert!(!product.seat(&other).join("intent").exists());
+    assert!(product.json("GET", "/past-sessions", "").to_string().contains(&other));
+
+    // With its key, or nothing of it could be cleaned up here.
+    let closed = local::request_with(
+        &format!("127.0.0.1:{}", product.port),
+        "POST",
+        &format!("/sessions/{one}/close"),
+        TOKEN,
+        lock["key"].as_str(),
+        None,
+        Duration::from_secs(30),
+    );
+    assert_eq!(closed.unwrap().status, 200);
+    product.nothing_is_left();
 }

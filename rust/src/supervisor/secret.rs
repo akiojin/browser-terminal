@@ -46,6 +46,40 @@ struct Quiet {
     #[cfg(windows)]
     output: File,
     before: Mode,
+    #[cfg(unix)]
+    _signals: Signals,
+}
+
+/// While the terminal is quiet, a request to end this process only ends the
+/// reading: whoever dies here leaves a terminal behind that shows nothing.
+#[cfg(unix)]
+struct Signals([(libc::c_int, libc::sigaction); 3]);
+#[cfg(unix)]
+impl Signals {
+    fn hold() -> Self {
+        extern "C" fn nothing(_: libc::c_int) {}
+        Self([libc::SIGTERM, libc::SIGHUP, libc::SIGINT].map(|signal| {
+            // SAFETY: complete actions, and a handler that does nothing.
+            // Without SA_RESTART the read under way comes back.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                let mut before: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaction(signal, &action, &mut before);
+                (signal, before)
+            }
+        }))
+    }
+}
+#[cfg(unix)]
+impl Drop for Signals {
+    fn drop(&mut self) {
+        for (signal, before) in &self.0 {
+            // SAFETY: the action that was there before.
+            unsafe { libc::sigaction(*signal, before, std::ptr::null_mut()) };
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -71,7 +105,7 @@ impl Quiet {
         quiet.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG);
         quiet.c_cc[libc::VMIN] = 1;
         quiet.c_cc[libc::VTIME] = 0;
-        let quiet_now = Self { input, before };
+        let quiet_now = Self { input, before, _signals: Signals::hold() };
         quiet_now.set(&quiet)?;
         Ok(quiet_now)
     }

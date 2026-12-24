@@ -23,6 +23,7 @@ use std::{
 };
 
 const NONE: &str = "no session is kept apart from the server here";
+const OTHERS: &str = "Programs that left the terminal, or ignore that it is gone, are not looked for: they may go on running";
 const NOT_YOURS: &str = "the sessions kept here belong to another user or login. They are neither shown nor ended from here";
 
 fn failed(why: impl Into<String>) -> Answer {
@@ -150,7 +151,10 @@ fn lock_of(cfg: &Config, area: &Path, seat: &str) -> Known {
     }
     let reading = store::read_store(&store::store_path(area));
     // The generation before it may be from before the lock.
-    if reading.failure.is_some() || reading.source == store::Source::Backup {
+    // The same for the file of an older version, where the index is gone or
+    // that file is newer: such a version knows nothing of kept sessions.
+    let older = reading.source == store::Source::Backup || reading.layout == store::Layout::One || reading.split_set_aside;
+    if reading.failure.is_some() || older {
         return Known::Unknown("the saved sessions cannot be read as they were last saved");
     }
     let open = reading.plan.sessions.into_iter().filter(|s| s.id == seat).map(|s| s.lock);
@@ -217,6 +221,10 @@ pub(super) fn stop(cfg: &Config, area: &Path, seat: &str) -> Answer {
         return failed("this command runs inside that session. Type `exit` there, or run the command elsewhere");
     }
     let result = one(area, seat).and_then(|found| match host(cfg) {
+        // One of another folder can have a tab of the same id.
+        Some(pid) if found.host.map(|host| u64::from(host.pid)) != Some(pid) => Err(failed(format!(
+            "the server that answers (PID {pid}) does not have this session; nothing was ended. It may hold its restore, or belong to another data folder"
+        ))),
         Some(_) => through_host(cfg, area, &found),
         None => alone(cfg, area, &found),
     });
@@ -325,7 +333,8 @@ fn alone(cfg: &Config, area: &Path, found: &Found) -> Result<Answer, Answer> {
             Ok((
                 vec![
                     format!("{seat} has ended: its program (PID {}) is gone", ended.shell.pid),
-                    "Its last output is kept for the server, which then moves the tab to Past sessions. Programs that had left its terminal were not looked for.".into(),
+                    "Its last output is kept for the server, which then moves the tab to Past sessions.".into(),
+                    OTHERS.into(),
                 ],
                 0,
             ))
@@ -359,7 +368,7 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
         if found.iter().any(|f| f.state == State::Elsewhere) {
             return Err(failed(format!("{NOT_YOURS}. Nothing was ended")));
         }
-        Ok(found.into_iter().filter(|f| f.holder.is_some() && f.state != State::Released).collect::<Vec<_>>())
+        Ok(found.into_iter().filter(|f| !matches!(f.state, State::Released | State::Foreign)).collect::<Vec<_>>())
     };
     let found = look()?;
     if found.is_empty() {
@@ -368,11 +377,21 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
     if found.iter().any(|f| inside(&f.name)) {
         return Err(failed("this command runs inside one of those sessions. Run it elsewhere; nothing was ended"));
     }
+    let within = found.iter().filter(|f| absent::reachable(f)).count();
+    if within == 0 {
+        let mut lines = list(cfg, area).0;
+        lines.push("nothing was ended: none of them can be told to end from here".into());
+        return Err((lines, EXIT_FAILED));
+    }
     for line in list(cfg, area).0 {
         println!("{line}");
     }
     println!();
-    println!("All {} will be ended, with every program in them, the locked ones too. Output that no server has saved is lost.", found.len());
+    println!("{within} will be ended, the locked ones too. Output that no server has saved is lost.");
+    if within < found.len() {
+        println!("{} cannot be told to end from here, and will be left as they are.", found.len() - within);
+    }
+    println!("{OTHERS}.");
     println!("Their tabs stay open tabs, and get a new shell when the server starts.");
     if !confirmed() {
         return Err(failed("nothing was ended: this has to be confirmed on a terminal"));
@@ -384,20 +403,52 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
         return Err(failed("the sessions are not those that were listed any more; nothing was ended. Run the command again"));
     }
     record(cfg, area, "server", &format!("supervisor quit without a server: asked for, {} sessions", now.len()));
-    let quit = absent::quit(&writer, &now).map_err(|e| failed(format!("nothing was ended: {e}")))?;
+    Ok(end_all(cfg, area, &writer, &now))
+}
+
+fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answer {
+    let quit = match absent::quit(writer, found) {
+        Ok(quit) => quit,
+        Err(e) => return failed(format!("nothing was ended: {e}")),
+    };
     let mut lines = Vec::new();
     if let Err(e) = &quit.recorded {
         lines.push(format!("The request could not be recorded ({e}); they were told to end directly."));
     }
+    lines.push(format!("ended: {}", found.len() - quit.open.len()));
     if quit.open.is_empty() {
         record(cfg, area, "server", "supervisor quit: all have ended");
-        lines.push(format!("ended: {}", now.len()));
-        return Ok((lines, 0));
+        return (lines, 0);
     }
-    let left = quit.open.join(", ");
+    let left = quit.open.iter().map(|seat| plain(seat)).collect::<Vec<_>>().join(", ");
     record(cfg, area, "server", &format!("supervisor quit: not confirmed: {left}"));
     lines.push(format!("NOT confirmed to have ended: {left}. No session is restored before all are accounted for; `supervisor list` shows what is known"));
-    Err((lines, EXIT_FAILED))
+    (lines, EXIT_FAILED)
+}
+
+/// A quit that reached the server only after it had surrendered its seats
+/// for a restart: its successor ends them, and does not serve (BT-005
+/// FR-20). It was asked for there, so nothing is asked here.
+pub(super) fn quit_after(cfg: &Config, area: &Path) -> Answer {
+    let writer = Writer::default();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The one before it is gone, its locks perhaps a moment later.
+    while let Err(why) = writer.acquire(area) {
+        if Instant::now() > deadline {
+            return failed(format!("nothing was ended: {why}"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let found = match absent::look(area) {
+        Ok(found) => found.unwrap_or_default(),
+        Err(e) => return cannot_look(&e),
+    };
+    let found: Vec<_> = found.into_iter().filter(|f| !matches!(f.state, State::Released | State::Foreign)).collect();
+    if found.is_empty() {
+        return (vec![NONE.into()], 0);
+    }
+    record(cfg, area, "server", &format!("quit during a restart: asked for, {} sessions", found.len()));
+    end_all(cfg, area, &writer, &found)
 }
 
 fn confirmed() -> bool {
@@ -492,6 +543,21 @@ mod tests {
         assert!(matches!(known(&cfg), Known::Locked(_)));
         std::fs::remove_file(&index).unwrap();
         assert!(matches!(known(&cfg), Known::Unknown(_)), "an older generation");
+        std::fs::remove_file(&backup).unwrap();
+        let old = |lock| store::Record {
+            id: "a1000001".into(),
+            name: "shell-1".into(),
+            user_name: None,
+            subtitle: None,
+            lock,
+            cwd: String::new(),
+            created_at: "2026-12-24T00:00:00Z".into(),
+            alive: true,
+            scrollback: vec![],
+        };
+        store::save_store(&store, &[old(None)]).unwrap();
+        assert!(matches!(known(&cfg), Known::Unknown(_)), "the file of an older version");
+        std::fs::remove_file(&store).unwrap();
         std::fs::write(&index, "{").unwrap();
         assert!(matches!(known(&cfg), Known::Unknown(_)), "unreadable");
         write(&index, None, false);

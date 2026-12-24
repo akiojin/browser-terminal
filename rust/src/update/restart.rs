@@ -49,6 +49,9 @@ struct Order {
 struct Ready {
     id: String,
     process: ProcessId,
+    /// Why it cannot take over, if that is so.
+    #[serde(default)]
+    refused: Option<String>,
 }
 
 fn order_path(install: &Path) -> PathBuf {
@@ -94,7 +97,7 @@ pub async fn restart(host: Option<Arc<UpdateHost>>, coordinator: &Coordinator) -
     };
     // One at a time, and never beside an update.
     let Some(_one) = host.alone(coordinator) else {
-        return refused("an update is announced or under way");
+        return refused("an update or another restart is announced or under way");
     };
     if !selection::read(&host.install).is_ok_and(|s| s.confirmed() == host.slot) {
         return refused("this server is not the confirmed version of its install any more");
@@ -141,8 +144,8 @@ pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String]) -> Resu
         let deadline = Instant::now() + READY;
         loop {
             let ready = std::fs::read(&ready_file).ok().and_then(|bytes| serde_json::from_slice::<Ready>(&bytes).ok());
-            if ready.is_some_and(|ready| ready.id == order.id && ready.process == process) {
-                return Ok(());
+            if let Some(ready) = ready.filter(|ready| ready.id == order.id && ready.process == process) {
+                return ready.refused.map_or(Ok(()), |why| Err(format!("the successor cannot take over: {why}")));
             }
             if !process.is_running() {
                 return Err("the successor ended before it could take over".into());
@@ -184,13 +187,15 @@ fn read(path: &Path) -> Result<Option<Order>, String> {
 
 /// The successor's side, before it takes any lock: wait for the turn. Then
 /// it is an ordinary start. `true`: it is to end everything, as at a quit.
-pub fn take_turn(install: &Path, id: &str) -> Result<bool, String> {
+/// `able`: whether this process could serve.
+pub fn take_turn(install: &Path, id: &str, able: Result<(), String>) -> Result<bool, String> {
     let order_file = order_path(install);
     let order = read(&order_file)?.filter(|order| order.id == id && order.format == FORMAT && order.version == build::version());
     let order = order.ok_or("this is not the order of a restart of this install")?;
     build::die_at("successor:before-ready");
-    let ready = Ready { id: order.id.clone(), process: ProcessId::current() };
+    let ready = Ready { id: order.id.clone(), process: ProcessId::current(), refused: able.clone().err() };
     write_atomically(&ready_path(install), &serde_json::to_vec(&ready).expect("plain data")).map_err(|e| format!("cannot answer the predecessor: {e}"))?;
+    able?;
     let taken_back = || read(&order_file).is_ok_and(|now| now.as_ref() != Some(&order));
     let deadline = Instant::now() + LEAVES;
     while order.predecessor.is_running() {
@@ -210,7 +215,39 @@ pub fn take_turn(install: &Path, id: &str) -> Result<bool, String> {
     for done in [order_file, ready_path(install), quit_path(install)] {
         let _ = std::fs::remove_file(done);
     }
-    Ok(quit)
+    Ok(quit || asked_to_end())
+}
+
+/// Whether this process was asked to end before it had begun to listen for
+/// that as a server does. It has a duty by then: its predecessor may be gone.
+pub fn asked_to_end() -> bool {
+    #[cfg(unix)]
+    return early::ASKED.load(std::sync::atomic::Ordering::Acquire);
+    // It has no console window, and no tray yet, that could ask.
+    #[cfg(not(unix))]
+    false
+}
+
+/// From now on such a request is remembered. The server's own listener
+/// takes over later.
+pub fn listen_early() {
+    #[cfg(unix)]
+    early::listen();
+}
+
+#[cfg(unix)]
+mod early {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    pub static ASKED: AtomicBool = AtomicBool::new(false);
+    extern "C" fn asked(_: libc::c_int) {
+        ASKED.store(true, Ordering::Release);
+    }
+    pub fn listen() {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: the handler only sets a flag.
+            unsafe { libc::signal(signal, asked as extern "C" fn(libc::c_int) as libc::sighandler_t) };
+        }
+    }
 }
 
 type Answer = (Vec<String>, i32);
@@ -233,7 +270,13 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
     let address = local::address(&cfg.bind, cfg.port);
     let get = |path: &str| local::request(&address, "GET", path, &cfg.token, None, Duration::from_secs(3)).ok();
     let pid = || get("/version").filter(|r| r.status == 200)?.json()?["pid"].as_u64();
-    let before = pid().ok_or_else(|| format!("no server answers at {address}. (One that was stopped from its tray menu is started there.)"))?;
+    let before = match get("/version") {
+        None => return Err(format!("no server answers at {address}. (One that was stopped from its tray menu is started there.)")),
+        Some(reply) if matches!(reply.status, 401 | 403) => {
+            return Err(format!("the server at {address} does not accept the token of this config. If the token was changed since the server started, stop and start the server"));
+        }
+        Some(_) => pid().ok_or_else(|| format!("what answers at {address} is no browser-terminal that can be asked"))?,
+    };
     let reply = local::request(&address, "POST", ROUTE, &cfg.token, Some(b"{}"), Duration::from_secs(120)).map_err(|e| format!("the server stopped answering: {e}"))?;
     let said = |reply: &local::Reply| reply.json().and_then(|v| v["error"].as_str().map(str::to_owned));
     match reply.status {
@@ -248,7 +291,10 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
     let mut held: Option<Instant> = None;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
-        let Some(now) = pid() else { continue };
+        let Some(now) = pid() else {
+            held = None;
+            continue;
+        };
         let serves = |path: &str| get(path).is_some_and(|r| r.status == 200);
         let mut ready = serves("/past-sessions");
         // The list answers during a hold, and not during a start. Asked
@@ -267,15 +313,12 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
         if ready || !serves("/sessions") {
             held = None;
         } else if held.get_or_insert_with(Instant::now).elapsed() > HELD {
-            break;
+            let what = if now == before { "NOT restarted: the server is still the same" } else { "The server was replaced, but the new one holds its restore" };
+            return Ok((vec![format!("{what} (PID {now}). Nothing asked the kept sessions to end; `supervisor list` shows them")], super::cli::EXIT_FAILED));
         }
     }
     let kept = "Nothing asked the kept sessions to end; `supervisor list` shows them";
-    Err(if held.is_some() {
-        format!("the server answers, but holds its restore. {kept}")
-    } else {
-        format!("the server has left, and its successor does not serve. {kept}. Start the server again")
-    })
+    Err(format!("no server serves in its place yet. {kept}. If none does, start the server"))
 }
 
 /// `restart` as the first argument: answer it and exit.
@@ -315,27 +358,27 @@ mod tests {
         let order = |id: &str, predecessor| Order { format: FORMAT, id: id.into(), version: build::version().into(), predecessor };
         let left = || [order_path(&install.0), ready_path(&install.0), quit_path(&install.0)].iter().filter(|path| path.exists()).count();
         write(&install, &order("1", gone));
-        assert_eq!(take_turn(&install.0, "1"), Ok(false));
+        assert_eq!(take_turn(&install.0, "1", Ok(())), Ok(false));
         assert_eq!(left(), 0);
         // Used once.
-        assert!(take_turn(&install.0, "1").is_err());
+        assert!(take_turn(&install.0, "1", Ok(())).is_err());
 
         // A quit that came too late for the predecessor, and one that was
         // meant for an earlier restart.
         write(&install, &order("2", gone));
         pass_on_quit(&install.0).unwrap();
-        assert_eq!(take_turn(&install.0, "2"), Ok(true));
+        assert_eq!(take_turn(&install.0, "2", Ok(())), Ok(true));
         write(&install, &order("3", gone));
         pass_on_quit(&install.0).unwrap();
         write(&install, &order("4", gone));
-        assert_eq!(take_turn(&install.0, "4"), Ok(false));
+        assert_eq!(take_turn(&install.0, "4", Ok(())), Ok(false));
 
         // Still there: it waits, and gives up when the order goes, or is
         // that of another restart.
         for next in [None, Some("6")] {
             let path = write(&install, &order("5", me));
             let install_dir = install.0.clone();
-            let waiting = std::thread::spawn(move || take_turn(&install_dir, "5"));
+            let waiting = std::thread::spawn(move || take_turn(&install_dir, "5", Ok(())));
             std::thread::sleep(Duration::from_millis(300));
             assert!(!waiting.is_finished());
             match next {
@@ -345,11 +388,17 @@ mod tests {
             assert!(waiting.join().unwrap().unwrap_err().contains("taken back"));
         }
 
+        // One that could not serve says why, and leaves the order alone.
+        let path = write(&install, &order("9", me));
+        assert_eq!(take_turn(&install.0, "9", Err("no config".into())), Err("no config".into()));
+        let said: Ready = serde_json::from_slice(&std::fs::read(ready_path(&install.0)).unwrap()).unwrap();
+        assert!(said.refused.as_deref() == Some("no config") && path.exists());
+
         // Another one's turn, or another version's.
         write(&install, &order("7", gone));
-        assert!(take_turn(&install.0, "8").is_err());
+        assert!(take_turn(&install.0, "8", Ok(())).is_err());
         write(&install, &Order { version: "0.0.1".into(), ..order("7", gone) });
-        assert!(take_turn(&install.0, "7").is_err());
+        assert!(take_turn(&install.0, "7", Ok(())).is_err());
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub const EXIT_USAGE: i32 = 2;
 /// `list`: something could not be confirmed. It is shown as that.
 pub const EXIT_UNSURE: i32 = 3;
 
-pub(super) type Answer = (Vec<String>, i32);
+pub type Answer = (Vec<String>, i32);
 
 #[derive(Debug, PartialEq, Eq)]
 enum Verb {
@@ -78,6 +78,23 @@ fn run(command: Command) -> Answer {
     {
         let _ = (command.verb, area);
         failed("on this system no session is kept apart from the server".into())
+    }
+}
+
+/// See `operate::quit_after`.
+pub fn quit_after(cfg: &crate::config::Config, area: &std::path::Path) -> Answer {
+    // The comparison's seat has a folder of its own.
+    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    let area = &match std::env::var("BT_DEBUG_SUPERVISOR_RUN").map(|run| area.join(run)) {
+        Ok(run) if run.join("product-holder").is_file() => run,
+        _ => area.to_path_buf(),
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    return super::operate::quit_after(cfg, area);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (cfg, area);
+        (vec!["no session is kept apart from the server".into()], 0)
     }
 }
 

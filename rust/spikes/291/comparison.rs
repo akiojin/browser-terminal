@@ -1475,6 +1475,13 @@ fn product_holder_explicit_restart_replaces_only_the_host() {
     let refused = local::request(&lab.world.address(), "POST", "/restart", "wrong", Some(b"{}"), Duration::from_secs(5)).unwrap();
     assert_eq!(refused.status, 401);
 
+    // Nor is a server that refuses the token one that does not run.
+    let config = fs::read_to_string(&lab.world.config).unwrap();
+    fs::write(&lab.world.config, config.replace(&lab.world.token, "another-token-0123456789abcdef")).unwrap();
+    let (said, code) = restart_command(&lab);
+    assert!(code == 1 && said.contains("does not accept the token"), "{said}");
+    fs::write(&lab.world.config, config).unwrap();
+
     let (said, code) = restart_command(&lab);
     assert_eq!(code, 0, "{said}\n{}", initial.output());
     let (next, seat) = sample();
@@ -1533,6 +1540,18 @@ fn product_holder_failed_restart_keeps_the_host_and_the_seat() {
 #[cfg(unix)]
 #[test]
 fn product_holder_quit_during_a_restart_ends_the_seat_too() {
+    quit_during_a_restart(false);
+}
+
+// `pkill` asks every process of that name: the successor is one too.
+#[cfg(unix)]
+#[test]
+fn product_holder_quit_that_reaches_the_successor_ends_the_seat_too() {
+    quit_during_a_restart(true);
+}
+
+#[cfg(unix)]
+fn quit_during_a_restart(successor: bool) {
     let lab = Lab::new(true, 1, "holder");
     fs::write(lab.dir.join("product-holder"), []).unwrap();
     let mut initial = lab.launch();
@@ -1540,17 +1559,26 @@ fn product_holder_quit_during_a_restart_ends_the_seat_too() {
     let first: Status = serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
     let _cleanup = Cleanup(&first);
     fs::write(lab.dir.join("targets.json"), json!([query::target("a1000001", &first)]).to_string()).unwrap();
-    let (address, order) = (lab.world.address(), lab.world.install.join("update").join("restart.json"));
+    let update = lab.world.install.join("update");
+    let (address, order) = (lab.world.address(), update.join("restart.json"));
     let reply = local::request(&address, "POST", "/restart", &lab.world.token, Some(b"{}"), Duration::from_secs(60)).unwrap();
     assert_eq!(reply.status, 202);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !order.exists() {
+    // The successor's word goes when the predecessor has read it.
+    let asked = loop {
         assert!(Instant::now() < deadline, "{}", initial.output());
+        if !successor && order.exists() {
+            break pid as i32;
+        }
+        let word = fs::read(update.join("restart.ready.json")).ok().and_then(|word| serde_json::from_slice::<Value>(&word).ok());
+        if let Some(word) = word {
+            break word["process"]["pid"].as_i64().unwrap() as i32;
+        }
         std::thread::sleep(Duration::from_millis(1));
-    }
-    // SAFETY: the host that this test started; it waits for its successor.
-    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    };
+    // SAFETY: the host that this test started, or the one that it started.
+    assert_eq!(unsafe { libc::kill(asked, libc::SIGTERM) }, 0);
     assert_eq!(initial.exit_code(Duration::from_secs(30)), Some(0), "{}", initial.output());
     wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
-    assert!(!order.exists() && !order.with_extension("quit.json").exists());
+    wait_for("the notes to go", Duration::from_secs(10), || !order.exists() && !update.join("restart.quit.json").exists());
 }

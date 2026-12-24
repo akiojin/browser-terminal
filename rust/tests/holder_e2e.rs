@@ -593,7 +593,7 @@ mod operator {
     use browser_terminal::{
         pty::{self, PtyEvent, PtyOp, PtyWorker, SpawnSpec},
         session_lock::Lock,
-        store::{self, Record},
+        store,
         supervisor::Writer,
         update::lock,
     };
@@ -609,24 +609,30 @@ mod operator {
         (area, first)
     }
 
+    fn index_of(area: &Area) -> PathBuf {
+        browser_terminal::split::index_path(&store::store_path(&area.0))
+    }
+
     fn saved(sessions: &[(&str, Option<Lock>)]) -> Area {
         let area = Area::new();
         // Taken, so that no other server can answer there.
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         fs::write(area.0.join("config.toml"), format!("port = {port}\nbind = '127.0.0.1'\ntoken = '{TOKEN}'\n")).unwrap();
-        let session = |(id, locked): &(&str, Option<Lock>)| Record {
-            id: (*id).into(),
-            name: "shell-1".into(),
-            user_name: Some("build".into()),
-            subtitle: None,
-            lock: locked.clone(),
-            cwd: String::new(),
-            created_at: "2026-12-24T00:00:00Z".into(),
-            alive: true,
-            scrollback: vec![],
+        let session = |(id, locked): &(&str, Option<Lock>)| {
+            let mut session = serde_json::json!({
+                "id": id, "name": "shell-1", "user_name": "build", "created_at": "2026-12-24T00:00:00Z", "alive": true,
+                "history": { "file": format!("{id}.log"), "from": 0, "start": 0, "end": 0, "bytes": 0 },
+            });
+            if let Some(lock) = locked {
+                session["lock"] = serde_json::to_value(lock).unwrap();
+            }
+            session
         };
         let sessions: Vec<_> = sessions.iter().map(session).collect();
-        store::save_store(&store::store_path(&area.0), &sessions).unwrap();
+        let index = serde_json::json!({
+            "version": 3, "migrated_from": null, "tab_order": true, "groups": [], "sessions": sessions, "past_sessions": [],
+        });
+        fs::write(index_of(&area), index.to_string()).unwrap();
         area
     }
 
@@ -675,10 +681,16 @@ mod operator {
         let mut all = vec!["supervisor".to_owned()];
         all.extend(args.iter().map(|a| a.to_string()));
         all.extend(["--config".into(), area.0.join("config.toml").to_str().unwrap().into()]);
+        let program = layout::product_path(&area.install(), Slot::A);
+        on_a_terminal(area, program.to_str().unwrap(), all, prompt, Some(answer))
+    }
+
+    /// `None`: it is asked, and not answered.
+    fn on_a_terminal(area: &Area, program: &str, args: Vec<String>, prompt: &str, answer: Option<&str>) -> String {
         let (tx, rx) = mpsc::channel();
         let spec = SpawnSpec {
-            program: layout::product_path(&area.install(), Slot::A).to_str().unwrap().into(),
-            args: all,
+            program: program.into(),
+            args,
             cwd: area.0.clone(),
             env: vec![],
             unset: vec!["BROWSER_TERMINAL_SESSION".into()],
@@ -706,7 +718,9 @@ mod operator {
             }
             if !asked && shown.contains(prompt) {
                 asked = true;
-                terminal.send(PtyOp::Write(format!("{answer}\r").into_bytes()));
+                if let Some(answer) = answer {
+                    terminal.send(PtyOp::Write(format!("{answer}\r").into_bytes()));
+                }
             }
         }
         assert!(asked, "{shown}");
@@ -853,12 +867,12 @@ mod operator {
         let first = area.call(SEAT, "start", "");
         let second = area.call("b2000002", "start", "");
         let all_run = || [&first, &second].iter().all(|one| one.shell.is_running() && one.holder.is_running());
-        let index = fs::read(store::store_path(&area.0)).unwrap();
+        let index = fs::read(index_of(&area)).unwrap();
 
         let (all, code) = supervisor(&area, &["quit"]);
         assert!(code == 1 && all.contains("confirmed on a terminal"), "{all}");
         let shown = typed(&area, &["quit"], "Type QUIT to confirm: ", "yes");
-        assert!(shown.contains("All 2 will be ended") && shown.contains("nothing was ended"), "{shown}");
+        assert!(shown.contains("2 will be ended") && shown.contains("nothing was ended"), "{shown}");
         let own = command(&area, &["quit"]).env("BROWSER_TERMINAL_SESSION", "b2000002").output().unwrap();
         assert!(!own.status.success() && String::from_utf8_lossy(&own.stderr).contains("inside one of those sessions"));
         assert!(all_run() && !area.0.join("pty-supervisor/quit").exists());
@@ -871,9 +885,61 @@ mod operator {
         // Accounted for: the next server restores, and the tabs are there.
         assert!(!area.0.join("pty-supervisor").exists());
         assert_eq!(supervisor(&area, &["list"]).1, 0);
-        assert_eq!(fs::read(store::store_path(&area.0)).unwrap(), index);
+        assert_eq!(fs::read(index_of(&area)).unwrap(), index);
         let log = audit(&area);
         assert_eq!(log.matches("supervisor quit").count(), 2, "{log}");
+    }
+
+    /// BT-005 FR-21: what cannot be told to end is not passed over.
+    #[test]
+    fn a_seat_that_cannot_be_read_is_not_counted_as_ended() {
+        let (area, first) = kept(None);
+        let intent = area.0.join("pty-supervisor").join(SEAT).join("intent");
+        let written = fs::read(&intent).unwrap();
+        let mut note: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        note["protocol"] = 99.into();
+        fs::write(&intent, note.to_string()).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 1 && all.contains("kept by a version") && all.contains("nothing was ended"), "{all}");
+        let second = area.call("b2000002", "start", "");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm: ", "QUIT");
+        assert!(shown.contains("1 will be ended") && shown.contains("1 cannot be told to end from here"), "{shown}");
+        assert!(shown.contains("ended: 1") && shown.contains("NOT confirmed to have ended: a1000001"), "{shown}");
+        assert!(!second.holder.is_running() && first.holder.is_running() && first.shell.is_running());
+        assert_eq!(supervisor(&area, &["list"]).1, 3);
+        fs::write(&intent, written).unwrap();
+
+        // A process that is not the one on record. Its channel answers.
+        let result = area.0.join("pty-supervisor").join(SEAT).join("result");
+        let written = fs::read(&result).unwrap();
+        let mut note: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        note["started"]["created"] = (note["started"]["created"].as_u64().unwrap() + 1).into();
+        fs::write(&result, note.to_string()).unwrap();
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 3 && all.contains("its holder runs") && !all.contains("is gone"), "{all}");
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("was NOT ended") && first.shell.is_running(), "{all}");
+        fs::write(&result, written).unwrap();
+        assert_eq!(supervisor(&area, &["stop", SEAT]).1, 0);
+    }
+
+    /// Whoever is ended while it asks leaves a terminal that can be used.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_that_is_ended_gives_the_echo_back() {
+        let (area, first) = kept(Some(Lock::issue("agent-7".into()).0));
+        let product = layout::product_path(&area.install(), Slot::A);
+        // The number of the inner shell is that of the product.
+        let script = format!(
+            "sh -c '(sleep 2; kill $$) & exec \"{}\" supervisor stop {SEAT} --config config.toml'; stty -a; echo over",
+            product.display()
+        );
+        let shown = on_a_terminal(&area, "/bin/sh", vec!["-c".into(), script], "(not shown): ", None);
+        assert!(shown.contains("no operation key was given") && shown.contains("over"), "{shown}");
+        for mode in ["echo", "icanon", "isig"] {
+            assert!(shown.split_whitespace().any(|word| word == mode), "{mode}: {shown}");
+        }
+        assert!(first.shell.is_running());
     }
 
     /// One that does not answer is not one that is gone.

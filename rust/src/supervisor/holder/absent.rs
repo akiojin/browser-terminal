@@ -217,13 +217,11 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     let host = Controller::new(writer)?;
     let area = host.area;
     let mut targets = Vec::new();
+    let mut unreachable = Vec::new();
     for one in found {
-        if let (Some(birth), Some(holder)) = (&one.birth, one.holder) {
-            targets.push(shutdown::Target {
-                seat: one.name.clone(),
-                birth: Uuid::parse_str(birth).map_err(io::Error::other)?,
-                holder,
-            });
+        match target(one) {
+            Some(target) => targets.push(target),
+            None => unreachable.push(one.name.clone()),
         }
     }
     // Where it cannot be recorded they are ended all the same (FR-21).
@@ -264,11 +262,26 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     }
     let _ = shutdown::sweep(area);
     let mut open: Vec<_> = open.into_iter().map(|target| target.seat).collect();
+    open.append(&mut unreachable);
     open.sort();
     Ok(Quit {
         open,
         recorded: accepted.map(drop),
     })
+}
+
+fn target(one: &Found) -> Option<shutdown::Target> {
+    Some(shutdown::Target {
+        seat: one.name.clone(),
+        birth: Uuid::parse_str(one.birth.as_deref()?).ok()?,
+        holder: one.holder?,
+    })
+}
+
+/// Whether there is a holder on record that can be told to end. A seat of
+/// which that cannot be read is still there, whatever has become of it.
+pub fn reachable(one: &Found) -> bool {
+    target(one).is_some()
 }
 
 #[derive(Debug)]
