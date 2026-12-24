@@ -87,7 +87,8 @@ pub enum Start {
 pub fn ordinary_start(install: &Path) -> io::Result<Start> {
     // The trial lock is only looked at, never kept: taking it for a moment
     // and letting go is how "is it held?" is asked.
-    let Some(trial) = try_take(install, TRIAL_LOCK)? else { return Ok(Start::Withdraw) };
+    // Others look the same way, so for an instant it can be one of them.
+    let Some(trial) = begin_trial(install)? else { return Ok(Start::Withdraw) };
     let host = try_take(install, HOST_LOCK)?;
     drop(trial);
     Ok(match host {

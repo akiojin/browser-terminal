@@ -124,7 +124,6 @@ impl Images {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
     }
 
-    #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn last_id(&self) -> u64 {
         self.last_id
     }

@@ -204,8 +204,24 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
 // Keep the final acknowledgement outside both directories being removed.
 // Only a verified shutdown and reservation may create this record. It
 // fences reuse of this seat until the very last removal succeeds.
+const RECEIPT: &str = ".pty-supervisor-release-";
 fn receipt(area: &Path, seat: &str) -> PathBuf {
-    area.join(format!(".pty-supervisor-release-{seat}"))
+    area.join(format!("{RECEIPT}{seat}"))
+}
+
+/// The seats whose release has begun and is not finished.
+pub(super) fn receipts(area: &Path) -> io::Result<Vec<String>> {
+    let mut seats = Vec::new();
+    for entry in fs::read_dir(area)? {
+        let name = entry?.file_name();
+        if let Some(seat) = name.to_str().and_then(|name| name.strip_prefix(RECEIPT)) {
+            if seat_dir(area, seat).is_ok() {
+                seats.push(seat.to_owned());
+            }
+        }
+    }
+    seats.sort();
+    Ok(seats)
 }
 
 pub(super) fn resume(

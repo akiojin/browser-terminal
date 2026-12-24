@@ -19,9 +19,31 @@ struct Answer {
     protocol: u32,
     version: String,
     raw: u64,
+    #[serde(default, flatten)]
+    more: More,
 }
 
-pub(super) fn reply(link: &mut transport::Link, request: &Request, raw: u64) -> io::Result<()> {
+/// What a listing shows as well (BT-006 FR-30). A holder that leaves one
+/// out has not said it, and nobody fills it in with a guess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// The program has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exited: Option<bool>,
+    /// Bytes of output that no history will hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u64>,
+    /// How long there has been no writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away_ms: Option<u64>,
+}
+
+pub(super) fn reply(
+    link: &mut transport::Link,
+    request: &Request,
+    raw: u64,
+    more: More,
+) -> io::Result<()> {
     send(
         link,
         &Answer {
@@ -31,6 +53,7 @@ pub(super) fn reply(link: &mut transport::Link, request: &Request, raw: u64) -> 
             protocol: PROTOCOL,
             version: build::version().into(),
             raw,
+            more,
         },
     )
 }
@@ -82,18 +105,30 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
             && Uuid::from_bytes(expected.birth).to_string() == intent.birth,
         "unexpected holder or PTY",
     )?;
+    let (seen, _) = ask(&dir, &intent, holder, deadline)?;
+    require(seen >= raw, "incompatible holder reply")
+}
+
+/// The question itself: how much the program has written, and what else the
+/// holder says. Needs no writer, and changes nothing on either side.
+pub(super) fn ask(
+    dir: &Path,
+    intent: &Intent,
+    holder: ProcessId,
+    deadline: Instant,
+) -> io::Result<(u64, More)> {
     let request = Request {
         generation: Generation {
             host: ProcessId::current(),
             nonce: Uuid::new_v4().to_string(),
         },
         holder,
-        area: area.to_owned(),
+        area: intent.area.clone(),
         birth: intent.birth.clone(),
         protocol: PROTOCOL,
         secret: load(&dir.join("secret"))?,
         action: Action::Query {
-            seat: expected.id.clone(),
+            seat: intent.seat.clone(),
         },
     };
     let endpoint = intent.endpoint()?;
@@ -111,10 +146,10 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
             && answer.birth == intent.birth
             && answer.protocol == PROTOCOL
             && answer.version == intent.version
-            && answer.raw >= raw
             && holder.is_running(),
         "incompatible holder reply",
-    )
+    )?;
+    Ok((answer.raw, answer.more))
 }
 
 const BLOCKED: &str = "update blocked; keep the seats and restart with a compatible version";

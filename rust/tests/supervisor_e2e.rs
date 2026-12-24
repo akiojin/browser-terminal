@@ -289,3 +289,48 @@ fn ordinary_build_does_not_offer_the_holder_driver_or_create_a_reservation() {
     assert!(!area.0.join("pty-supervisor").exists());
     assert!(!area.0.join("install/holders").exists());
 }
+
+/// BT-006 FR-30: where the programs would end with the server, it is not
+/// restarted; and none of these commands starts a server.
+#[cfg(not(all(feature = "supervisor-lab", debug_assertions)))]
+#[test]
+fn an_ordinary_server_is_not_restarted_and_ends_its_own_sessions() {
+    let area = Area::new();
+    let product = area.install("install");
+    let (config, port) = area.config("config.toml", false);
+    let run = |args: &[&str]| {
+        let out = Command::new(&product).args(args).arg("--config").arg(&config).stdin(Stdio::null()).output().unwrap();
+        let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+        (text, out.status.code())
+    };
+    let (said, code) = run(&["restart"]);
+    assert!(code == Some(1) && said.contains("no server answers"), "{said}");
+    assert!(TcpListener::bind(("127.0.0.1", port)).is_ok());
+
+    let mut server = start_from(&product, &config);
+    server.wait(port, true);
+    let ask = |method: &str, path: &str, token: &str| {
+        local::request(&format!("127.0.0.1:{port}"), method, path, token, (method == "POST").then_some(b"{}"), Duration::from_secs(5)).unwrap()
+    };
+    assert_eq!(ask("POST", "/api/sessions", TOKEN).status, 200);
+    let (said, code) = run(&["restart"]);
+    assert!(code == Some(1) && said.contains("would end the programs in them"), "{said}");
+    // Elsewhere there is nothing yet that they could speak of.
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let (said, code) = run(&["supervisor", "list"]);
+        assert!(code == Some(0) && said.contains("no session is kept"), "{said}");
+        let (said, code) = run(&["supervisor", "quit"]);
+        assert!(code == Some(1) && said.contains("the server runs") && said.contains("Nothing was ended"), "{said}");
+    }
+    for method in ["GET", "POST"] {
+        assert_eq!(ask(method, "/restart", "wrong").status, 401);
+        // The token ends no locked session: there is no such request.
+        for path in ["/supervisor", "/supervisor/quit", "/quit"] {
+            assert_eq!(ask(method, path, TOKEN).status, 404, "{method} {path}");
+        }
+    }
+    let sessions = ask("GET", "/sessions", TOKEN).json().unwrap();
+    assert!(sessions.to_string().contains(r#""alive":true"#), "{sessions}");
+    assert!(server.0.try_wait().unwrap().is_none() && !area.0.join("pty-supervisor").exists());
+}

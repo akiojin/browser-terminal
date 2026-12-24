@@ -1428,3 +1428,118 @@ fn product_holder_changed_after_commit_keeps_service_closed() {
         !first.holder.is_running() && !first.shell.is_running()
     });
 }
+
+fn restart_command(lab: &Lab) -> (String, i32) {
+    let out = Command::new(lab.world.install.join(CONSOLE_ENTRY))
+        .args(["restart", "--config"])
+        .arg(&lab.world.config)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+    (text, out.status.code().unwrap())
+}
+
+// BT-006 AC-33, BT-004 FR-28. Only the host is replaced: the same version,
+// the same selection, the same seat, and no request to end it.
+#[test]
+fn product_holder_explicit_restart_replaces_only_the_host() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let sample = || -> (u32, Status) {
+        let pid = lab.world.wait_serving(OLD);
+        let v = lab.read(&format!("seat-{pid}.json")).unwrap_or_else(|| panic!("host {pid} failed to attach: {:?}", lab.read("error.json")));
+        (pid, serde_json::from_value(v).unwrap())
+    };
+    let mut initial = lab.launch();
+    let (pid, first) = sample();
+    let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
+    // A tab of the page, which is not a kept seat here: it comes back.
+    assert_eq!(lab.world.post("/api/sessions", json!({ "name": "tab" })).status, 200);
+    let selection = lab.world.selection();
+
+    // Nobody but who has the token.
+    let refused = local::request(&lab.world.address(), "POST", "/restart", "wrong", Some(b"{}"), Duration::from_secs(5)).unwrap();
+    assert_eq!(refused.status, 401);
+
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 0, "{said}\n{}", initial.output());
+    let (next, seat) = sample();
+    assert_ne!(next, pid);
+    assert!(said.contains(&format!("PID {pid} has handed over to PID {next}")), "{said}");
+    assert_eq!((&first.birth, first.holder, first.shell), (&seat.birth, seat.holder, seat.shell));
+    assert!(seat.bytes > first.bytes && !seat.exited);
+    assert_eq!(initial.exit_code(Duration::from_secs(30)), Some(0), "{}", initial.output());
+    assert_eq!(lab.world.selection(), selection);
+    assert_eq!(lab.read("pty-supervisor/a1000001/generation").unwrap()["host"]["pid"], next);
+    assert_eq!(lab.read(&format!("detached-{pid}.json")), Some(json!(first.birth)));
+    assert_eq!(lab.world.sessions().len(), 1);
+    // The next one is the host of the install, with nothing left over.
+    assert_eq!(lab.world.get("/update/status").json().unwrap()["host"], true);
+    for left in ["restart.json", "restart.ready.json", "restart.quit.json", "restart.spec.json"] {
+        assert!(!lab.world.install.join("update").join(left).exists(), "{left}");
+    }
+
+    // And once more, from a host that came by a restart.
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 0, "{said}");
+    let (last, seat) = sample();
+    assert!(last != next && last != pid && seat.shell == first.shell && first.shell.is_running());
+    lab.world.pick("quit");
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+}
+
+// A successor that ends before its word: the host stays, with its seat.
+#[test]
+fn product_holder_failed_restart_keeps_the_host_and_the_seat() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let _initial = lab.world.start_host(&[
+        ("BT_DEBUG_SUPERVISOR_RUN", &lab.run),
+        ("BT_DEBUG_TRAY_PICKS", lab.world.picks().to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_DIE_AT", "successor:before-ready"),
+    ]);
+    let pid = lab.world.wait_serving(OLD);
+    let first: Status = serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
+    let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("NOT restarted: the successor ended before it could take over") && said.contains(&format!("goes on as before (PID {pid})")), "{said}");
+    assert_eq!(lab.world.wait_serving(OLD), pid);
+    assert_eq!(lab.world.post("/api/sessions", json!({})).status, 200);
+    assert!(first.holder.is_running() && first.shell.is_running());
+    assert_eq!(lab.read("pty-supervisor/a1000001/generation").unwrap()["host"]["pid"], pid);
+    lab.world.pick("quit");
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+}
+
+// BT-005 FR-19 to 21: whoever ends everything while the host hands over is
+// heard, by the one that has the seats next.
+#[cfg(unix)]
+#[test]
+fn product_holder_quit_during_a_restart_ends_the_seat_too() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let mut initial = lab.launch();
+    let pid = lab.world.wait_serving(OLD);
+    let first: Status = serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
+    let _cleanup = Cleanup(&first);
+    fs::write(lab.dir.join("targets.json"), json!([query::target("a1000001", &first)]).to_string()).unwrap();
+    let (address, order) = (lab.world.address(), lab.world.install.join("update").join("restart.json"));
+    let reply = local::request(&address, "POST", "/restart", &lab.world.token, Some(b"{}"), Duration::from_secs(60)).unwrap();
+    assert_eq!(reply.status, 202);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !order.exists() {
+        assert!(Instant::now() < deadline, "{}", initial.output());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // SAFETY: the host that this test started; it waits for its successor.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    assert_eq!(initial.exit_code(Duration::from_secs(30)), Some(0), "{}", initial.output());
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+    assert!(!order.exists() && !order.with_extension("quit.json").exists());
+}

@@ -1,0 +1,302 @@
+//! The seats as an operator finds them, with or without a host (BT-006
+//! FR-30). Looking changes nothing and takes no lock. Nothing is concluded
+//! from silence: a seat is ended only by its holder, and only what a holder
+//! says, or what the system says of a process, counts as known.
+use super::{super::shutdown, query::More, *};
+
+/// All the holders together. One that is slow must not hide the others.
+const LOOK: Duration = Duration::from_secs(5);
+/// For a shell to be gone from the system after its end was read.
+const GONE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq)]
+pub enum State {
+    /// The holder answers.
+    Held { raw: u64, more: More },
+    /// Its process is there, and this is all there is to say.
+    Silent(String),
+    /// Its process is gone. What it had started was not looked for.
+    Lost,
+    /// It belongs to another login. Neither seen nor touched from here.
+    Elsewhere,
+    /// Ended and given up; only its files are left to remove.
+    Released,
+    /// The record itself cannot be used.
+    Unknown(String),
+    /// Not a seat, and nothing that a host puts there.
+    Foreign,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Found {
+    /// As the entry is called, whatever that is.
+    pub name: String,
+    pub birth: Option<String>,
+    pub version: Option<String>,
+    pub started: Option<SystemTime>,
+    pub holder: Option<ProcessId>,
+    /// The host that the seat was last given to, while it runs.
+    pub host: Option<ProcessId>,
+    pub state: State,
+}
+
+/// `None`: no seat was ever kept here, or all are accounted for.
+pub fn look(area: &Path) -> io::Result<Option<Vec<Found>>> {
+    find(area, None)
+}
+
+/// Only this one, so that another seat's silence costs nothing.
+pub fn look_at(area: &Path, seat: &str) -> io::Result<Option<Found>> {
+    Ok(find(area, Some(seat))?.and_then(|mut found| found.pop()))
+}
+
+fn find(area: &Path, only: Option<&str>) -> io::Result<Option<Vec<Found>>> {
+    let state = area.join(super::super::STATE);
+    let mut names = Vec::new();
+    match state.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+        Ok(kind) => {
+            require(kind.is_dir(), "the folder of the seats is not a folder")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                // The superuser could read it. It is still not theirs.
+                // SAFETY: no arguments, and it cannot fail.
+                let me = unsafe { libc::geteuid() };
+                if kind.uid() != me {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+            }
+            for entry in fs::read_dir(&state)? {
+                let name = entry?.file_name();
+                // Beside the seats: the recovery records, and the requests
+                // to end all of them.
+                if name != super::super::RECORDS && name != shutdown::DIR {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    let kept = state.try_exists()?;
+    let mut released = placement::receipts(area)?;
+    if !kept && released.is_empty() {
+        return Ok(None);
+    }
+    if let Some(only) = only {
+        names.retain(|name| name == only);
+        released.retain(|seat| seat == only);
+    }
+    names.sort();
+    let (tx, rx) = mpsc::channel();
+    let deadline = Instant::now() + LOOK;
+    let mut found = Vec::new();
+    for (at, name) in names.iter().enumerate() {
+        let name = name.to_string_lossy().into_owned();
+        let mut one = Found::new(name.clone(), State::Silent("no answer in time".into()));
+        let records = one.read(area);
+        found.push(one);
+        let (dir, intent, holder) = match records {
+            Ok(records) => records,
+            Err(e) => {
+                found[at].state = if e.kind() == io::ErrorKind::PermissionDenied {
+                    State::Elsewhere
+                } else if seat_dir(area, &found[at].name).is_err() {
+                    State::Foreign
+                } else {
+                    State::Unknown(e.to_string())
+                };
+                continue;
+            }
+        };
+        let tx = tx.clone();
+        thread::Builder::new()
+            .name("holder-look".into())
+            .spawn(move || {
+                let _ = tx.send((at, question(&dir, &intent, holder, deadline)));
+            })?;
+    }
+    drop(tx);
+    while let Ok((at, state)) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        found[at].state = state;
+    }
+    for seat in released {
+        // Its release began after its end was confirmed. What is left of
+        // its record says nothing else.
+        match found.iter_mut().find(|one| one.name == seat) {
+            Some(one) if matches!(one.state, State::Lost | State::Unknown(_)) => {
+                one.state = State::Released;
+            }
+            Some(_) => {}
+            None => found.push(Found::new(seat, State::Released)),
+        }
+    }
+    Ok(Some(found))
+}
+
+fn question(dir: &Path, intent: &Intent, holder: ProcessId, deadline: Instant) -> State {
+    if !holder.is_running() {
+        // A process of somebody else may not be asked about at all: then
+        // the channel says which of the two it is.
+        let link = intent
+            .endpoint()
+            .and_then(|endpoint| transport::connect(endpoint, holder.pid));
+        return match link {
+            Ok(_) => State::Silent("its process cannot be identified".into()),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
+            Err(_) => State::Lost,
+        };
+    }
+    match query::ask(dir, intent, holder, deadline) {
+        Ok((raw, more)) => State::Held { raw, more },
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
+        Err(_) if !holder.is_running() => State::Lost,
+        Err(e) => State::Silent(e.to_string()),
+    }
+}
+
+impl Found {
+    fn new(name: String, state: State) -> Self {
+        Self {
+            name,
+            birth: None,
+            version: None,
+            started: None,
+            holder: None,
+            host: None,
+            state,
+        }
+    }
+
+    /// What the files say, as far as they can be read.
+    fn read(&mut self, area: &Path) -> io::Result<(PathBuf, Intent, ProcessId)> {
+        let dir = seat_dir(area, &self.name).map_err(|_| io::Error::other("not a seat"))?;
+        require(dir.symlink_metadata()?.is_dir(), "not a seat")?;
+        let path = dir.join("intent");
+        let note: serde_json::Value = load(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("its start was not recorded: {e}")))?;
+        let text = |key: &str| note[key].as_str().map(str::to_owned);
+        self.birth = text("birth");
+        self.version = text("version");
+        self.started = path.metadata().and_then(|m| m.modified()).ok();
+        require(
+            note["protocol"] == PROTOCOL,
+            "kept by a version that this one cannot ask",
+        )?;
+        let intent: Intent = serde_json::from_value(note)?;
+        intent.check(&dir)?;
+        let holder = identity(&dir)?;
+        self.holder = Some(holder);
+        self.host = load::<Option<Generation>>(&dir.join("generation"))
+            .ok()
+            .flatten()
+            .map(|g| g.host)
+            .filter(ProcessId::is_running);
+        Ok((dir, intent, holder))
+    }
+}
+
+/// What is known after a seat was told to end.
+#[derive(Debug)]
+pub struct Ended {
+    pub shell: ProcessId,
+    /// The system does not know the shell any more. The holder says that
+    /// it has ended either way.
+    pub gone: bool,
+}
+
+/// End all of them, and their holders, on the operator's word (BT-005
+/// FR-21). The request is on disk before anything ends, so a holder that
+/// this process does not reach any more can still act on it, and the next
+/// host knows that these tabs are to be opened again. There is nothing to
+/// save here: what no host had taken is given up.
+///
+/// The caller owns the area.
+pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
+    let host = Controller::new(writer)?;
+    let area = host.area;
+    let mut targets = Vec::new();
+    for one in found {
+        if let (Some(birth), Some(holder)) = (&one.birth, one.holder) {
+            targets.push(shutdown::Target {
+                seat: one.name.clone(),
+                birth: Uuid::parse_str(birth).map_err(io::Error::other)?,
+                holder,
+            });
+        }
+    }
+    // Where it cannot be recorded they are ended all the same (FR-21).
+    let accepted = shutdown::accept(area, host.epoch, targets.clone());
+    let asked = accepted.as_deref().unwrap_or_default();
+    for request in asked {
+        // On an error the holders go on when this process has ended.
+        let _ = shutdown::saved(area, request, shutdown::Save::NotKept);
+    }
+    let open = Mutex::new(Vec::new());
+    // One that hangs must not keep the others.
+    thread::scope(|scope| {
+        for target in &targets {
+            let (host, open) = (&host, &open);
+            scope.spawn(move || {
+                let birth = target.birth.to_string();
+                if host.stop(&target.seat, &birth).is_err() {
+                    open.lock().unwrap().push(target.clone());
+                    return;
+                }
+                let _ = shutdown::gone(area, target.birth, "ended by the operator's quit");
+                let records = area.join(super::super::STATE).join(super::super::RECORDS);
+                let _ = fs::remove_file(records.join(format!("{birth}.json")));
+                let _ = fs::remove_dir(records);
+            });
+        }
+    });
+    let mut open = open.into_inner().unwrap();
+    if !open.is_empty() && !asked.is_empty() {
+        // A holder can still say it for itself.
+        let (standing, _) = shutdown::wait(area, asked, shutdown::RECLAIM_WAIT);
+        let left: Vec<_> = standing.iter().flat_map(|s| s.open()).collect();
+        open.retain(|target| left.contains(target));
+    }
+    // Also those that an earlier host did not get to clear.
+    for request in shutdown::requests(area).unwrap_or_default().readable {
+        let _ = shutdown::clear(area, &request);
+    }
+    let _ = shutdown::sweep(area);
+    let mut open: Vec<_> = open.into_iter().map(|target| target.seat).collect();
+    open.sort();
+    Ok(Quit {
+        open,
+        recorded: accepted.map(drop),
+    })
+}
+
+#[derive(Debug)]
+pub struct Quit {
+    /// The seats whose end is not confirmed.
+    pub open: Vec<String>,
+    /// Whether the request was on disk. If not, nobody goes on with it.
+    pub recorded: io::Result<()>,
+}
+
+/// End the program of exactly this birth. The holder stays: it has the last
+/// output, and the end itself, for the next host (BT-003 FR-86, FR-90).
+/// The caller owns the area, and has checked who may do this.
+pub fn end(writer: &Writer, seat: &str, birth: &str) -> io::Result<Ended> {
+    let host = Controller::new(writer)?;
+    let dir = seat_dir(host.area, seat)?;
+    let intent: Intent = load(&dir.join("intent"))?;
+    require(intent.birth == birth, "seat was replaced")?;
+    // Nobody else can start or replace a seat while this writer lives.
+    let done = host.end(seat)?;
+    require(done.exited && done.birth == birth, "unconfirmed end")?;
+    let deadline = Instant::now() + GONE;
+    while done.shell.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(Ended {
+        shell: done.shell,
+        gone: !done.shell.is_running(),
+    })
+}
+

@@ -196,6 +196,13 @@ pub mod holder;
 pub mod host;
 pub mod identity;
 
+// `bt supervisor …` (BT-006 FR-30).
+pub mod cli;
+#[cfg(any(windows, target_os = "macos"))]
+mod operate;
+#[cfg(any(windows, target_os = "macos"))]
+mod secret;
+
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
 pub mod save_probe;

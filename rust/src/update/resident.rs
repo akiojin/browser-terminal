@@ -46,6 +46,14 @@ pub struct HandoverRequest {
     pub to_version: String,
 }
 
+/// Why the host is asked to leave.
+#[derive(Debug, Clone)]
+pub enum Handover {
+    Update(HandoverRequest),
+    /// To another process of the same version ([`super::restart`]).
+    Restart,
+}
+
 /// The update endpoints' view of the host.
 pub struct UpdateHost {
     pub install: PathBuf,
@@ -56,7 +64,9 @@ pub struct UpdateHost {
     /// The compatibility level of the launcher this product was started
     /// through, if it was.
     pub launcher_compat: Option<u64>,
-    pub handover: mpsc::Sender<HandoverRequest>,
+    pub handover: mpsc::Sender<Handover>,
+    /// Why the last explicit restart did not happen.
+    pub restart_failed: Mutex<Option<String>>,
     /// One apply at a time.
     busy: tokio::sync::Mutex<()>,
     /// What the last apply staged, for the call that brings the ticket.
@@ -109,19 +119,26 @@ pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 pub const LAUNCHER_COMPAT: u64 = 1;
 
 impl UpdateHost {
-    pub fn new(install: PathBuf, slot: Slot, is_host: bool, launcher_compat: Option<u64>, handover: mpsc::Sender<HandoverRequest>) -> UpdateHost {
+    pub fn new(install: PathBuf, slot: Slot, is_host: bool, launcher_compat: Option<u64>, handover: mpsc::Sender<Handover>) -> UpdateHost {
         UpdateHost {
             install,
             slot,
             is_host,
             launcher_compat,
             handover,
+            restart_failed: Mutex::new(None),
             busy: tokio::sync::Mutex::new(()),
             staged: Mutex::new(None),
             channel: Mutex::new(None),
             announced: Mutex::new(None),
             notice: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    /// For a restart: nobody applies an update, or has announced one.
+    pub(super) fn alone(&self, coordinator: &Coordinator) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let one = self.busy.try_lock().ok()?;
+        (!coordinator.updating() && self.announced.lock().unwrap().is_none()).then_some(one)
     }
 
     /// The update that is announced, as it changes.
@@ -481,7 +498,7 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
             }
             *host.staged.lock().unwrap() = None;
             let request = HandoverRequest { staged, run_id: run_id.clone(), to_version: version.clone() };
-            if host.handover.send(request).await.is_err() {
+            if host.handover.send(Handover::Update(request)).await.is_err() {
                 coordinator.update_resume().await;
                 let _ = close_run(UpdateOutcome::Failed, "the host is stopping").await;
                 return Ok((503, json!({ "state": "error", "error": "the server is stopping" })));
