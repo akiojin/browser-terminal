@@ -44,13 +44,25 @@ pub fn without_command_line(tree: &Path) -> Option<String> {
 }
 
 /// What to do with such a tree: it kept no sessions, so there is nothing to
-/// carry over, and its own script takes it down.
-pub fn no_command_line(tree: &Path, version: &str) -> String {
+/// carry over. `registered`: what is registered for the login of the Node
+/// version, described. The tree's own script takes down whatever is under
+/// the product's name, so it is named only where that is this very tree's —
+/// and where it is there.
+pub fn no_command_line(tree: &Path, version: &str, registered: &[String]) -> String {
+    let script = tree.join("scripts").join("install-service.js");
+    let agent = format!("LaunchAgent {:?} starts ", crate::autostart::VALUE_NAME);
+    let its_own = |described: &String| described.contains(&agent) && described.contains(&*tree.join("src").to_string_lossy());
+    let how = if cfg!(not(windows)) && script.is_file() && registered.iter().any(its_own) {
+        format!("run `node \"{}\" uninstall`", script.display())
+    } else if registered.is_empty() {
+        "end its server, if it runs".to_string()
+    } else {
+        format!("end its server, if it runs, and take its registration for the login away ({})", registered.join("; "))
+    };
     format!(
         "{} is Node version {version}, which has no command line ({CLI}) for the switch to work with. It keeps no sessions, so nothing is lost by \
-         taking it down first: run `node \"{}\" uninstall` (or end its server, if it was started by hand), then this installer without --from-node. Nothing was changed.",
-        tree.display(),
-        tree.join("scripts").join("install-service.js").display()
+         taking it down first: {how}. Then run this installer without --from-node. Nothing was changed.",
+        tree.display()
     )
 }
 
@@ -250,8 +262,19 @@ mod tests {
         assert_eq!(without_command_line(tree), None, "another package");
         std::fs::write(tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
         assert_eq!(without_command_line(tree).as_deref(), Some("0.2.0"));
-        let said = no_command_line(tree, "0.2.0");
-        assert!(said.contains("install-service.js") && said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+        // Its own script takes down whatever has the product's name: named
+        // where it is there and that is this tree's, not otherwise.
+        let own = format!("the LaunchAgent \"{}\" starts /opt/homebrew/bin/node {}", crate::autostart::VALUE_NAME, tree.join("src").join("server.js").display());
+        let says = |registered: &[String]| {
+            let said = no_command_line(tree, "0.2.0", registered);
+            assert!(said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+            said.contains("install-service.js")
+        };
+        assert!(!says(&[own.clone()]), "there is no such script");
+        std::fs::create_dir_all(tree.join("scripts")).unwrap();
+        std::fs::write(tree.join("scripts").join("install-service.js"), "").unwrap();
+        assert_eq!(says(&[own]), cfg!(not(windows)));
+        assert!(!says(&[]) && !says(&["the LaunchAgent \"x\" starts /another/tree/src/server.js".into()]));
         // With the command line it is an ordinary tree.
         std::fs::write(tree.join("src").join("tray.js"), "").unwrap();
         assert_eq!(without_command_line(tree), None);

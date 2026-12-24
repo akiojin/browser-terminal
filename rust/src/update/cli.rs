@@ -500,7 +500,7 @@ mod tests {
         );
         assert!(line(Verb::Status, 200, json!({ "version": "0.5.0", "installed": false })).0.contains("not an installed copy"));
         // Issue #249: with the reason and the way out, where it is given.
-        let why = crate::install::why_not_installed(std::path::Path::new("/x/browser-terminal"));
+        let why = crate::install::why_not_installed(std::path::Path::new("/x/browser-terminal"), None);
         assert_eq!(
             line(Verb::Status, 200, json!({ "version": "0.5.7", "installed": false, "reason": why })),
             (format!("browser-terminal v0.5.7 | {why}"), 0)

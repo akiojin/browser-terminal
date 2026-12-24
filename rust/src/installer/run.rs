@@ -463,6 +463,9 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
         if let Some(other) = &found.elsewhere {
             return Err(upgrade::registered_elsewhere(other, &options.dir));
         }
+        if let Some(why) = product_not_moved(&found) {
+            return Err(why);
+        }
         if found.node_registered() {
             return Err(format!(
                 "the Node version is registered for the login ({}); switch from it with --from-node <its tree>. Nothing was changed.",
@@ -521,6 +524,17 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
         say(format!("not started; start it with {}", start_entry(&options.dir).display()));
     }
     Ok(())
+}
+
+/// The login starts the product itself, and it is not moved as things are:
+/// why, and what to do. Asked before anything is said about the Node version,
+/// by a first install and by the switch alike — neither sends to the other
+/// for it.
+fn product_not_moved(found: &Found) -> Option<String> {
+    if let Some(command) = &found.unmovable {
+        return Some(loose::unmovable(command));
+    }
+    found.loose.as_ref().filter(|_| found.node_registered()).map(|file| loose::beside_the_node_version(file, &found.node))
 }
 
 // ---- an install of another version, brought up (FR-19 – FR-26) ----
@@ -587,7 +601,10 @@ fn stop_ours(running: &ProcessId, version: &str, machine: &Machine) -> Result<()
         return Err(format!("version {version} (pid {}) could not be stopped", running.pid));
     }
     if !until(Duration::from_secs(30), Duration::from_millis(250), || machine.answerer() == Answerer::Nobody && machine.port_is_free()) {
-        return Err(format!("version {version} (pid {}) is stopped, but the port is still held after 30 s", running.pid));
+        return Err(format!(
+            "version {version} (pid {}) is stopped, but the port is still held after 30 s (something may start it again, such as a LaunchAgent with KeepAlive)",
+            running.pid
+        ));
     }
     Ok(())
 }
@@ -744,9 +761,9 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
             Ok(())
         }
         // Not confirmed, a run that got as far as the record before: the
-        // version before serves on, and nothing is taken back — the next
-        // run asks again.
-        Err(why) if placed && was_serving && matches!(machine.serving(dir), Serving::Ours { ref version, .. } if version != new) => Err(why),
+        // very process that served serves on, and nothing is taken back —
+        // the next run asks again.
+        Err(why) if placed && running.as_ref().is_some_and(|(process, _)| matches!(machine.answerer(), Answerer::Product { pid, .. } if pid == process.pid)) => Err(why),
         Err(why) => Err(take_back(dir, machine, &old, former, was_serving, why)),
     }
 }
@@ -757,8 +774,8 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
 /// the product (`registrations::loose_registered`) — into the install in
 /// `options.dir`, at this version.
 ///
-/// In order: (1) who serves, the versions, where this runs — nothing is
-/// changed where one of them forbids it; (2) the copy's own file into a
+/// In order: (1) who serves, the versions, where this runs, an install that
+/// is there already — nothing is changed where one of them forbids it; (2) the copy's own file into a
 /// slot, as a first install; (3) that install brought up to this version
 /// ([`bring_up`]: the consent, the copy of the store, the record, the stop,
 /// the start, and the way back) — or, where the copy is this very program,
@@ -777,15 +794,21 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
     let same = |a: &Path, b: &Path| place::same_bytes(a, b).map_err(|e| format!("cannot compare {} with {}: {e}", a.display(), b.display()));
     // (1) The process to be stopped is the one that answers on the port
     // and, as the system says, runs from that very file.
-    let mut serving = if options.start { machine.serving(dir) } else { Serving::Nobody };
+    let answers = machine.serving(dir);
     let from_the_file = |image: &Path| matches!((std::fs::canonicalize(image), std::fs::canonicalize(file)), (Ok(image), Ok(file)) if image == file);
-    let running = match &serving {
-        Serving::Stranger => return Err(upgrade::stranger(&machine.address().map(|(address, _)| address).unwrap_or_default())),
+    let itself = match &answers {
         Serving::Elsewhere { version, image: Some(image), process: Some(process), .. } if from_the_file(image) => Some((*process, version.clone())),
-        Serving::Elsewhere { pid, version, image, .. } => return Err(upgrade::elsewhere(version, *pid, image.as_deref(), dir)),
-        Serving::Nobody | Serving::Ours { .. } => None,
+        _ => None,
     };
-    let version = match &running {
+    // (Where nothing is to be started, nobody is in the way.)
+    let mut serving = if options.start { answers } else { Serving::Nobody };
+    let running = itself.clone().filter(|_| options.start);
+    match &serving {
+        Serving::Stranger => return Err(loose::port_is_taken(file, &machine.address().map(|(address, _)| address).unwrap_or_default())),
+        Serving::Elsewhere { pid, version, image, .. } if running.is_none() => return Err(upgrade::elsewhere(version, *pid, image.as_deref(), dir)),
+        _ => {}
+    }
+    let version = match &itself {
         Some((_, version)) => version.clone(),
         None => install::probe_product(file, install::PROBE_TIMEOUT)
             .map_err(|why| format!("the login starts {}, which does not say which version of browser-terminal it is: {why}. {nothing}", file.display()))?,
@@ -794,11 +817,27 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
     if running.as_ref().is_some_and(|(process, _)| session::hosted_by(&[process.pid])) {
         return Err(loose::inside_its_session(file));
     }
+    // An install that is there already is this move's, begun by a run before
+    // this one, if what it would go back to is the loose copy's own version.
+    // Another one is brought up only where its own product serves: that is
+    // what a failure goes back to then.
+    let there = dir.join(selection::FILE_NAME).exists();
+    if there && !matches!(serving, Serving::Ours { .. }) {
+        let record = selection::read(dir).map_err(|e| format!("the selection record: {e}. {nothing}"))?;
+        let holds = |slot: Slot, what: &Path| {
+            let held = layout::product_path(dir, slot);
+            Ok::<_, String>(held.is_file() && same(what, &held)?)
+        };
+        let begun = holds(record.confirmed(), file)?
+            || (holds(record.confirmed(), &this)? && record.previous().map(|slot| holds(slot, file)).transpose()?.unwrap_or(false));
+        if !begun {
+            return Err(loose::another_install(file, dir));
+        }
+    }
     say(format!("the login starts a loose copy of version {version} ({}); moving it into an install in {}", file.display(), dir.display()));
 
-    // (2) An install that is there already — an earlier run's, or one the
-    // login does not start — is taken as it is.
-    if !dir.join(selection::FILE_NAME).exists() {
+    // (2)
+    if !there {
         fail_at("loose-place")?;
         let placed = place_product(dir, file)?;
         say(format!("version {version} is placed in {} (slot {})", dir.display(), placed.slot));
@@ -810,19 +849,13 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
 
     // (3)
     let serves_already = matches!(&serving, Serving::Ours { version, .. } if version == new);
-    if how == loose::Lift::Same && !placed && running.is_some() {
-        // An install of another version is there already, and what serves is
-        // this version: the files first, then the change of process.
-        bring_up(&Options { start: false, ..options.clone() }, machine, record, &this, placed, Serving::Nobody)?;
-        let pid = serve_from_the_slot(options, machine, file, running)?;
-        say(format!("serving (pid {pid})"));
-    } else if !placed || (how == loose::Lift::Up && !serves_already) {
+    let another_serves = matches!(&serving, Serving::Ours { .. }) && !serves_already;
+    if !placed || another_serves || (how == loose::Lift::Up && !serves_already) {
         if let Some((process, version)) = &running {
-            // The running copy counts as the install's own — as the slot
-            // that holds it; one that no slot holds, as none the record
-            // confirms (the file there is asked for its version then).
-            let slot = if same(file, &confirmed)? { record.confirmed() } else { record.free_slots()[0] };
-            serving = Serving::Ours { process: *process, version: version.clone(), slot };
+            // The running copy counts as the install's own, as the slot
+            // that holds it. (Where the record names this version already,
+            // that is the one before.)
+            serving = Serving::Ours { process: *process, version: version.clone(), slot: record.confirmed() };
         }
         bring_up(options, machine, record, &this, placed, serving)?;
     } else if serves_already {
@@ -844,7 +877,7 @@ fn take_in(options: &Options, machine: &Machine, file: &Path) -> Result<(), Stri
         format!("the install in {} is complete, but the login still starts {}: {why}. Run the installer again", dir.display(), file.display())
     })?;
     if let Some(kept) = kept {
-        say(format!("a copy of the registration for the login is kept in {}", kept.display()));
+        say(format!("a copy of the registration for the login is kept in {}; what it said beside the program (log files, environment) is only there now", kept.display()));
     }
     say(format!("start at login: on ({})", autostart::command(dir)));
     say(format!("{} was not changed; nothing starts it any more", file.display()));
@@ -933,8 +966,17 @@ fn run_node(node: &NodeInstall, verb: Verb) -> Result<String, String> {
 /// and stops nothing. Returns how things are.
 fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Initial, String> {
     let nothing = "Nothing was changed.";
+    // What the login starts comes first: where that is the Rust version,
+    // nothing said about the Node version's tree would be of use — or safe.
+    let found = machine.registered(&options.dir)?;
+    if let Some(why) = product_not_moved(&found) {
+        return Err(why);
+    }
+    if let Some(file) = &found.loose {
+        return Err(loose::is_not_the_node_version(file));
+    }
     if let Some(version) = node::without_command_line(&node.tree) {
-        return Err(node::no_command_line(&node.tree, &version));
+        return Err(node::no_command_line(&node.tree, &version, &found.node));
     }
     if !node.cli().is_file() {
         return Err(format!("{} is not there: {} is not the Node version's tree. {nothing}", node.cli().display(), node.tree.display()));
@@ -952,12 +994,8 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
         (_, Who::Rust(pid)) => return Err(format!("the Rust version already serves on the port (pid {pid}); there is nothing to switch. {nothing}")),
         (server, who) => return Err(format!("the Node version says its server is {server:?}, but on the port there is {who:?}. {nothing}")),
     };
-    let found = machine.registered(&options.dir)?;
     if let Some(other) = &found.elsewhere {
         return Err(upgrade::registered_elsewhere(other, &options.dir));
-    }
-    if let Some(file) = &found.loose {
-        return Err(loose::is_not_the_node_version(file));
     }
     if found.entry {
         return Err(format!("the fixed entry of {} is already registered for the login; there is nothing to switch. {nothing}", options.dir.display()));

@@ -74,20 +74,34 @@ impl LaunchInfo {
 
 /// Why the running product applies no updates and has no "start at login"
 /// of its own when it is a loose copy, and the way out (Issue #249): said
-/// where its server starts, by `update` and by `autostart`.
-pub fn why_not_installed(program: &Path) -> String {
+/// where its server starts, by `update` and by `autostart`. `registered`:
+/// what the login starts — the installer moves a copy that serves only if
+/// it is that and nothing else (BT-007 FR-30, FR-31).
+pub fn why_not_installed(program: &Path, registered: Option<&str>) -> String {
+    use crate::installer::registrations::{loose_registered, product_started};
+    let is_this = |found: PathBuf| found == program || matches!((std::fs::canonicalize(&found), std::fs::canonicalize(program)), (Ok(a), Ok(b)) if a == b);
+    let first = match registered {
+        Some(command) if loose_registered(command).is_some_and(is_this) => "",
+        Some(command) if product_started(command).is_some_and(is_this) => {
+            "quit this browser-terminal, take its registration for the login away (it is more than this file's path, which the installer does not take over), then "
+        }
+        _ => "quit this browser-terminal (the login does not start it, so the installer does not stop it), then ",
+    };
     format!(
         "not an installed copy: this program runs from {} and not from an install's slot (<install>/slots/<a|b|c>/{}), so it applies no updates \
-         and cannot change start at login. To move it into an install that does, run this in a terminal outside browser-terminal: \"{}\" install",
+         and cannot change start at login. To move it into an install that does, {first}run this in a terminal outside browser-terminal{}: \"{}\" install",
         program.display(),
         layout::PRODUCT_FILE,
+        if cfg!(windows) { " (PowerShell: with & in front)" } else { "" },
         program.display()
     )
 }
 
 /// [`why_not_installed`] for the running product.
 pub fn why_this_is_not_installed() -> String {
-    why_not_installed(&std::env::current_exe().unwrap_or_else(|_| PathBuf::from(layout::PRODUCT_FILE)))
+    use crate::autostart::{registry, Place};
+    let program = std::env::current_exe().unwrap_or_else(|_| PathBuf::from(layout::PRODUCT_FILE));
+    why_not_installed(&program, registry::read(&Place::for_this_build()).ok().flatten().as_deref())
 }
 
 /// The install directory and slot of the running product, if it runs from
@@ -362,10 +376,33 @@ mod tests {
 
     #[test]
     fn a_loose_copy_says_where_it_runs_from_and_the_way_into_an_install() {
-        let said = why_not_installed(Path::new("/Users/x y/.local/share/browser-terminal/browser-terminal"));
+        let said = why_not_installed(Path::new("/Users/x y/.local/share/browser-terminal/browser-terminal"), None);
         assert!(said.starts_with("not an installed copy"), "{said}");
         assert!(said.contains("applies no updates") && said.contains("start at login"), "{said}");
         assert!(said.ends_with("\"/Users/x y/.local/share/browser-terminal/browser-terminal\" install"), "{said}");
+    }
+
+    /// The installer refuses to stop a copy the login does not start, and one
+    /// that is registered with more than its path: then to quit it comes
+    /// first.
+    #[test]
+    fn the_way_out_a_loose_copy_names_is_one_the_installer_takes() {
+        let dir = std::env::temp_dir().join(format!("bt loose {}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(layout::PRODUCT_FILE);
+        std::fs::write(&file, CARRIED.concat()).unwrap();
+        let path = file.display().to_string();
+        let says = |registered: Option<&str>| {
+            let said = why_not_installed(&file, registered);
+            (said.contains("quit this browser-terminal"), said.contains("take its registration"))
+        };
+        assert_eq!(says(Some(&path)), (false, false));
+        assert_eq!(says(Some(&format!("\"{path}\""))), (false, false));
+        assert_eq!(says(None), (true, false));
+        assert_eq!(says(Some("/elsewhere/bt")), (true, false));
+        assert_eq!(says(Some(&format!("{path} --config x"))), (true, true));
+        assert_eq!(says(Some(&format!("{path} (not run at load)"))), (true, true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

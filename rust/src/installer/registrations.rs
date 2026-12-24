@@ -60,6 +60,10 @@ pub struct Found {
     /// A loose copy of the Rust product is registered: its file, in no
     /// install's slot (Issue #249; BT-007 FR-30).
     pub loose: Option<std::path::PathBuf>,
+    /// The Rust product is registered in another form — with arguments, not
+    /// run at load, a slot's file —, which the installer does not take over
+    /// (FR-30): the command.
+    pub unmovable: Option<String>,
 }
 
 /// The one program a registered command is, if it is an absolute path and
@@ -81,9 +85,25 @@ fn is_named(path: &Path, wanted: &str) -> bool {
 /// is not one, nor is a command with arguments (the fixed entry that is to
 /// take its place passes none on).
 pub fn loose_registered(command: &str) -> Option<std::path::PathBuf> {
-    let path = whole_program(command)?;
-    let outside = is_named(path, layout::PRODUCT_FILE) && layout::install_of_product(path).is_none();
-    (outside && crate::install::is_product_file(path)).then(|| path.to_path_buf())
+    let path = whole_program(command).filter(|path| is_named(path, layout::PRODUCT_FILE))?;
+    // Where the file is, not how it is spelled: a link may lead into a slot
+    // (and Windows knows a directory by any case).
+    let file = std::fs::canonicalize(path).ok()?;
+    (layout::install_of_product(&file).is_none() && crate::install::is_product_file(&file)).then(|| path.to_path_buf())
+}
+
+/// The product's file that a registered command starts, whatever else the
+/// command says and wherever the file is; read, not started, as above. (The
+/// line does not say where a path with a space in it ends: the file that is
+/// there says it.)
+pub fn product_started(command: &str) -> Option<std::path::PathBuf> {
+    let command = command.trim();
+    let is_product = |path: &Path| path.is_absolute() && is_named(path, layout::PRODUCT_FILE) && crate::install::is_product_file(path);
+    if let Some(rest) = command.strip_prefix('"') {
+        return rest.split('"').next().map(Path::new).filter(|path| is_product(path)).map(Path::to_path_buf);
+    }
+    let ends = command.match_indices(' ').map(|(at, _)| at).chain([command.len()]);
+    ends.map(|end| Path::new(&command[..end])).find(|path| is_product(path)).map(Path::to_path_buf)
 }
 
 /// The fixed entry what is registered starts, if it starts one: the
@@ -96,14 +116,16 @@ pub fn entry_registered(command: &str) -> Option<std::path::PathBuf> {
 }
 
 /// What is registered under the product's name and is not this install's
-/// entry: another install's entry, a loose copy of the product, or the
-/// Node version's.
+/// entry: another install's entry, the product itself — a loose copy, or in
+/// a form that is not taken over —, or the Node version's.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 fn of_other(value: String, described: String, found: &mut Found) {
     if let Some(entry) = entry_registered(&value) {
         found.elsewhere = Some(entry);
     } else if let Some(file) = loose_registered(&value) {
         found.loose = Some(file);
+    } else if product_started(&value).is_some() {
+        found.unmovable = Some(value);
     } else {
         found.node.push(described);
     }
@@ -263,14 +285,27 @@ mod loose_tests {
         assert_eq!(seen(&format!("\"{command}\"")), expected);
         assert!(!seen(&command).node_registered());
 
-        // With arguments, not run at load, relative, in a slot, not there.
+        // The product, but not a loose file and nothing else: with
+        // arguments, not run at load, in a slot, a link into a slot. It is
+        // not taken over, and not called the Node version either.
         let slotted = layout::product_path(&dir, bt_install::selection::Slot::A);
         std::fs::write(&slotted, holds).unwrap();
+        #[cfg_attr(windows, allow(unused_mut))]
+        let mut forms = vec![format!("{command} --config x"), format!("\"{command}\" --config \"x y\""), format!("{command} (not run at load)"), slotted.display().to_string()];
+        #[cfg(unix)]
+        {
+            let link = root.path().join("linked").join(layout::PRODUCT_FILE);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&slotted, &link).unwrap();
+            forms.push(link.display().to_string());
+        }
+        for form in forms {
+            assert_eq!(seen(&form), Found { unmovable: Some(form.clone()), ..Found::default() }, "{form}");
+        }
+
+        // Relative, not there, another program's argument.
         for other in [
-            format!("{command} --config x"),
-            format!("{command} (not run at load)"),
             layout::PRODUCT_FILE.to_string(),
-            slotted.display().to_string(),
             dir.join("missing").join(layout::PRODUCT_FILE).display().to_string(),
             format!("/opt/homebrew/bin/node {command}"),
         ] {

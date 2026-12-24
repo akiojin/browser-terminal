@@ -17,6 +17,7 @@
 //! and only where it does not serve already and say it itself.
 
 use super::upgrade;
+use crate::autostart;
 use std::path::Path;
 
 /// How a loose copy goes into the install.
@@ -61,6 +62,50 @@ pub fn inside_its_session(file: &Path) -> String {
     )
 }
 
+/// What the login starts is the product, in a form the fixed entry cannot
+/// take the place of.
+pub fn unmovable(command: &str) -> String {
+    format!(
+        "the login starts the Rust version of browser-terminal as `{command}`. The installer takes over only a registration that is the path of one loose \
+         file, run at load, and nothing else: the fixed entry passes no arguments on. Quit that browser-terminal, take this registration ({:?}) away, and \
+         run the installer again without --from-node; it then registers its own entry. Nothing was changed.",
+        autostart::VALUE_NAME
+    )
+}
+
+/// The login starts a loose copy, and a registration of the Node version is
+/// there as well: moved now, the next login would start both.
+pub fn beside_the_node_version(file: &Path, node: &[String]) -> String {
+    let how = if cfg!(windows) { "delete that task (`schtasks /delete /tn browser-terminal`)" } else { "move that file out of the LaunchAgents directory" };
+    format!(
+        "the login starts a loose copy of the Rust version ({}) and the Node version as well: {}. Take the Node version's registration away first — {how} — and \
+         end its server if it runs; then run the installer without --from-node. Nothing was changed.",
+        file.display(),
+        node.join("; ")
+    )
+}
+
+/// The login starts a loose copy, and something that is not the Rust version
+/// has the port.
+pub fn port_is_taken(file: &Path, address: &str) -> String {
+    format!(
+        "something that is not the Rust version of browser-terminal answers on the configured port ({address}), so the copy the login starts ({}) does not \
+         serve. End what has the port, and run the installer again. Nothing was changed.",
+        file.display()
+    )
+}
+
+/// An install is in the directory already, and the loose copy that serves —
+/// or that nothing serves for — is not a version it could go back to.
+pub fn another_install(file: &Path, dir: &Path) -> String {
+    format!(
+        "the login starts a loose copy of browser-terminal ({}), and there is an install in {} already which does not hold that copy: brought up there, a \
+         failure could not go back to it. Name a directory without an install with --dir; the copy is moved into an install of its own there. Nothing was changed.",
+        file.display(),
+        dir.display()
+    )
+}
+
 /// The switch from the Node version was asked for, and the login starts a
 /// loose copy of the Rust version.
 pub fn is_not_the_node_version(file: &Path) -> String {
@@ -91,10 +136,13 @@ mod tests {
     #[test]
     fn what_is_said_about_a_loose_copy_names_it_and_does_not_send_to_the_node_version() {
         let file = Path::new("/x y/browser-terminal");
-        for said in [has_to_be_registered(file), inside_its_session(file)] {
+        for said in [has_to_be_registered(file), inside_its_session(file), port_is_taken(file, "127.0.0.1:1"), another_install(file, Path::new("/an install"))] {
             assert!(said.contains("/x y/browser-terminal") && said.contains("Nothing was changed."), "{said}");
             assert!(!said.contains("Node") && !said.contains("--from-node"), "{said}");
         }
-        assert!(is_not_the_node_version(file).contains("without --from-node"));
+        // Where the Node version is named, never as the way out.
+        for said in [is_not_the_node_version(file), unmovable("/x y/browser-terminal --config z"), beside_the_node_version(file, &["the agent".into()])] {
+            assert!(said.contains("/x y/browser-terminal") && said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+        }
     }
 }

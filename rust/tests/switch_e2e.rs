@@ -1348,6 +1348,146 @@ fn a_program_that_only_has_the_products_name_is_not_started() {
     assert_eq!(fs::read_dir(&world.install).unwrap().count(), 1);
 }
 
+/// An install that is there already and is not this move's: with the loose
+/// copy serving, a failure could go back to neither. Nothing is stopped, and
+/// the way out that is named works.
+#[test]
+fn a_loose_copy_is_not_moved_into_another_versions_install() {
+    // (The very version of the installer, or an older one, installed but not
+    // registered.)
+    for installed in [browser_terminal::VERSION, OLDER] {
+        let world = World::with_node_data();
+        let loose = world.versioned(if installed == OLDER { "0.0.2" } else { OLDER });
+        let running = if installed == OLDER { "0.0.2" } else { OLDER };
+        let in_slot = if installed == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let (world, file) = World::with_loose(&loose);
+        let slot = layout::product_path(&world.install, Slot::A);
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        fs::copy(&in_slot, &slot).unwrap();
+        fs::write(world.install.join(selection::FILE_NAME), "a\n\n").unwrap();
+        let record = selection::read(&world.install).expect("a record").to_string();
+        let pid = world.start_loose(&file, running);
+
+        let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_FAIL_AT", "upgrade-stopped")]);
+        assert_eq!(code, Some(1), "{installed}: {said}");
+        assert_eq!(world.serving(), Some((running.to_string(), pid)), "{installed}: {said}");
+        assert!(said.contains("--dir") && said.contains("Nothing was changed.") && !said.contains("Node"), "{installed}: {said}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), record, "{installed}");
+        assert_eq!(world.run_value(), Some(World::command_of(&file)), "{installed}");
+
+        let mut world = world;
+        world.install = world.root.join("an install of its own");
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(0), "{installed}: {said}");
+        world.assert_lifted(&file, &loose, installed);
+    }
+}
+
+/// Declined on a run after one that was cut off: the version before serves
+/// on, and the record stays as the first run left it.
+#[test]
+fn a_move_declined_after_a_cut_off_run_changes_nothing() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (world, file) = World::with_loose(&older);
+    let pid = world.start_loose(&file, OLDER);
+    let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
+    assert_eq!(code, Some(97), "{said}");
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(world.serving(), Some((OLDER.to_string(), pid)), "{said}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a", "{said}");
+}
+
+/// An older install serves, and the login starts a loose copy of this
+/// version: that copy's own `install`, cut off, is completed by a second run.
+#[test]
+fn a_loose_copy_next_to_a_serving_older_install_is_completed_by_a_second_run() {
+    let (world, old, _) = World::with_installed(OLDER);
+    let file = world.install.join(layout::PRODUCT_FILE);
+    fs::copy(PRODUCT, &file).unwrap();
+    registry::write(&world.place(), &World::command_of(&file)).unwrap();
+    // Declined: the record is as it was.
+    let (code, said) = world.install_by(&file, &[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-", "{said}");
+    let (code, said) = world.install_by(&file, &["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
+    assert_eq!(code, Some(97), "{said}");
+    let (code, said) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "second run");
+    assert!(world.slot_holds(Slot::A, &old));
+}
+
+/// The product registered with more than its path: not taken over, not
+/// called the Node version, and not sent back and forth.
+#[test]
+fn a_product_registered_with_arguments_is_named_as_what_it_is() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    let command = format!("{} --config {}", World::command_of(&file), world.config().display());
+    registry::write(&world.place(), &command).unwrap();
+    let registered = world.run_value();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("the Rust version of browser-terminal as") && said.contains("without --from-node"), "{said}");
+        assert!(!said.contains("the Node version is registered") && said.contains("Nothing was changed."), "{said}");
+        assert_eq!(world.run_value(), registered);
+    }
+}
+
+/// A copy that serves and is not what the login starts: the way out it names
+/// begins with the step the installer asks for.
+#[test]
+fn an_unregistered_loose_copy_says_to_quit_it_first() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    registry::remove(&world.place()).unwrap();
+    world.start_loose(&file, browser_terminal::VERSION);
+    let said = world.request("/update/status").and_then(|reply| reply.json()).unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(said.contains("quit this browser-terminal") && said.ends_with("\" install"), "{said}");
+    let (code, refused) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(refused.contains("stop it first"), "{refused}");
+    world.kill_rust();
+    let (code, said) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "quit first");
+}
+
+/// A Node tree is named, but the login starts the loose Rust copy: nothing
+/// is said that would take that copy down.
+#[test]
+fn a_node_tree_next_to_a_loose_copy_does_not_take_the_copy_down() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    fs::remove_file(world.node_tree.join("src").join("tray.js")).unwrap();
+    fs::write(world.node_tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
+    fs::create_dir_all(world.node_tree.join("scripts")).unwrap();
+    fs::write(world.node_tree.join("scripts").join("install-service.js"), "").unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&*file.to_string_lossy()) && said.contains("without --from-node") && !said.contains("uninstall"), "{said}");
+}
+
+/// macOS: the Node version's older agent next to the loose copy. Both ways
+/// say the same, and doing it leads on.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_node_versions_older_agent_next_to_a_loose_copy_is_no_dead_end() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    fs::write(world.older_agent(), "<plist/>").unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&*world.older_agent().to_string_lossy()) && said.contains("without --from-node") && !said.contains("with --from-node"), "{said}");
+    }
+    fs::rename(world.older_agent(), world.root.join("aside.plist")).unwrap();
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "the older agent out of the way");
+}
+
 /// Node 0.2.0 has no `src/tray.js`: said as what it is, with what to do.
 #[test]
 fn a_node_version_without_a_command_line_is_named_and_left_alone() {
@@ -1356,7 +1496,8 @@ fn a_node_version_without_a_command_line_is_named_and_left_alone() {
     fs::write(world.node_tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
     let (code, said) = world.switch(&[]);
     assert_eq!(code, Some(1), "{said}");
-    assert!(said.contains("Node version 0.2.0") && said.contains("install-service.js") && said.contains("Nothing was changed."), "{said}");
+    // (The tree has no script to take it down, and nothing is registered.)
+    assert!(said.contains("Node version 0.2.0") && !said.contains("install-service.js") && said.contains("Nothing was changed."), "{said}");
     assert!(!world.install.exists(), "nothing was placed");
 }
 
