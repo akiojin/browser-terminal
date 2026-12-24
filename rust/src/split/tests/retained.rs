@@ -387,6 +387,20 @@ fn a_history_cut_for_want_of_space_leaves_a_pair_that_verifies_at_every_step() {
     at_every_step(|| short(1_000), true);
 }
 
+/// Without a second name the history stays whole under its own: under the
+/// piece's name alone, a write that fails next would leave no proof.
+#[test]
+fn a_history_that_cannot_have_two_names_keeps_its_own() {
+    fault::linkless(true);
+    let (mut host, _) = short(1_000);
+    host.saved();
+    let file = host.dir.history("open-seat-7.log");
+    let len = fs::metadata(file).unwrap().len();
+    assert_eq!(len, 16 + host.stream.len() as u64);
+    at_every_step(|| short(1_000), true);
+    fault::linkless(false);
+}
+
 #[test]
 fn a_history_cut_again_leaves_a_pair_that_verifies_at_every_step() {
     at_every_step(
@@ -701,19 +715,26 @@ fn bytes_whose_flush_failed_are_written_again_before_there_is_a_receipt() {
     assert_eq!(found, 2);
 }
 
-#[test]
-fn what_an_unfinished_save_left_is_not_taken_for_right() {
+/// A host died with an append done and not flushed, and not all of it came
+/// to the disk.
+fn unfinished() -> Host {
     let crash = |step| {
         let mut host = saved_once();
         host.put_out(200_000);
         let done = fault::at(step, Stop::Crash, || host.save()).0;
         (done.is_none() && host.restored().unwrap().behind == 200_000).then_some(host)
     };
-    let mut host = (0..100).find_map(crash).expect("a complete append");
+    let host = (0..100).find_map(crash).expect("a complete append");
     let file = host.dir.history("open-seat-7.log");
     let mut bytes = fs::read(&file).unwrap();
     bytes[16 + host.brought + 10] ^= 1; // (far in front of the proof)
     fs::write(&file, bytes).unwrap();
+    host
+}
+
+#[test]
+fn what_an_unfinished_save_left_is_not_taken_for_right() {
+    let mut host = unfinished();
     // A host that skips it instead of taking it again gets no receipt.
     host.taken_over();
     let at = host.brought;
@@ -751,6 +772,27 @@ fn the_marks_of_what_is_taken_off_go_with_it() {
     let history = crate::split::history_dir(&host.dir.store());
     let sizes = crate::split::read_sizes(&history, ID);
     assert_eq!(sizes, [(at, (100, 30))]);
+}
+
+/// The history is there and cannot be opened just when it is looked at.
+#[test]
+fn a_history_that_cannot_be_read_for_a_moment_is_neither_right_nor_none() {
+    for many in 0..6 {
+        for memory in [usize::MAX, 1_000] {
+            let mut host = unfinished();
+            host.taken_over();
+            host.memory = memory;
+            fault::unreadable(many);
+            let kept = host.save();
+            fault::unreadable(0);
+            let right = host.whole() == (host.stream.clone(), 0);
+            assert!(kept.seats[0].is_err() || right, "{many} {memory}");
+            assert!(host.restored().is_ok(), "{many} {memory}");
+            // The coordinator brings it all from the last receipt again.
+            host.saved();
+            assert!(host.whole() == (host.stream.clone(), 0), "{many} {memory}");
+        }
+    }
 }
 
 /// The bytes that did not get to the disk are damaged, and the save that has
@@ -970,6 +1012,7 @@ fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
         let mut host = saved_once();
         let mut points = vec![host.point()];
         let mut log = Vec::new();
+        fault::linkless(any(3) == 0);
         for _ in 0..12 {
             match any(7) {
                 0 => host.room.store(SHORT_BELOW - 1, Ordering::Relaxed),
@@ -1000,8 +1043,11 @@ fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
             if any(5) == 0 {
                 host.brought = last.max(host.stream.len().saturating_sub(host.memory));
             }
-            log.push((more, host.memory, last, host.brought, step, stop));
+            let unread = any(8).saturating_sub(4);
+            log.push((more, host.memory, last, host.brought, step, stop, unread));
+            fault::unreadable(unread);
             let kept = fault::at(step, stop, || host.save()).0;
+            fault::unreadable(0);
             host.brought = last;
             if kept.as_ref().is_some_and(|kept| kept.seats[0].is_ok()) {
                 points.drain(..points.len() - 1);
@@ -1035,4 +1081,5 @@ fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
         let point = host.point();
         host.verified(&[&point]);
     }
+    fault::linkless(false);
 }

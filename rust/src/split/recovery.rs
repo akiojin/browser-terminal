@@ -514,6 +514,10 @@ impl Writer {
     /// Takes off what the history file `name` holds behind `good`.
     fn cut_back(&mut self, name: &str, good: u64) -> io::Result<()> {
         let Some(state) = self.state(name) else {
+            // (Either there is none, and what this save writes is all there
+            // is. Or it cannot be read just now: when it can be, what it
+            // holds behind `good` is no better known than it is now.)
+            self.suspect.entry(name.to_string()).or_insert(good);
             return Ok(());
         };
         let end = state.origin + state.len;

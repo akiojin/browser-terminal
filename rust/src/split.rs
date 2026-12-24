@@ -1321,6 +1321,14 @@ mod fault {
     pub(super) fn put(file: &mut fs::File, bytes: &[u8]) -> io::Result<()> {
         file.write_all(bytes)
     }
+    #[inline(always)]
+    pub(super) fn open(path: &Path) -> io::Result<fs::File> {
+        fs::File::open(path)
+    }
+    #[inline(always)]
+    pub(super) fn link(from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)
+    }
 }
 #[cfg(test)]
 pub(crate) mod fault;
@@ -1443,7 +1451,9 @@ impl Writer {
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
         if !self.ends.contains(name) {
             if proof.is_some() {
-                self.piece_beside(name, state)?;
+                if !self.piece_beside(name, state) {
+                    return Ok(());
+                }
             } else {
                 self.set_piece_aside(name, state)?;
             }
@@ -1459,24 +1469,25 @@ impl Writer {
 
     /// [`Writer::set_piece_aside`] for a file whose end is about to take
     /// its place: it gets the piece's name as well, and keeps its own until
-    /// then. (Where the file system has no second names, it leaves its own:
-    /// a crash or a write that fails right then costs the proof, and the seat
-    /// is held back until the proof has been written again.)
-    fn piece_beside(&mut self, name: &str, state: FileState) -> io::Result<()> {
+    /// then. `false`: it cannot have two names (a file system without hard
+    /// links). Then it stays as it is, and grows: under the piece's name
+    /// alone it would prove nothing if what is to take its place is never
+    /// written.
+    fn piece_beside(&mut self, name: &str, state: FileState) -> bool {
         let end = state.origin + state.len;
         let piece = Piece { file: piece_name(name, state.origin, end), from: state.origin, end };
         let path = self.dir.join(&piece.file);
         // (A save that ended here once left it.)
         let _ = fs::remove_file(&path);
-        if fault::step().and_then(|_| fs::hard_link(self.dir.join(name), &path)).is_err() {
-            return self.set_piece_aside(name, state);
-        }
-        let _ = fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file)));
+        let linked = fault::link(&self.dir.join(name), &path).is_ok();
         self.pieces(name);
         let pieces = self.pieces.get_or_insert_with(HashMap::new).entry(name.to_string()).or_default();
         pieces.retain(|p| p.file != piece.file);
-        pieces.push(piece);
-        Ok(())
+        if linked {
+            pieces.push(piece);
+            let _ = fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece_name(name, state.origin, end))));
+        }
+        linked
     }
 
     /// A writer for the same store that knows nothing of what is on disk
@@ -1494,16 +1505,31 @@ impl Writer {
         if let Some(state) = self.files.get(name) {
             return Some(*state);
         }
-        let mut file = fs::File::open(self.dir.join(name)).ok()?;
-        let mut head = [0u8; HEADER];
-        file.read_exact(&mut head).ok()?;
-        if &head[..8] != MAGIC {
-            return None;
+        self.read_state(name).ok().flatten()
+    }
+
+    /// [`Writer::state`], which tells a file that cannot be read just now
+    /// from none (or none that is a history).
+    fn read_state(&mut self, name: &str) -> io::Result<Option<FileState>> {
+        if let Some(state) = self.files.get(name) {
+            return Ok(Some(*state));
         }
-        let len = file.metadata().ok()?.len().checked_sub(HEADER as u64)?;
+        let none = |kind| move |e: io::Error| if e.kind() == kind { Ok(None) } else { Err(e) };
+        let mut file = match fault::open(&self.dir.join(name)) {
+            Ok(file) => file,
+            Err(e) => return none(io::ErrorKind::NotFound)(e),
+        };
+        let mut head = [0u8; HEADER];
+        if let Err(e) = file.read_exact(&mut head) {
+            return none(io::ErrorKind::UnexpectedEof)(e);
+        }
+        if &head[..8] != MAGIC {
+            return Ok(None);
+        }
+        let Some(len) = file.metadata()?.len().checked_sub(HEADER as u64) else { return Ok(None) };
         let state = FileState { origin: u64::from_le_bytes(head[8..].try_into().expect("eight bytes")), len };
         self.files.insert(name.to_string(), state);
-        Some(state)
+        Ok(Some(state))
     }
 
     fn rewrite(&mut self, name: &str, origin: u64, bytes: &[u8]) -> io::Result<()> {
@@ -1596,7 +1622,10 @@ impl Writer {
     /// history (`open.start..`) is what the index says a start reads.
     fn save_open(&mut self, open: &OpenSave, saved: &mut Saved) -> io::Result<HistoryRef> {
         let name = file_name("open", &open.id);
-        if self.state(&name).is_none() {
+        // (What a record proves is not written over because it cannot be
+        // read just now.)
+        let there = if self.proofs.contains_key(&name) { self.read_state(&name)? } else { self.state(&name) };
+        if there.is_none() {
             if let Some(adopt) = &open.adopt {
                 self.adopt(&name, adopt, saved)?;
             }
@@ -1868,11 +1897,11 @@ impl Writer {
                     let name = file_name("open", &open.id);
                     self.marks_joined.remove(&name);
                     self.failed.insert(name.clone());
-                    let state = self.state(&name);
+                    let state = self.read_state(&name);
                     failed.get_or_insert(e);
                     let earlier = self.pieces(&name);
                     match state {
-                        Some(state) => HistoryRef {
+                        Ok(Some(state)) => HistoryRef {
                             file: name,
                             from: Some(state.origin),
                             start: open.start.max(state.origin).min(state.origin + state.len),
@@ -1881,7 +1910,15 @@ impl Writer {
                             alt_entry: None,
                             held_end: None,
                         },
-                        None => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
+                        // (Not readable just now, but there, with what its
+                        // record proves. How far it goes its own size says:
+                        // no further than memory does.)
+                        Err(_) if self.proofs.contains_key(&name) => {
+                            let Proof { from, reached } = self.proofs[&name];
+                            let start = open.start.min(reached);
+                            HistoryRef { file: name, from: Some(from.min(start)), start, end: open.end().max(reached), earlier, alt_entry: None, held_end: None }
+                        }
+                        _ => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
                     }
                 }
             };
