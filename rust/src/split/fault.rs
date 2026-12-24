@@ -17,6 +17,7 @@ thread_local! {
     static SEEN: Cell<usize> = const { Cell::new(0) };
     static UNREADABLE: Cell<usize> = const { Cell::new(0) };
     static LINKLESS: Cell<bool> = const { Cell::new(false) };
+    static ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// What a crash unwinds with, to tell it from a failed assertion.
@@ -45,6 +46,11 @@ pub fn unreadable(many: usize) {
 /// This thread's file system has no hard links, or has them again.
 pub fn linkless(yes: bool) {
     LINKLESS.set(yes);
+}
+
+/// A write of more than `bytes` at once has no room on this thread's disk.
+pub fn room(bytes: usize) {
+    ROOM.set(bytes);
 }
 
 pub fn open(path: &Path) -> io::Result<File> {
@@ -88,7 +94,7 @@ pub fn step() -> io::Result<()> {
 }
 
 pub fn put(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    let Some(stop) = stops() else {
+    let Some(stop) = stops().or((bytes.len() > ROOM.get()).then_some(Stop::Full(1))) else {
         return file.write_all(bytes);
     };
     file.write_all(&bytes[..bytes.len() / 2])?;

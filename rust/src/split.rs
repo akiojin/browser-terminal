@@ -1814,7 +1814,7 @@ impl Writer {
                 return Ok(history);
             }
         }
-        if self.there(&name)?.is_none() {
+        if self.there(&name)?.is_none() && self.pieces(&name).is_empty() {
             if let Some(adopt) = &open.adopt {
                 self.adopt(&name, adopt, saved)?;
             }
@@ -1947,7 +1947,7 @@ impl Writer {
     fn closed_file(&mut self, closed: &Closed, memory: Option<&[u8]>, saved: &mut Saved) -> io::Result<Option<String>> {
         let last = &closed.last;
         let name = file_name("open", &last.id);
-        if self.there(&name)?.is_none() {
+        if self.there(&name)?.is_none() && self.pieces(&name).is_empty() {
             if let Some(adopt) = &last.adopt {
                 self.adopt(&name, adopt, saved)?;
             }
@@ -1986,14 +1986,8 @@ impl Writer {
         self.files.remove(name);
         self.flushed.remove(name);
         self.suspect.remove(name);
-        if pieces.is_empty() || state.is_some() || self.read_state(source)?.is_some() {
-            link(&self.dir, source, name)?;
-        }
-        let _ = fs::remove_file(self.dir.join(marks_name(name)));
-        if self.dir.join(marks_name(source)).exists() {
-            // (Best effort, as the marks are.)
-            let _ = link(&self.dir, &marks_name(source), &marks_name(name));
-        }
+        self.ends.remove(name);
+        let main = pieces.is_empty() || state.is_some() || self.read_state(source)?.is_some();
         let mut mine = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let file = piece_name(name, piece.from, piece.end);
@@ -2002,6 +1996,15 @@ impl Writer {
                 let _ = link(&self.dir, &marks_name(&piece.file), &marks_name(&file));
             }
             mine.push(Piece { file, from: piece.from, end: piece.end });
+        }
+        // (The file itself last: with it the history counts as linked.)
+        if main {
+            link(&self.dir, source, name)?;
+        }
+        let _ = fs::remove_file(self.dir.join(marks_name(name)));
+        if self.dir.join(marks_name(source)).exists() {
+            // (Best effort, as the marks are.)
+            let _ = link(&self.dir, &marks_name(source), &marks_name(name));
         }
         self.pieces(name);
         self.pieces.get_or_insert_with(HashMap::new).insert(name.to_string(), mine);
@@ -2019,12 +2022,18 @@ impl Writer {
             Some(past)
         } else if let Some(closed) = &adopt.closed {
             // Closed and opened again before its last save was written.
+            // (Only this save says which file it has.)
+            self.elsewhere.insert(adopt.past_id.clone(), file_name("open", &closed.last.id));
             self.closed_file(closed, None, saved)?
         } else {
             None
         };
         // (Or it never got the past session's name.)
-        let source = source.or_else(|| self.elsewhere.get(&adopt.past_id).cloned());
+        let source = match source.or_else(|| self.elsewhere.get(&adopt.past_id).cloned()) {
+            // (Nor was anything of it ever written.)
+            Some(source) if self.read_state(&source)?.is_none() && self.pieces(&source).is_empty() => None,
+            source => source,
+        };
         if let Some(source) = source.filter(|source| source != name) {
             self.link_history(&source, name)?;
         }
@@ -2295,12 +2304,11 @@ impl Writer {
 
         let _ = fault::step();
         // Files nobody names: those that were nameless at the save before
-        // as well go now. (Not while something is not written: it may still
-        // be needed for that.)
-        if let Some(e) = failed {
-            self.doomed.clear();
-            return Err(e);
-        }
+        // as well go now. (While something is not written, not those of the
+        // sessions there are, or that a tab goes on from: they may still be
+        // needed for that.)
+        wanted.extend(snapshot.open.iter().map(|open| open.id.clone()));
+        let wanted: HashSet<String> = wanted.iter().filter(|_| failed.is_some()).flat_map(|id| [file_name("open", id), file_name("past", id)]).collect();
         let named: HashSet<&str> = index
             .sessions
             .iter()
@@ -2321,7 +2329,7 @@ impl Writer {
                     continue;
                 }
                 let whole = piece_of(&of).map_or(of, |(whole, _)| whole);
-                if self.elsewhere.values().any(|name| *name == whole) {
+                if wanted.contains(&whole) || self.elsewhere.values().any(|name| *name == whole) {
                     continue;
                 }
                 if self.doomed.contains(&name) {
@@ -2342,7 +2350,10 @@ impl Writer {
             }
         }
         self.doomed = nameless;
-        Ok(saved)
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(saved),
+        }
     }
 }
 

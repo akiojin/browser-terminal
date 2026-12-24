@@ -678,6 +678,11 @@ fn a_history_whose_tab_was_closed_unread_is_found_again() {
 /// All of `stream` is in the files that the index names for its first entry
 /// of `kind`.
 fn all_there(host: &Host, kind: &str) -> bool {
+    all_but(host, kind, 0..0)
+}
+
+/// [`all_there`], but for `never`, which no save brought.
+fn all_but(host: &Host, kind: &str, never: std::ops::Range<usize>) -> bool {
     let index = fs::read(index_path(&host.dir.store())).unwrap();
     let index: Value = serde_json::from_slice(&index).unwrap();
     let history = &index[kind][0]["history"];
@@ -692,7 +697,144 @@ fn all_there(host: &Host, kind: &str) -> bool {
         }
         have[from..from + bytes.len()].fill(true);
     }
+    have[never].fill(true);
     have.iter().all(|&there| there)
+}
+
+/// The tab `ID` was closed, and opened again as `again`.
+fn opened_again(from: usize, start: usize, stream: &[u8], closed: Option<crate::split::Closed>) -> Snapshot {
+    let mut tab = open("again", start as u64, from as u64, &stream[from..]);
+    let past_id = ID.to_owned();
+    tab.adopt = Some(Arc::new(crate::split::Adopt { past_id, closed }));
+    Snapshot {
+        open: vec![tab],
+        ..Snapshot::default()
+    }
+}
+
+/// The disk has room for short writes only, and later for all, but is short
+/// all the while: a tab that goes on from a past session keeps all of it.
+#[test]
+fn a_past_session_opened_again_on_a_nearly_full_disk_keeps_its_history() {
+    for stays in [false, true] {
+        let mut host = saved_once();
+        host.put_out(200_000);
+        host.saved();
+        let end = host.stream.len();
+        let first = Snapshot {
+            past: vec![{
+                let mut record = past(ID, &host.stream);
+                let last = open(ID, 0, end as u64, b"");
+                Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from: 0 });
+                record
+            }],
+            ..Snapshot::default()
+        };
+        host.writer.save(&first).unwrap();
+        host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+        fault::room(8_000);
+        host.stream.extend(vec![b'n'; 300_000]);
+        let start = host.stream.len() - 70_000;
+        // (What it put out is more than memory keeps by the second one.)
+        for from in [end, start, start] {
+            let save = opened_again(from, start.min(from), &host.stream, None);
+            assert!(host.writer.save(&save).is_err());
+        }
+        fault::room(usize::MAX);
+        let mut snapshot = opened_again(start, start, &host.stream, None);
+        if !stays {
+            let mut record = past("again", &host.stream[start..]);
+            let last = snapshot.open.remove(0);
+            Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from: 0 });
+            snapshot.past.push(record);
+        }
+        for _ in 0..4 {
+            host.writer.save(&snapshot).unwrap();
+        }
+        let kind = ["past_sessions", "sessions"][usize::from(stays)];
+        assert!(all_but(&host, kind, end..start), "{stays}");
+    }
+}
+
+/// A close and a reopening come in one save, and that one is refused: the next
+/// one, which does not tell of the close, still finds the history. Where there
+/// never was one, the tab is saved all the same.
+#[test]
+fn a_tab_closed_and_opened_again_in_a_refused_save_keeps_its_history() {
+    for written in [false, true] {
+        for step in 0..8 {
+            let mut host = saved_once();
+            let saved = host.stream.len();
+            host.stream.extend(b"its last words");
+            let end = host.stream.len();
+            if !written {
+                fs::remove_file(host.dir.history(&crate::split::file_name("open", ID))).unwrap();
+                host.writer = writer_at(&host.dir, &host.room);
+            }
+            let start = end - 1_000;
+            let last = open(ID, start as u64, saved as u64, &host.stream[saved..]);
+            let closed = Some(crate::split::Closed { last, disk_from: 0 });
+            let first = opened_again(end, start, &host.stream, closed);
+            let _ = fault::at(step, Stop::Full(2), || host.writer.save(&first));
+            for _ in 0..4 {
+                // (Brought whole, as after any save that was refused.)
+                let next = opened_again(start, start, &host.stream, None);
+                host.writer.save(&next).unwrap();
+            }
+            assert!(!written || all_there(&host, "sessions"), "{step}");
+        }
+    }
+}
+
+/// The past session's file can't be read for a while when its tab is opened
+/// again: it is still there for the save that can.
+#[test]
+fn a_past_session_that_cannot_be_read_when_it_is_opened_again_stays() {
+    let mut host = saved_once();
+    let end = host.stream.len();
+    let mut record = past(ID, &host.stream);
+    let last = open(ID, 0, end as u64, b"");
+    Arc::make_mut(&mut record).closed = Some(crate::split::Closed { last, disk_from: 0 });
+    let first = Snapshot {
+        past: vec![record],
+        ..Snapshot::default()
+    };
+    for _ in 0..3 {
+        host.writer.save(&first).unwrap();
+    }
+    let next = opened_again(end, end - 1_000, &host.stream, None);
+    for _ in 0..3 {
+        fault::unreadable(1_000);
+        assert!(host.writer.save(&next).is_err());
+        fault::unreadable(0);
+    }
+    for _ in 0..3 {
+        host.writer.save(&next).unwrap();
+    }
+    assert!(all_there(&host, "sessions"));
+}
+
+/// One history can't be written, and another session is deleted: its files go
+/// all the same.
+#[test]
+fn a_deleted_session_goes_while_another_cannot_be_saved() {
+    let mut host = saved_once();
+    let mut snapshot = Snapshot {
+        past: vec![past("gone", b"secret")],
+        open: vec![open("other", 0, 0, b"before")],
+        ..Snapshot::default()
+    };
+    host.writer.save(&snapshot).unwrap();
+    assert!(host.dir.history("past-gone.log").exists());
+    snapshot.past.clear();
+    fault::room(8_000);
+    snapshot.open = vec![open("other", 0, 0, &[b'x'; 20_000])];
+    for _ in 0..2 {
+        assert!(host.writer.save(&snapshot).is_err());
+    }
+    fault::room(usize::MAX);
+    assert!(!host.dir.history("past-gone.log").exists());
+    assert!(host.dir.history("open-other.log").exists());
 }
 
 /// The disk is short when a tab is closed, so that its file is to begin again,
