@@ -31,7 +31,7 @@ use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
-    cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
+    cap_persist_scrollback, no_shell_suffix, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
 };
 use crate::scrollback::History;
@@ -105,8 +105,11 @@ pub struct StoreTarget {
     pub disk: DiskQueue,
     /// The snapshot waiting to be written, if any. A newer snapshot takes
     /// one the disk thread has not got to yet into itself, so a slow disk
-    /// holds back at most one — they do not pile up.
-    pending: Arc<Mutex<Option<Snapshot>>>,
+    /// holds back at most one — they do not pile up. With the number of
+    /// the write that is queued for it: another one leaves it alone.
+    pending: Arc<Mutex<Option<(u64, Snapshot)>>>,
+    /// The number the next write is queued under.
+    next_write: Arc<AtomicU64>,
     /// What is on disk: the disk thread's.
     writer: Arc<Mutex<split::Writer>>,
     /// Counted up when what a save brought did not fit what is on disk:
@@ -128,7 +131,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -181,20 +184,25 @@ impl StoreTarget {
     /// Hand a snapshot to the disk thread. One that is still waiting is
     /// older: what it brought goes into this one.
     fn save(&self, mut snapshot: Snapshot) {
-        {
+        let number = {
             let mut pending = self.pending.lock().unwrap();
-            if let Some(earlier) = pending.take() {
+            if let Some((number, earlier)) = pending.take() {
                 if snapshot.take_over(&earlier) > 0 {
                     self.resync.fetch_add(1, Ordering::AcqRel);
                 }
-                *pending = Some(snapshot);
+                *pending = Some((number, snapshot));
                 return; // a write is already queued: it will take this one
             }
-            *pending = Some(snapshot);
-        }
+            let number = self.next_write.fetch_add(1, Ordering::AcqRel);
+            *pending = Some((number, snapshot));
+            number
+        };
         let (pending, writer) = (self.pending.clone(), self.writer.clone());
         self.disk.run(move || {
-            let Some(snapshot) = pending.lock().unwrap().take() else { return };
+            // Its own only: what is waiting now may have been handed over
+            // after a snapshot that is queued behind this write
+            // ([`StoreTarget::save_and_report`]) and be newer than it.
+            let Some((_, snapshot)) = pending.lock().unwrap().take_if(|(waiting, _)| *waiting == number) else { return };
             if let Err(e) = Self::write(&writer, &snapshot) {
                 crate::log_warn!("session persistence: save failed: {e}");
             }
@@ -207,7 +215,7 @@ impl StoreTarget {
         // A snapshot still waiting is older than this one: the write
         // queued for it finds nothing and this one is written after it,
         // with what that one brought.
-        if let Some(earlier) = self.pending.lock().unwrap().take() {
+        if let Some((_, earlier)) = self.pending.lock().unwrap().take() {
             if snapshot.take_over(&earlier) > 0 {
                 self.resync.fetch_add(1, Ordering::AcqRel);
             }
@@ -747,7 +755,9 @@ struct Session {
     last_active: Option<chrono::DateTime<chrono::Local>>,
     /// The product ended this session's shell ([`Core::quiesce`]), not the
     /// shell itself and not the user. The tab stays open and is restored
-    /// with a fresh shell (BT-003 FR-33).
+    /// with a fresh shell (BT-003 FR-33). Also set while a tab has no
+    /// shell because none could be started for it: the next start tries
+    /// again (FR-92).
     stopped_by_product: bool,
     /// The shell has reported its working directory at least once (OSC 7).
     /// One that never does is restored where it started (BT-004 FR-15).
@@ -1290,6 +1300,7 @@ impl Core {
             let generation = uuid::Uuid::new_v4();
             let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref()));
             let cap = self.cfg.scrollback_cap;
+            let kept = self.cfg.store.is_some();
             let session = &mut self.sessions[index];
             match worker {
                 Ok(worker) => {
@@ -1322,6 +1333,17 @@ impl Core {
                     if session.binding.managed_id().is_some() {
                         session.binding.profile_pending = true;
                         session.binding.profile_pending_reason = Some("spawn_failed".into());
+                    } else {
+                        // Still a tab to start a shell for, and it says so
+                        // (BT-003 FR-92).
+                        session.stopped_by_product = true;
+                        let note = no_shell_suffix(&session.scrollback, restore_suffix, &e.to_string(), kept);
+                        if !note.is_empty() {
+                            session.scrollback.append_marker(&note);
+                            session.transcript.feed(&note, cap.saturating_mul(4));
+                            session.restored_replay = true;
+                            session.broadcast(&Outbound::Binary(note));
+                        }
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
                     crate::log_warn!("{line}");
@@ -1635,6 +1657,7 @@ impl Core {
 
         let generation = uuid::Uuid::new_v4();
         let mut pty = None;
+        let mut no_shell = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
             let spawned = if new.restored.is_some() {
@@ -1648,13 +1671,18 @@ impl Core {
                     // A restored session whose cwd vanished gets one retry
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
+                    let mut why = e.to_string();
                     if start_cwd != home {
-                        if let Ok(worker) = self.spawn_shell(&id, generation, &home, shell) {
-                            pty = Some(worker);
-                            cwd = home;
+                        match self.spawn_shell(&id, generation, &home, shell) {
+                            Ok(worker) => {
+                                pty = Some(worker);
+                                cwd = home;
+                            }
+                            Err(e) => why = e.to_string(),
                         }
                     }
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
+                    no_shell = pty.is_none().then_some(why);
                 }
             }
         }
@@ -1669,6 +1697,11 @@ impl Core {
             let reason = self.pending_reason(&binding);
             binding.profile_pending_reason = Some(reason.into());
             self.audit(&id,"server",&format!("profile: start pending ({reason})"));
+        }
+        // (One that waits for its profile is resumed, and shown, as such.)
+        let no_shell = no_shell.filter(|_| !binding.profile_pending);
+        if let Some(why) = &no_shell {
+            self.audit(&id, "server", &format!("could not start a shell: {why}"));
         }
         let mut session = Session {
             binding,
@@ -1711,7 +1744,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: false,
+            stopped_by_product: no_shell.is_some(),
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -1725,13 +1758,17 @@ impl Core {
             session.sized(INITIAL_COLS, INITIAL_ROWS);
         }
         let fresh = new.restored.is_none();
-        if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
-            let suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
+            let suffix = match &no_shell {
+                _ if session.binding.profile_pending => Vec::new(),
+                Some(why) => no_shell_suffix(&sb, restored.marker, why, self.cfg.store.is_some()),
+                None => (restored.marker)(&sb),
+            };
             sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
@@ -2355,11 +2392,15 @@ impl Core {
         // holds is what its shell said when it started, and that is not
         // kept (BT-003 FR-82, Issue #248). A shell that ended by itself is
         // kept — what it said may be why it ended — and so is a history
-        // that is more than a shell says at its start.
+        // that is more than a shell says at its start. So is a tab that has
+        // no shell because none could be started: closing and reopening it
+        // is what it tells its user to do (FR-92). (A tab whose shell the
+        // product ended for a handover cannot be closed meanwhile.)
+        let no_shell = !session.alive && session.stopped_by_product;
         let said = session.scrollback.base() + session.scrollback.len();
         #[cfg(test)]
         let said = if self.keep_untouched { usize::MAX } else { said };
-        if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && said <= UNTOUCHED_KEPT_FROM {
+        if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && !no_shell && said <= UNTOUCHED_KEPT_FROM {
             self.audit(&session.name, "server", &format!("tab closed: nothing was typed, not kept as a past session ({})", session.id));
             return;
         }
@@ -3007,7 +3048,7 @@ impl Core {
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
                 // A session that was alive and got no shell comes back as
-                // exited — and is saved that way from now on. Say so: the
+                // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
                 if alive && !session.alive && !session.binding.profile_pending {
@@ -5271,6 +5312,7 @@ mod tests {
         assert_eq!(
             p.audit_lines(),
             [
+                "session=aaaa1111\tvia=server\tcould not start a shell: File not found".to_string(),
                 "session=server\tvia=server\tsession persistence: could not start a shell for shell-3 (aaaa1111); \
                  restored as exited"
                     .to_string(),
@@ -5694,6 +5736,156 @@ mod tests {
         *rig.backend.fail_all.lock().unwrap() = true;
         assert_eq!(rig.core.execute_restore(RestorePlan { sessions: vec![stored("s1", "shell-1", b"x\r\n", true)], past: vec![] }), 1);
         assert!(!rig.list()[0].alive);
+    }
+
+    /// Issue #254, BT-003 FR-92: a tab that got no shell at one start is
+    /// not without one for ever — the next start tries again.
+    #[test]
+    fn a_tab_that_got_no_shell_is_given_one_at_the_next_start() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"kept\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let mut rig = p.rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 2);
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [false, false]);
+        // Whatever is saved in this run, they are still tabs to start.
+        rig.core.rename("aaaa1111", Some("build".into()));
+        assert_eq!(p.saved().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        drop(rig);
+
+        let mut next = p.started();
+        assert_eq!(next.list().iter().map(|s| (s.id.as_str().to_string(), s.alive)).collect::<Vec<_>>(), [("aaaa1111".into(), true), ("bbbb2222".into(), true)]);
+        next.core.input("aaaa1111", b"claude --resume\r".to_vec(), true);
+        assert_eq!(next.ops(0, 1), [PtyOp::Write(b"claude --resume\r".to_vec())]);
+    }
+
+    /// Issue #254, BT-003 FR-92: the tab says that it has no shell, why,
+    /// and what to do — also one without any history.
+    #[test]
+    fn a_tab_that_got_no_shell_says_so_and_what_to_do() {
+        let mut rig = rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let plan = RestorePlan { sessions: vec![stored("s1", "shell-1", b"kept\r\n", true), stored("s2", "shell-2", b"", true), stored("s3", "shell-3", b"old\r\n", false)], past: vec![] };
+        assert_eq!(rig.core.execute_restore(plan), 3);
+        for (id, history) in [("s1", "kept\r\n"), ("s2", "")] {
+            let got = rig.attach_to(id).drain();
+            let Outbound::Binary(replay) = &got[1] else { panic!("{id}: {got:?}") };
+            let text = String::from_utf8_lossy(replay);
+            assert!(text.starts_with(history), "{id}: {text:?}");
+            assert_eq!(text.matches("could not start a shell for this tab: File not found").count(), 1, "{id}: {text:?}");
+            // (Without a store a restart would not bring the tab back.)
+            assert!(text.contains("close it and reopen it from Past sessions ---"), "{id}: {text:?}");
+        }
+        // One that had no shell to begin with did not fail to get one.
+        let got = rig.attach_to("s3").drain();
+        assert!(!got.iter().any(|m| matches!(m, Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start"))), "{got:?}");
+        // What the text says to do does it.
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close("s1"));
+        assert!(rig.core.reopen("s1").unwrap().alive);
+    }
+
+    /// Issue #254, BT-003 FR-92: the same for a tab that gets no shell
+    /// back when an update was not applied.
+    #[test]
+    fn a_tab_that_got_no_shell_back_after_a_handover_says_so_and_is_tried_again() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let id = rig.attach_new().session();
+        rig.output(0, b"PS> work\r\n");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.list()[0].alive);
+        let got = rig.attach_to(&id).drain();
+        assert!(matches!(&got[1], Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start a shell for this tab: File not found")), "{got:?}");
+        assert!(p.saved()[0].alive);
+        assert!(p.started().list()[0].alive);
+    }
+
+    /// The start after which no shell could be started for any tab, with
+    /// BT-003 FR-82 in force, as in the product.
+    fn started_without_shells(p: &Persisted) -> Rig {
+        let mut rig = strict(p.rig());
+        *rig.backend.fail_all.lock().unwrap() = true;
+        rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        rig
+    }
+
+    /// BT-003 FR-92, FR-82: what the tab tells its user to do brings it
+    /// back also when nothing was ever typed into it.
+    #[test]
+    fn a_tab_that_got_no_shell_is_closed_and_reopened_though_nothing_was_typed() {
+        let p = Persisted::new();
+        let id = {
+            let mut rig = strict(p.started());
+            let id = rig.attach_new().session();
+            rig.output(0, b"PS> ");
+            rig.core.rename(&id, Some("build".into()));
+            p.disk.flush();
+            id
+        };
+        let mut rig = started_without_shells(&p);
+        assert!(!rig.list()[0].alive && rig.core.sessions[0].untouched);
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close(&id));
+        assert_eq!(rig.core.list_past().sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [id.clone()]);
+        let again = rig.core.reopen(&id).unwrap();
+        assert!(again.alive);
+        assert_eq!(again.user_name.as_deref(), Some("build"));
+
+        // The same after an update that was not applied.
+        let p = Persisted::new();
+        let mut rig = strict(p.started());
+        let id = rig.attach_new().session();
+        rig.output(0, b"PS> ");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        // While the product ends the shells, no tab can be closed.
+        assert!(!rig.core.close(&id));
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        assert!(!rig.core.close(&id));
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.list()[0].alive);
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close(&id));
+        assert!(rig.core.reopen(&id).unwrap().alive);
+    }
+
+    /// BT-003 FR-92: starts that fail one after the other for the same
+    /// reason leave one note, and what is saved stays what is shown.
+    #[test]
+    fn a_tab_that_gets_no_shell_at_several_starts_says_so_once() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"kept\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let mut shown = Vec::new();
+        for start in 0..4 {
+            let mut rig = started_without_shells(&p);
+            rig.core.rename("aaaa1111", Some(format!("start {start}")));
+            p.disk.flush();
+            shown.push(rig.core.sessions.iter().map(|s| s.scrollback.to_vec()).collect::<Vec<_>>());
+            assert_eq!(p.saved().iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), shown[start], "start {start}");
+        }
+        assert!(shown.iter().all(|s| *s == shown[0]), "{:?}", shown.iter().map(|s| s.iter().map(Vec::len).collect::<Vec<_>>()).collect::<Vec<_>>());
+        let text = String::from_utf8_lossy(&shown[0][0]).into_owned();
+        assert!(text.starts_with("kept\r\n"), "{text:?}");
+        assert_eq!(text.matches("could not start a shell for this tab: File not found").count(), 1, "{text:?}");
+        assert!(text.contains("reopen it from Past sessions, or restart the server"), "{text:?}");
+        // A start that succeeds goes on after it.
+        let mut rig = p.started();
+        rig.output(0, b"PS> ");
+        let history = rig.core.sessions[0].scrollback.to_vec();
+        assert!(history.starts_with(&shown[0][0]) && history.ends_with(b"PS> "), "{:?}", String::from_utf8_lossy(&history));
+        assert!(rig.list().iter().all(|s| s.alive));
     }
 
     // --- input, resize ------------------------------------------------------
@@ -6296,6 +6488,39 @@ mod tests {
     fn deliver_final_save(rig: &mut Rig, p: &Persisted) {
         p.disk.flush();
         rig.pump();
+    }
+
+    /// Issue #391: a save that is waiting for a busy disk, one that reports
+    /// (a restart of another tab) and one more after it are written in the
+    /// order they were asked for. The last one is of a tab that ended: its
+    /// last words are kept, and it is not open again.
+    #[test]
+    fn a_save_after_one_that_reports_is_not_written_before_it() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.attach_new();
+        rig.output(0, b"first ");
+        rig.core.persist_now();
+        let release = p.hold_writes();
+        rig.output(0, b"second ");
+        rig.core.persist_now();
+        let snapshot = rig.core.snapshot();
+        let (tx, reported) = std::sync::mpsc::channel();
+        rig.core.cfg.store.as_ref().unwrap().save_and_report(snapshot, move |saved| tx.send(saved).unwrap());
+        rig.output(0, b"third");
+        rig.emit(0, PtyEvent::Exited);
+        drop(release);
+        for next in [false, true] {
+            if next {
+                rig.core.persist_now();
+            }
+            p.disk.flush();
+            let plan = store::read_store(&p.store()).plan;
+            assert_eq!(plan.sessions.len(), 0, "after the next save: {next}");
+            let past: Vec<_> = plan.past.iter().map(|s| String::from_utf8(s.history().unwrap().to_vec()).unwrap()).collect();
+            assert!(past.len() == 1 && past[0].starts_with("first second third\r\n"), "after the next save: {next}: {past:?}");
+        }
+        assert!(reported.recv().unwrap());
     }
 
     /// BT-004 AC-1, AC-4, FR-13; Issue #81: the ticket lists the sessions,
