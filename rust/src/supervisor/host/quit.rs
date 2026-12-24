@@ -5,7 +5,7 @@
 //! The holders act on the request by themselves, whatever becomes of this
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
-    holder::Controller,
+    holder::{Controller, Over},
     shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Word},
     Writer, RECORDS, STATE,
 };
@@ -26,6 +26,8 @@ pub(super) struct Quit {
     requests: Vec<Request>,
     /// Output is to be on disk at all.
     persist: bool,
+    /// What became of the save, once that is known.
+    save: Option<Save>,
     /// What went wrong, for the record.
     notes: Vec<String>,
 }
@@ -34,22 +36,41 @@ impl Quit {
     /// No seat is started from now on. Without a request the seats are ended
     /// directly, by the one who asked.
     pub(super) fn begin(controller: &Controller, area: &Path, persist: bool) -> Self {
-        let mut notes = vec![];
+        let mut quit = Self {
+            requests: vec![],
+            persist,
+            save: None,
+            notes: vec![],
+        };
+        quit.ask(controller, area);
+        build::die_at("quit:recorded");
+        quit
+    }
+
+    /// For the end of all that is held now.
+    fn ask(&mut self, controller: &Controller, area: &Path) {
         let accepted = controller.held().and_then(|held| {
             for seat in held.unknown {
-                notes.push(format!("quit: what runs in terminal {seat} cannot be told"));
+                self.note(format!("quit: what runs in terminal {seat} cannot be told"));
             }
             shutdown::accept(area, controller.epoch(), held.targets)
         });
-        build::die_at("quit:recorded");
-        let requests = accepted.unwrap_or_else(|e| {
-            notes.push(format!("{NOT_ACCEPTED}: {e}"));
-            vec![]
-        });
-        Self {
-            requests,
-            persist,
-            notes,
+        match accepted {
+            Ok(requests) => {
+                for request in requests {
+                    if !self.requests.iter().any(|r| r.id == request.id) {
+                        self.requests.push(request);
+                    }
+                }
+            }
+            Err(e) => self.note(format!("{NOT_ACCEPTED}: {e}")),
+        }
+    }
+
+    /// Once.
+    fn note(&mut self, what: String) {
+        if !self.notes.contains(&what) {
+            self.notes.push(what);
         }
     }
 
@@ -58,6 +79,7 @@ impl Quit {
         Self {
             requests: vec![],
             persist: true,
+            save: None,
             notes: vec![format!("{NOT_ACCEPTED}: {why}")],
         }
     }
@@ -67,6 +89,7 @@ impl Quit {
     }
 
     pub(super) fn saved(&mut self, area: &Path, save: Save) {
+        self.save = Some(save);
         for request in &self.requests {
             if let Err(e) = shutdown::saved(area, request, save) {
                 self.notes.push(format!(
@@ -77,7 +100,13 @@ impl Quit {
     }
 
     /// Until `until` for what is not over yet; the rest goes on without us.
-    pub(super) fn end(self, controller: &Controller, area: &Path, until: Instant) -> Vec<String> {
+    pub(super) fn end(mut self, controller: &Controller, area: &Path, until: Instant) -> Vec<String> {
+        // A seat whose start was under way when this began is there by now.
+        let before = self.requests.len();
+        self.ask(controller, area);
+        if let Some(save) = self.save.filter(|_| self.requests.len() > before) {
+            self.saved(area, save);
+        }
         let mut notes = self.notes;
         if self.requests.is_empty() {
             return notes;
@@ -100,16 +129,16 @@ impl Quit {
 /// Why the seats are only ended directly.
 const NOT_ACCEPTED: &str = "quit: the request to end the terminals is not on record";
 
-/// For as long as time can still change something.
+/// For as long as time can still change something: while a holder is there.
 fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
     loop {
-        let mut moving = false;
-        for request in requests {
-            see(controller, area, request);
-            let seats = shutdown::standing(area, request).seats;
-            moving |= seats.iter().any(|(_, seat)| seat.moving());
-        }
-        if !moving || Instant::now() >= until {
+        let ending = requests
+            .iter()
+            .flat_map(|request| shutdown::standing(area, request).seats)
+            .any(|(target, seat)| !seat.confirmed() && target.holder.is_running());
+        // (After that look: one that went meanwhile is seen here.)
+        requests.iter().for_each(|r| see(controller, area, r));
+        if !ending || Instant::now() >= until {
             return;
         }
         thread::sleep(LOOK);
@@ -118,21 +147,20 @@ fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Insta
 
 /// What this process sees for itself of the seats that nobody has confirmed.
 fn see(controller: &Controller, area: &Path, request: &Request) {
-    let before = request.from_before();
     for (target, seat) in shutdown::standing(area, request).seats {
         if seat.confirmed() || target.holder.is_running() {
             continue;
         }
-        if controller.over(&target, before).is_ok() {
-            let evidence = if before {
-                "the computer was started again"
-            } else {
-                "its holder had ended it, and is gone"
-            };
-            let _ = shutdown::gone(area, target.birth, evidence);
-        }
+        let evidence = match controller.over(&target, false) {
+            Ok(Over::Said) => "its holder had ended it, and is gone",
+            Ok(Over::Seen) => LOST,
+            Err(_) => continue,
+        };
+        let _ = shutdown::gone(area, target.birth, evidence);
     }
 }
+/// The holder had no time to say how much output it still had.
+const LOST: &str = "its holder was lost, and nothing of it runs any more";
 
 /// Only of one of which everything is confirmed. Returned: what went wrong.
 fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<String> {
@@ -241,6 +269,9 @@ fn said(standing: &Standing, persist: bool) -> Vec<String> {
                 ..
             }) if count => lines.push(format!(
                 "the last quit: {lost} bytes of the output of terminal {id} were not saved"
+            )),
+            Seat::Gone(gone) if persist && gone.evidence == LOST => lines.push(format!(
+                "the last quit: the holder of terminal {id} was lost; its last output may be missing"
             )),
             Seat::Reclaimed(_) | Seat::Gone(_) => {}
             Seat::Failed(Reclaim {

@@ -47,7 +47,9 @@ mod files;
 mod fixture;
 mod handoff;
 mod held;
+pub use held::Over;
 pub(super) use handoff::Ownership;
+mod left;
 mod placement;
 pub mod query;
 mod reclaim;
@@ -265,10 +267,11 @@ impl<'a> Controller<'a> {
             }
             thread::sleep(Duration::from_millis(5));
         }
+        // (Otherwise it was lost, and `clear` looks after it.)
         let why: String = load(&dir.join(NOT_STARTED)).ok()?;
         let nobody = ProcessId { pid: 0, created: 0 };
         if let Err(e) = placement::abandon(&self.install, dir, intent, holder, nobody) {
-            eprintln!("terminal {}: clearing it away failed: {e}", intent.seat);
+            crate::log_warn!("terminal {}: clearing it away failed: {e}", intent.seat);
         }
         Some(io::Error::other(why))
     }
@@ -490,7 +493,7 @@ impl Seat {
                 sink_to.push(&data);
             }
             // (Only a host is told of these.)
-            PtyEvent::Kept(_) => {}
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();
@@ -741,8 +744,14 @@ pub fn run() -> io::Result<()> {
                 let not_started = |e: &io::Error| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string()));
                 // (Before the program: one that nobody watches must not start.)
                 reclaim::watch(gate.clone(), birth, seat.clone()).inspect_err(not_started)?;
+                // For a host that has to do without its holder.
+                save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
+                #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                fixture::slow_start(&gate.intent.area);
                 let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing).inspect_err(not_started)?;
-                if let Err(e) = stream::serve(gate.clone(), output, live.kept.clone()) {
+                let served = save(&gate.dir.join(left::SHELL), &Some(live.shell))
+                    .and_then(|()| stream::serve(gate.clone(), output, live.kept.clone()));
+                if let Err(e) = served {
                     live.end()?;
                     not_started(&e);
                     return Err(e);

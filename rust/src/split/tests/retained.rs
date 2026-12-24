@@ -35,6 +35,7 @@ struct Host {
     /// How much of the stream's end memory keeps.
     memory: usize,
     started: bool,
+    lost_to: Option<u64>,
 }
 
 fn seat() -> Seat {
@@ -100,6 +101,7 @@ impl Host {
             brought: 0,
             memory: usize::MAX,
             started: true,
+            lost_to: None,
         };
         let snapshot = host.snapshot();
         host.writer.save(&snapshot).unwrap();
@@ -140,6 +142,7 @@ impl Host {
             seat: self.seat.clone(),
             point: self.point(),
             started: self.started,
+            lost_to: self.lost_to,
         }];
         let snapshot = self.snapshot();
         let (store, records) = (self.dir.store(), records(&self.dir));
@@ -530,6 +533,7 @@ fn a_record_is_never_begun_anew_or_taken_back() {
             seat,
             point,
             started,
+            lost_to: None,
         }];
         let kept = host
             .writer
@@ -549,6 +553,7 @@ fn a_record_is_never_begun_anew_or_taken_back() {
         seat: host.seat.clone(),
         point: earlier,
         started: true,
+        lost_to: None,
     }];
     let kept = host
         .writer
@@ -563,6 +568,7 @@ fn a_record_is_never_begun_anew_or_taken_back() {
             seat,
             point,
             started,
+            lost_to: None,
         }];
         let kept = host
             .writer
@@ -819,6 +825,7 @@ fn a_snapshot_that_ends_too_early_does_not_take_confirmed_history_back() {
         seat: host.seat.clone(),
         point: point.clone(),
         started: true,
+        lost_to: None,
     }];
     let (store, records) = (host.dir.store(), records(&host.dir));
     // (The place it names is saved: that may be said again.)

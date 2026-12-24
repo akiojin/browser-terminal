@@ -43,7 +43,7 @@ use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use crate::session_lock::{Action, Close, Denied, Lock, Outcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
 use serde_json::Value as Json;
@@ -121,6 +121,18 @@ pub struct StoreTarget {
     over: Arc<Mutex<Vec<split::Link>>>,
     /// Whether the last save put all of it on disk.
     whole: Arc<AtomicBool>,
+    /// What could not be written of the tabs whose PTY a holder keeps.
+    unwritten: Arc<Mutex<split::Unwritten>>,
+    /// How many bytes had to be given up, by the tabs' ids: to be said.
+    lost: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+/// What a save has on disk.
+struct Wrote {
+    all: bool,
+    index: bool,
+    /// Whose history is not there.
+    left_out: HashSet<String>,
 }
 
 impl StoreTarget {
@@ -134,7 +146,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default(), whole: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -153,30 +165,41 @@ impl StoreTarget {
         });
     }
 
-    fn write(&self, snapshot: &mut Snapshot) -> std::io::Result<()> {
-        self.over.lock().unwrap().append(&mut snapshot.over);
+    fn write(&self, snapshot: &mut Snapshot) -> Wrote {
+        let mut over = self.over.lock().unwrap();
+        over.append(&mut snapshot.over);
         // (An older snapshot: a place of theirs has nobody any more.)
         snapshot.kept.retain(|kept| !kept.link.0.released());
-        let resync = self.resync.load(Ordering::Acquire);
+        let (links, mut places): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.kept).into_iter().map(|k| (k.link.0, k.place)).unzip();
+        let retained = links.iter().chain(over.iter().map(|over| &over.0)).map(|link| link.id().to_owned()).collect();
+        let mut unwritten = self.unwritten.lock().unwrap();
         let from = Instant::now();
-        let (saved, write_ms) = stages::timed(|| {
+        let ((saved, settled, index, left_out), write_ms) = stages::timed(|| {
             let mut writer = self.writer.lock().unwrap();
-            if snapshot.kept.is_empty() {
-                writer.save(snapshot)
-            } else {
-                Self::write_kept(&self.path, &mut writer, snapshot)
-            }
+            unwritten.join(&mut writer, snapshot, &mut places);
+            let (saved, settled) = if links.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places) };
+            let left_out = writer.left_out(snapshot, &retained);
+            (saved, settled, writer.indexed(), left_out)
         });
-        // (After a save that failed, or left a history out, they stay, for the
-        // next one.)
-        let whole = saved.is_ok() && self.resync.load(Ordering::Acquire) == resync;
-        self.whole.store(whole, Ordering::Release);
-        if whole {
-            for over in self.over.lock().unwrap().drain(..) {
+        self.lost.lock().unwrap().extend(unwritten.keep(snapshot, &left_out, &retained, &settled));
+        // One goes when the last of its own tab is on disk. (Those that stay
+        // are tried again with the next save.)
+        over.retain(|over| {
+            let stays = !index || left_out.contains(over.0.id());
+            if !stays {
                 over.0.release();
             }
-        }
-        let saved = saved?;
+            stays
+        });
+        drop((over, unwritten));
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                crate::log_warn!("session persistence: save failed: {e}");
+                self.whole.store(false, Ordering::Release);
+                return Wrote { all: false, index, left_out };
+            }
+        };
         crate::log_debug!(
             "store: saved {} open and {} past sessions in {} ms ({} bytes added, {} rewritten)",
             snapshot.open.len(),
@@ -201,30 +224,35 @@ impl StoreTarget {
                 ],
             );
         }
-        Ok(())
+        self.whole.store(index && left_out.is_empty(), Ordering::Release);
+        Wrote { all: true, index, left_out }
     }
 
     /// The save of tabs whose PTYs a holder keeps: their places go with it,
     /// and only what is on disk with its place is given up by the holder
     /// (BT-003 FR-87).
-    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &mut Snapshot) -> std::io::Result<split::Saved> {
-        let (links, places): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.kept).into_iter().map(|k| (k.link.0, k.place)).unzip();
+    /// Answers too which tabs have their receipt.
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained]) -> (std::io::Result<split::Saved>, HashSet<String>) {
         // (One data directory has one place for them.)
         let records = links[0].records();
         if let Err(e) = split::recovery::create_records(&records) {
             // The histories do not wait for it. Without a record the holders
             // are told nothing, and go on keeping what they have.
-            eprintln!("session persistence: no place for the recovery records: {e}");
-            return writer.save(snapshot);
+            crate::log_warn!("session persistence: no place for the recovery records: {e}");
+            return (writer.save(snapshot), Default::default());
         }
-        let kept = writer.save_retained(snapshot, path, &records, &places);
-        for ((link, place), done) in links.iter().zip(&places).zip(kept.seats) {
+        let kept = writer.save_retained(snapshot, path, &records, places);
+        let mut settled = HashSet::new();
+        for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
             match done {
-                Ok(receipt) => link.saved(receipt.raw, receipt.out),
-                Err(e) => eprintln!("session persistence: the place of {} was not saved: {e}", place.seat.id),
+                Ok(receipt) => {
+                    link.saved(receipt.raw, receipt.out);
+                    settled.insert(place.seat.id.clone());
+                }
+                Err(e) => crate::log_warn!("session persistence: the place of {} was not saved: {e}", place.seat.id),
             }
         }
-        kept.saved
+        (kept.saved, settled)
     }
 
     /// Hand a snapshot to the disk thread. One that is still waiting is
@@ -244,9 +272,7 @@ impl StoreTarget {
         let target = self.clone();
         self.disk.run(move || {
             let Some(mut snapshot) = target.pending.lock().unwrap().take() else { return };
-            if let Err(e) = target.write(&mut snapshot) {
-                crate::log_warn!("session persistence: save failed: {e}");
-            }
+            target.write(&mut snapshot);
         });
     }
 
@@ -259,8 +285,9 @@ impl StoreTarget {
     }
 
     /// The final save of a handover (BT-004 FR-11, FR-12): this snapshot,
-    /// written by itself, and `done` is told whether it is on disk.
-    fn save_and_report(&self, mut snapshot: Snapshot, done: impl FnOnce(bool) + Send + 'static) {
+    /// written by itself, and `done` is told whether it is on disk. `tab`:
+    /// whether that tab is, whatever became of the others.
+    fn save_and_report(&self, mut snapshot: Snapshot, tab: Option<String>, done: impl FnOnce(bool) + Send + 'static) {
         // A snapshot still waiting is older than this one: the write
         // queued for it finds nothing and this one is written after it,
         // with what that one brought.
@@ -272,13 +299,13 @@ impl StoreTarget {
         let target = self.clone();
         let before = self.resync.load(Ordering::Acquire);
         self.disk.run(move || {
-            let saved = target.write(&mut snapshot);
-            if let Err(e) = &saved {
-                crate::log_warn!("session persistence: the final save failed: {e}");
-            }
+            let wrote = target.write(&mut snapshot);
             // (A history that did not fit what is on disk was not
             // written: that is not a save of what was confirmed.)
-            done(saved.is_ok() && target.resync.load(Ordering::Acquire) == before);
+            done(match tab {
+                Some(tab) => wrote.index && !wrote.left_out.contains(&tab),
+                None => wrote.all && target.resync.load(Ordering::Acquire) == before,
+            });
         });
     }
 }
@@ -684,11 +711,13 @@ pub enum Command {
     RestartSaved { generation: uuid::Uuid, saved: bool },
     /// The PTY before is gone, or was not in time.
     RestartFree { generation: uuid::Uuid, gone: bool },
+    RestartOverdue { generation: uuid::Uuid },
     PtyOutput { id: String, generation: uuid::Uuid, data: Waiting },
     /// Output that a holder keeps until it was saved, where it ends, and
     /// what was lost in front of it.
     KeptOutput { id: String, generation: uuid::Uuid, data: Waiting, end: Box<Point>, loss: Option<Loss> },
     PtyExited { id: String, generation: uuid::Uuid },
+    PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
     /// A request to apply an update: the ticket for the sessions as they
@@ -884,6 +913,7 @@ impl Session {
                 },
                 point: point.clone(),
                 started: true,
+                lost_to: None,
             },
         })
     }
@@ -1304,7 +1334,7 @@ impl Core {
         let snapshot = self.snapshot();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
-            target.save_and_report(snapshot, move |saved| {
+            target.save_and_report(snapshot, None, move |saved| {
                 let _ = events.send(Command::FinalSaved { saved });
             });
         }
@@ -1511,7 +1541,12 @@ impl Core {
         let kept = self.sessions.iter().filter_map(Session::kept_save).collect();
         let over = std::mem::take(&mut self.over);
         // (Output that waited for a save longer than memory can hold.)
-        let lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
+        let mut lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
+        if let Some(target) = &self.cfg.store {
+            for (id, bytes) in target.lost.lock().unwrap().drain(..) {
+                lost.extend(self.sessions.iter().find(|s| s.id == id).map(|s| (s.name.clone(), bytes)));
+            }
+        }
         for (name, lost) in lost {
             self.audit(&name, "server", &format!("history: {lost} bytes of output are not in the store (no save could be written while they came)"));
             // (The pages of that tab are told too: nothing goes unsaid.)
@@ -1645,6 +1680,7 @@ impl Core {
                     Command::KeptOutput { id: id.clone(), generation, data: waiting.hold(chunk.bytes), end: Box::new(chunk.after), loss: chunk.loss }
                 }
                 PtyEvent::Exited => Command::PtyExited { id: id.clone(), generation },
+                PtyEvent::NotStarted(why) => Command::PtyNotStarted { id: id.clone(), generation, why },
             };
             let _ = events.send(cmd);
         });
@@ -2285,6 +2321,29 @@ impl Core {
         session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
+    }
+
+    /// The shell of an open tab did not come. (Where that is known at once, no
+    /// tab is made, or it is held in the same way.)
+    fn pty_not_started(&mut self, id: &str, why: &str) {
+        let Some(session) = self.session_mut(id).filter(|s| s.alive) else { return };
+        if session.stopped_by_product || !self.guard.accepts_work() {
+            return self.pty_exited(id);
+        }
+        let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let note = format!("\r\n\x1b[33m[the shell could not be started: {why}]\x1b[0m\r\n");
+        let Some(session) = self.session_mut(id) else { return };
+        session.alive = false;
+        session.pty = None;
+        session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
+        session.scrollback.append(note.as_bytes());
+        session.broadcast(&Outbound::Binary(note.into_bytes()));
+        let kept = session.kept.take();
+        self.release(kept);
+        self.guard.process_exited();
+        self.audit(id, "server", &format!("the shell could not be started: {why}"));
+        self.persist_now();
+        self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
     }
 
     /// Nothing more is wanted of a PTY that a holder keeps, once what the tab
@@ -3318,6 +3377,7 @@ impl Core {
                 let _ = reply.send(self.whole(&session));
             }
             Command::RestartSaved { generation, saved } => self.restart_saved(generation, saved),
+            Command::RestartOverdue { generation } => self.restart_overdue(generation),
             Command::RestartFree { generation, gone } => self.restart_free(generation, gone),
             Command::PtyOutput { id, generation, data } => {
                 self.pty_output(&id, generation, data.take(), None);
@@ -3328,6 +3388,11 @@ impl Core {
             Command::PtyExited { id, generation } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
                     self.pty_exited(&id);
+                }
+            }
+            Command::PtyNotStarted { id, generation, why } => {
+                if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
+                    self.pty_not_started(&id, &why);
                 }
             }
             Command::UpdateTicket { reply } => {

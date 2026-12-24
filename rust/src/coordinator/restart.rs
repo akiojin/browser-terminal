@@ -4,8 +4,8 @@ use super::*;
 use crate::profiles::Error;
 use serde_json::json;
 use std::path::Path;
-/// How long the new shell waits for the holder of the one before to go. Its
-/// last output is saved first.
+/// How long the new shell waits for the one before and its holder to go, from
+/// when it was told to. Its last output is saved first.
 const FREE_WITHIN: Duration = Duration::from_secs(15);
 type Reply = oneshot::Sender<profile_actions::Result>;
 
@@ -15,6 +15,8 @@ pub(super) struct Restart {
     request: Json,
     key: Option<String>,
     stopping: bool,
+    /// When a kept terminal has to be gone.
+    until: Option<Instant>,
     owner_changed: bool,
     reply: Reply,
 }
@@ -255,6 +257,7 @@ impl Core {
             request,
             key: key.map(str::to_owned),
             stopping: false,
+            until: None,
             owner_changed: false,
             reply,
         });
@@ -272,7 +275,7 @@ impl Core {
                 .store
                 .as_ref()
                 .unwrap()
-                .save_and_report(snapshot, move |saved| {
+                .save_and_report(snapshot, Some(id), move |saved| {
                     let _ = events.send(Command::RestartSaved { generation, saved });
                 });
         }
@@ -317,9 +320,27 @@ impl Core {
             Ok(plan) => {
                 r.stopping = true;
                 self.audit(&r.id, "server", "profile restart: stopping shell");
-                self.sessions[plan.index].pty.as_ref().unwrap().kill();
+                let pty = self.sessions[plan.index].pty.as_ref().unwrap();
+                pty.kill();
+                if pty.retained().is_some() {
+                    r.until = Some(Instant::now() + FREE_WITHIN);
+                    let events = self.events.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(FREE_WITHIN);
+                        let _ = events.send(Command::RestartOverdue { generation });
+                    });
+                }
                 self.restart = Some(r);
             }
+        }
+    }
+
+    /// Its holder does not even say that the shell has ended. The tab does not
+    /// wait for it any longer; it goes when it answers.
+    pub(super) fn restart_overdue(&mut self, generation: uuid::Uuid) {
+        let ours = |r: &&Restart| r.generation == generation && r.stopping;
+        if let Some(id) = self.restart.as_ref().filter(ours).map(|r| r.id.clone()) {
+            self.restart_exited(&id);
         }
     }
 
@@ -350,12 +371,16 @@ impl Core {
         s.restarting = true;
         r.generation = generation;
         r.stopping = false;
+        let until = r.until;
         self.restart = Some(r);
+        let left = until.map_or(FREE_WITHIN, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
         let (link, events) = (kept.link.0.clone(), self.events.clone());
         self.release(Some(kept));
         self.persist_now();
         link.await_gone(
-            FREE_WITHIN,
+            left,
             Box::new(move |gone| {
                 let _ = events.send(Command::RestartFree { generation, gone });
             }),

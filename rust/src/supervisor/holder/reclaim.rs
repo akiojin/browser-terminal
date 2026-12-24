@@ -12,6 +12,8 @@ const EVERY: Duration = Duration::from_millis(500);
 /// word. Without that word nobody can tell later that its seat is over, and
 /// the tabs are not restored.
 const SAY: Duration = Duration::from_secs(600);
+/// How long it lives on for the rest of it: a host can do without.
+const MORE: Duration = Duration::from_secs(10);
 
 /// Starts with the program of the seat, and ends with this process.
 pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>) -> io::Result<()> {
@@ -19,20 +21,21 @@ pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>
         .name("holder-reclaim".into())
         .spawn(move || {
             let mut watch = Watch::new(&gate.intent.area, birth);
-            let reason = loop {
+            loop {
                 // (What cannot be read now is asked again: nothing ends for it.)
                 if let Ok(Some(reason)) = watch.poll() {
-                    break reason;
+                    // Nobody is answered after this: a host that asks for the
+                    // same finds it done.
+                    let mut seat = seat.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(live) = seat.take() {
+                        reclaim(&gate, birth, live, reason);
+                        break;
+                    }
+                    // (Its program is still being started; or a direct request
+                    // has ended it, and this process ends too.)
                 }
                 thread::sleep(EVERY);
-            };
-            // Nobody is answered after this: a host that asks for the same
-            // finds it done.
-            let mut seat = seat.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(live) = seat.take() else {
-                return; // (a direct request ended it: this process ends too)
-            };
-            reclaim(&gate, birth, live, reason);
+            }
             leave(birth);
             std::process::exit(0);
         })
@@ -62,15 +65,15 @@ fn reclaim(gate: &Gate, birth: Uuid, mut live: Seat, reason: Reason) {
 /// word to those who asked. Each is tried for itself.
 pub(super) fn say(gate: &Gate, birth: Uuid, status: Option<&Status>, word: Option<&Reclaim>) {
     let until = Instant::now() + SAY;
-    let (mut finished, mut told) = (status.is_none(), word.is_none());
-    loop {
-        finished = finished
-            || status.is_some_and(|status| save(&gate.dir.join(FINISHED), status).is_ok());
-        told = told
-            || word.is_some_and(|word| shutdown::reclaimed(&gate.intent.area, birth, word).is_ok());
-        if finished && told || Instant::now() > until {
-            return;
-        }
+    while status.is_some_and(|status| save(&gate.dir.join(FINISHED), status).is_err())
+        && Instant::now() < until
+    {
+        thread::sleep(EVERY);
+    }
+    let until = Instant::now() + MORE;
+    while word.is_some_and(|word| shutdown::reclaimed(&gate.intent.area, birth, word).is_err())
+        && Instant::now() < until
+    {
         thread::sleep(EVERY);
     }
 }

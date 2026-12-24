@@ -7,7 +7,7 @@
 mod quit;
 pub use quit::look_back;
 
-use super::holder::{Controller, Typing};
+use super::holder::{Controller, Status, Typing};
 use super::shutdown::{Save, RECLAIM_WAIT};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
@@ -32,6 +32,11 @@ const LATEST: Duration = Duration::from_secs(8);
 /// the caller's thread. Where that can take longer, the caller waits first
 /// (`await_gone`).
 const MAKE_WAY: Duration = Duration::from_secs(2);
+/// How long the caller waits for a new shell. One that takes longer comes to
+/// the open tab, or the tab hears that there is none.
+const START: Duration = Duration::from_secs(2);
+
+const NOBODY: ProcessId = ProcessId { pid: 0, created: 0 };
 
 type Seats = Mutex<HashMap<String, Arc<Seat>>>;
 
@@ -67,12 +72,21 @@ struct Seat {
     host: Arc<Host>,
     id: String,
     birth: Uuid,
-    holder: ProcessId,
-    shell: ProcessId,
+    /// Known once it has started.
+    who: OnceLock<Status>,
     ops: mpsc::Sender<Op>,
     released: AtomicBool,
-    gone: Mutex<bool>,
+    state: Mutex<State>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct State {
+    /// Whether the shell has started. `None`: not known yet.
+    begun: Option<io::Result<()>>,
+    /// Nobody waits for that any more: the tab is open.
+    open: bool,
+    gone: bool,
 }
 
 /// A line of the log, once for as long as it stays the same.
@@ -82,7 +96,7 @@ impl Said {
     fn say(&mut self, seat: &str, what: impl std::fmt::Display) {
         let line = format!("terminal {seat}: {what}");
         if self.0 != line {
-            eprintln!("{line}");
+            crate::log_warn!("{line}");
             self.0 = line;
         }
     }
@@ -150,51 +164,50 @@ impl PtyBackend for Backend {
         if before.is_some_and(|seat| !seat.leave(MAKE_WAY)) {
             return Err(io::Error::other("the terminal before it is still there"));
         }
-        let controller = host.controller()?;
+        // (Said at once: another directory is tried then.)
+        let there = std::fs::metadata(&spec.cwd)?.is_dir();
+        if !there {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
         let keep = *self.keep.lock().unwrap();
-        let status = controller.start(id, birth, with_environment(spec), keep)?;
         let (ops, rx) = mpsc::channel();
         let seat = Arc::new(Seat {
             host: host.clone(),
             id: id.to_owned(),
             birth,
-            holder: status.holder,
-            shell: status.shell,
+            who: OnceLock::new(),
             ops,
             released: AtomicBool::new(false),
-            gone: Mutex::new(false),
+            state: Mutex::default(),
             changed: Condvar::new(),
         });
         host.seats
             .lock()
             .unwrap()
             .insert(id.to_owned(), seat.clone());
-        let served = (|| {
-            let controlled = seat.clone();
-            thread::Builder::new()
-                .name(format!("seat-{id}"))
-                .spawn(move || controlled.serve(&rx))?;
-            let typing = controller.typing(id)?;
-            let followed = seat.clone();
-            thread::Builder::new()
-                .name(format!("seat-output-{id}"))
-                .spawn(move || followed.follow(&sink))?;
-            Ok(typing)
-        })();
-        match served {
-            Ok(typing) => Ok(Box::new(Kept {
-                seat,
-                typing: Some(typing),
-            })),
-            Err(e) => {
-                // Nobody has seen anything of it.
-                seat.release();
-                if seat.ops.send(Op::Release).is_err() {
-                    let _ = seat.stop(); // (no thread to do it)
-                }
-                Err(e)
-            }
+        let (served, spec) = (seat.clone(), with_environment(spec));
+        let run = move || {
+            served.begin(spec, keep, sink);
+            served.serve(&rx);
+        };
+        let run = thread::Builder::new().name(format!("seat-{id}")).spawn(run);
+        if let Err(e) = run {
+            host.seats.lock().unwrap().remove(id);
+            return Err(e);
         }
+        let state = seat.state.lock().unwrap();
+        let waits = |state: &mut State| state.begun.is_none();
+        let mut state = seat
+            .changed
+            .wait_timeout_while(state, START, waits)
+            .unwrap()
+            .0;
+        if let Some(Err(_)) = state.begun {
+            return state.begun.take().unwrap().map(|()| unreachable!());
+        }
+        state.open = true;
+        drop(state);
+        Ok(Box::new(Kept { seat, typing: None }))
     }
 
     fn quit(&self) -> bool {
@@ -252,16 +265,49 @@ impl PtyBackend for Backend {
 
 impl Seat {
     fn gone_within(&self, limit: Duration) -> bool {
-        let gone = self.gone.lock().unwrap();
-        *self
-            .changed
-            .wait_timeout_while(gone, limit, |gone| !*gone)
+        let state = self.state.lock().unwrap();
+        self.changed
+            .wait_timeout_while(state, limit, |state| !state.gone)
             .unwrap()
             .0
+            .gone
     }
     fn leave(&self, limit: Duration) -> bool {
         self.release();
         self.gone_within(limit)
+    }
+
+    /// Its holder may be running, as far as is known.
+    fn runs(&self) -> bool {
+        self.who.get().is_some_and(|who| who.holder.is_running())
+    }
+
+    /// Starts the shell, however long that takes. The seat is known by then:
+    /// whatever comes of it is let go with the seat.
+    fn begin(self: &Arc<Self>, spec: SpawnSpec, keep: Keep, sink: EventSink) {
+        let sink = Arc::new(sink);
+        let begun = (|| {
+            let controller = self.host.controller()?;
+            let status = controller.start(&self.id, self.birth, spec, keep)?;
+            let _ = self.who.set(status);
+            let (seat, sink) = (self.clone(), sink.clone());
+            thread::Builder::new()
+                .name(format!("seat-output-{}", self.id))
+                .spawn(move || seat.follow(&sink))
+                .map(drop)
+        })();
+        let late = begun.as_ref().err().map(io::Error::to_string);
+        if late.is_some() {
+            self.release();
+        }
+        let mut state = self.state.lock().unwrap();
+        state.begun = Some(begun);
+        let open = state.open;
+        drop(state);
+        self.changed.notify_all();
+        if let Some(why) = late.filter(|_| open) {
+            sink(PtyEvent::NotStarted(why));
+        }
     }
 
     fn serve(&self, ops: &mpsc::Receiver<Op>) {
@@ -310,7 +356,7 @@ impl Seat {
                     .host
                     .controller()
                     .and_then(|c| c.saved(&self.id, raw, out));
-                if told.is_ok() || !self.holder.is_running() {
+                if told.is_ok() || !self.runs() {
                     saved = None;
                 }
             }
@@ -319,7 +365,14 @@ impl Seat {
 
     fn stop(&self) -> io::Result<()> {
         let controller = self.host.controller()?;
-        controller.stop(&self.id, &self.birth.to_string())?;
+        if let Err(e) = controller.stop(&self.id, &self.birth.to_string()) {
+            // It may have been killed, or never have come: nobody else clears
+            // up after it then.
+            if self.runs() {
+                return Err(e);
+            }
+            controller.clear(&self.id, self.birth)?;
+        }
         let records = &self.host.records;
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
         // (Both only if they are empty. The directory of the records is made
@@ -327,7 +380,7 @@ impl Seat {
         let _ = std::fs::remove_dir(records);
         controller.tidy();
         self.host.seats.lock().unwrap().remove(&self.id);
-        *self.gone.lock().unwrap() = true;
+        self.state.lock().unwrap().gone = true;
         self.changed.notify_all();
         Ok(())
     }
@@ -354,7 +407,7 @@ impl Seat {
             })();
             // An error: the holder was not answered in time, or it is on its
             // way to another host. Its end is the end of the terminal.
-            if matches!(ended, Ok(true)) || !self.holder.is_running() {
+            if matches!(ended, Ok(true)) || !self.runs() {
                 sink(PtyEvent::Exited);
                 return;
             }
@@ -367,11 +420,18 @@ impl Seat {
 }
 
 impl Retained for Seat {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn pid(&self) -> Option<u32> {
+        self.who.get().map(|who| who.shell.pid)
+    }
     fn identity(&self) -> Identity {
         Identity {
             area: self.host.area,
             boot: self.host.boot,
-            holder: self.holder,
+            // (Asked for with the first output, so it is known.)
+            holder: self.who.get().map_or(NOBODY, |who| who.holder),
             birth: self.birth,
         }
     }
@@ -404,15 +464,22 @@ struct Kept {
 impl Kept {
     /// A connection that failed is not used again: what was sent on it may
     /// have arrived. The next key gets a new one.
+    ///
+    /// What is typed before the shell is there waits for it.
     fn typing(&mut self, act: impl FnOnce(&mut Typing) -> io::Result<()>) -> io::Result<()> {
         let mut typing = match self.typing.take() {
             Some(typing) => typing,
-            None => self.seat.host.controller()?.typing(&self.seat.id)?,
+            None => {
+                let state = self.seat.state.lock().unwrap();
+                let waits = |state: &mut State| state.begun.is_none();
+                drop(self.seat.changed.wait_while(state, waits).unwrap());
+                self.seat.host.controller()?.typing(&self.seat.id)?
+            }
         };
         if let Err(e) = act(&mut typing) {
-            if self.seat.holder.is_running() && !self.seat.released() {
+            if self.seat.runs() && !self.seat.released() {
                 let id = &self.seat.id;
-                eprintln!("terminal {id}: what was typed may not have arrived: {e}");
+                crate::log_warn!("terminal {id}: what was typed may not have arrived: {e}");
             }
             return Err(e);
         }
@@ -442,8 +509,9 @@ impl Pty for Kept {
     fn cwd_reader(&self) -> Option<CwdReader> {
         #[cfg(unix)]
         {
-            let shell = self.seat.shell;
+            let seat = self.seat.clone();
             Some(Arc::new(move || {
+                let shell = seat.who.get()?.shell;
                 let cwd = crate::pty::unix::process_cwd(shell.pid as libc::pid_t);
                 cwd.filter(|_| shell.is_running())
             }))
@@ -452,7 +520,7 @@ impl Pty for Kept {
         None
     }
     fn pid(&self) -> u32 {
-        self.seat.shell.pid
+        self.seat.pid().unwrap_or(0)
     }
     fn retained(&self) -> Option<Arc<dyn Retained>> {
         Some(self.seat.clone())

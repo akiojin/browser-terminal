@@ -13,6 +13,15 @@ pub struct Held {
     pub unknown: Vec<String>,
 }
 
+/// How it is known that nothing of a seat runs any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    /// Its holder had confirmed it.
+    Said,
+    /// The holder was lost, and none of its processes is there.
+    Seen,
+}
+
 impl Controller<'_> {
     /// Tells one time of owning the area from another.
     pub fn epoch(&self) -> Uuid {
@@ -50,11 +59,12 @@ impl Controller<'_> {
         Ok(held)
     }
 
-    /// Whether this start of the seat is over, all of it: its holder is gone
-    /// and had confirmed the end of what ran there. What it left goes now, if
+    /// Whether this start of the seat is over, all of it: its holder is gone,
+    /// and had confirmed the end of what ran there or left nothing of it
+    /// running. What it left goes now, if
     /// it has not gone before. `known`: the caller has that confirmation from
     /// elsewhere.
-    pub fn over(&self, target: &Target, known: bool) -> io::Result<()> {
+    pub fn over(&self, target: &Target, known: bool) -> io::Result<Over> {
         require(!target.holder.is_running(), "the holder is still running")?;
         let dir = seat_dir(self.area, &target.seat)?;
         let birth = target.birth.to_string();
@@ -63,18 +73,21 @@ impl Controller<'_> {
         if placement::resume(&self.install, self.area, &target.seat, &birth)?.is_some()
             || !dir.try_exists()?
         {
-            return Ok(());
+            return Ok(Over::Said);
         }
         let intent: Intent = load(&dir.join("intent"))?;
         if intent.birth != birth {
-            return Ok(());
+            return Ok(Over::Said);
         }
         if load::<Status>(&dir.join(FINISHED)).is_ok() {
-            return self.stop(&target.seat, &birth).map(drop);
+            return self.stop(&target.seat, &birth).map(|_| Over::Said);
         }
-        require(known, "the holder ended without a word")?;
-        intent.check(&dir)?;
-        let nobody = ProcessId { pid: 0, created: 0 };
-        placement::abandon(&self.install, &dir, &intent, target.holder, nobody)
+        if known {
+            intent.check(&dir)?;
+            let nobody = ProcessId { pid: 0, created: 0 };
+            placement::abandon(&self.install, &dir, &intent, target.holder, nobody)?;
+            return Ok(Over::Said);
+        }
+        self.clear(&target.seat, target.birth).map(|()| Over::Seen)
     }
 }

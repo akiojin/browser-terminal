@@ -321,6 +321,12 @@ impl Drop for Product {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // (Also those that a failed test never got to know.)
+        for seat in fs::read_dir(self.area()).into_iter().flatten().flatten() {
+            let startup = fs::read(seat.path().join("startup")).unwrap_or_default();
+            let startup = serde_json::from_slice::<serde_json::Value>(&startup).unwrap_or_default();
+            self.seen.extend(serde_json::from_value::<ProcessId>(startup["process"].clone()));
+        }
         for process in &self.seen {
             #[cfg(unix)]
             signal(*process, "-CONT");
@@ -583,19 +589,56 @@ fn a_holder_alone_that_cannot_write_its_end_down_goes_once_it_can() {
     jammed("quit:recorded");
 }
 
-/// Killed with its holder, as by a power cut: nobody can say what became of
-/// its programs. That holds the restore, and does not take the 15 seconds.
+/// Killed with its holder, as by a power cut: nobody can say any more what
+/// the holder still had. What is seen is that nothing of it runs. The quit
+/// does not take the 15 seconds, and the start after it says what is missing.
 #[test]
-fn a_seat_that_is_lost_is_not_waited_for() {
+fn a_seat_whose_holder_was_lost_is_over_when_nothing_of_it_runs() {
     let mut product = Product::new("");
     let tab = product.open();
+    product.print(&tab, "last words");
+    thread::sleep(Duration::from_secs(2)); // (that is saved)
     product.kill();
     assert!(tab.holder.kill());
-    product.wait("the holder stayed", RECLAIM, || !tab.holder.is_running());
+    product.wait("the terminal stayed", RECLAIM, || tab.over());
     let heard = product.next_start();
     assert!(heard.contains("restore deferred"), "{heard}");
     let took = product.quit();
     assert!(took < Duration::from_secs(8), "{took:?}");
     let heard = product.next_start();
-    assert!(heard.contains(&format!("terminal {} is not confirmed", tab.id)), "{heard}");
+    assert!(heard.contains(&format!("the holder of terminal {} was lost", tab.id)), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
+/// The program of a tab is still being started when the user quits: it ends
+/// as soon as it is there.
+#[test]
+fn a_program_that_is_only_being_started_does_not_outlive_the_quit() {
+    let mut product = Product::new("");
+    let slow = product.dir.join("slow-start");
+    fs::write(&slow, "").unwrap();
+    // (What is answered, and when, is not of interest here.)
+    let _ = product.call("POST", "/api/sessions", "{}");
+    let mut holder = None;
+    product.wait("no holder came", START, || {
+        let seats = fs::read_dir(product.area()).into_iter().flatten().flatten();
+        holder = seats
+            .filter_map(|seat| fs::read(seat.path().join("shell")).ok().and(fs::read(seat.path().join("startup")).ok()))
+            .find_map(|startup| {
+                let startup: serde_json::Value = serde_json::from_slice(&startup).ok()?;
+                serde_json::from_value::<ProcessId>(startup["process"].clone()).ok()
+            });
+        holder.is_some()
+    });
+    let holder = holder.unwrap();
+    product.seen.push(holder);
+    let took = product.quit();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    assert!(holder.is_running());
+    fs::remove_file(&slow).unwrap();
+    product.wait("the holder stayed", RECLAIM, || !holder.is_running());
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.finish();
 }

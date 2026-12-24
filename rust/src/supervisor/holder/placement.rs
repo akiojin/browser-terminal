@@ -284,6 +284,36 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a seat's folder holds beside the unsaved output, in the order in which
+/// it goes.
+const FILES: [&str; 8] = [
+    "secret",
+    "generation",
+    "startup",
+    NOT_STARTED,
+    left::SHELL,
+    "finished",
+    "result",
+    "intent",
+];
+/// What a writer that ended in the middle of its work left in a seat's folder:
+/// a file before it got its name, or the errand of the mediator.
+pub(super) fn cut_off(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = vec![];
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let text = name.to_string_lossy();
+        let relay = |name: &str| ["relay", "relay.result"].contains(&name);
+        if match text.split_once(".tmp.") {
+            Some((of, _)) => FILES.contains(&of) || relay(of),
+            None => relay(&text),
+        } {
+            found.push(dir.join(name));
+        }
+    }
+    Ok(found)
+}
+
 fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::Result<()> {
     let parent = root.join("holders").join(&intent.digest);
     let lease = parent.join(&intent.birth);
@@ -307,15 +337,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         remove_released(&lease, fs::remove_file)?;
     }
     remove_if_empty(&parent)?;
-    for name in [
-        "secret",
-        "generation",
-        "startup",
-        NOT_STARTED,
-        "finished",
-        "result",
-        "intent",
-    ] {
+    for name in FILES {
         let entry = dir.join(name);
         if entry.try_exists()? {
             remove_released(&entry, fs::remove_file)?;
@@ -327,6 +349,9 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         remove_released(&output, fs::remove_dir_all)?;
     }
     if dir.try_exists()? {
+        for entry in cut_off(dir)? {
+            remove_released(&entry, fs::remove_file)?;
+        }
         remove_released(dir, fs::remove_dir)?;
     }
     remove_if_empty(dir.parent().unwrap())?;
@@ -461,6 +486,7 @@ mod tests {
             "secret",
             "generation",
             "startup",
+            left::SHELL,
             "finished",
             "result",
             "intent",
@@ -525,8 +551,11 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup"] {
+            for name in ["secret", "generation", "startup", left::SHELL] {
                 fs::write(dir.join(name), []).unwrap();
+            }
+            for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {
+                fs::write(dir.join(name), b"half").unwrap();
             }
             fs::create_dir(dir.join(super::super::files::DIR)).unwrap();
             fs::write(dir.join(super::super::files::DIR).join("0"), b"unsaved").unwrap();
