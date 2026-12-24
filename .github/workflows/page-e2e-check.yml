@@ -10,38 +10,47 @@ permissions:
   contents: read
 
 jobs:
-  # Does the folded-group test fail on develop as well? (3 in 30 with the
-  # change, 0 in 30 without.) Often enough to tell, and once with the
-  # session list answered late, which is what the test does not allow for.
-  folded:
-    name: folded group on develop, ${{ matrix.what }}
+  # The folded-group test failed 5 times in 32 with the change and never in
+  # 181 on develop, though the page makes the same tabs for it. Both pages
+  # on ONE machine, in turns, on three machines: is it the page or the machine?
+  pair:
+    name: folded group, both pages in turns (${{ matrix.n }})
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        what: [x150, late list x10]
+        n: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 87fdf1a57007622f301542681f3c9784a14cae7d
+          ref: 5439f1270e5355532b6f617e8f3ce80f61b36e13
+          path: change
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@v4
         with:
-          workspaces: rust
-      - run: cargo build --locked
-        working-directory: rust
+          ref: 87fdf1a57007622f301542681f3c9784a14cae7d
+          path: base
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm ci
-      - if: matrix.what == 'late list x10'
-        run: |
-          python3 - <<'PY'
+      - run: lscpu | grep "Model name"
+      - run: |
+          for d in base change; do (cd $d/rust && cargo build --locked -q); (cd $d && npm ci --silent); done
+      - run: |
+          for turn in 1 2 3 4; do for d in base change; do
+            echo "== $d, turn $turn"
+            (cd $d && npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=20 | grep -E "^ +[0-9]+ (passed|failed)" || true)
+          done; done
+      # The answer of the list that a click asks for takes the test's own
+      # change away again: looked for 100 ms later, it is gone.
+      - run: |
+          cd base; python3 - <<'PY'
           p='tests/e2e/tab-groups.spec.js'; s=open(p).read()
-          a='  // Folded: the heading says how many — and how many of them have ended.\n'
+          a='.alive = false; renderTabs(); }, c);\n'
           assert s.count(a)==1
-          s=s.replace(a,a+'  await page.route("**/sessions?*", async (route) => { const res = await route.fetch(); await new Promise((r) => setTimeout(r, 150)); await route.fulfill({ response: res }); });\n')
+          s=s.replace(a,a+'  await page.waitForTimeout(100);\n')
           open(p,'w').write(s)
           PY
-      - run: npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=${{ matrix.what == 'x150' && 150 || 10 }}
+          npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=10 | grep -E "^ +[0-9]+ (passed|failed)" || true
