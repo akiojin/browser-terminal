@@ -193,12 +193,16 @@ async function open(options = {}) {
     eq(h.seatVerdict(plain, [{ ...now, alive: false, restarting: true }]), "restarting", "verdict: its shell is being restarted");
     eq([h.seatVerdict(plain, [{ id: "b", alive: true }]), h.seatVerdict(plain, []), h.seatVerdict(plain, null)], ["absent", "absent", "absent"], "verdict: not in the list");
     eq(h.seatVerdict({ ...plain, any: true }, [{ ...now, alive: false }]), "attach", "verdict: …which the user may ask to see as it is");
+    const none = { id: "a", alive: false, run: "r9", assignment: 0 };
+    eq([h.seatVerdict(kept, [none]), h.seatVerdict({ ...kept, any: true }, [none]), h.seatVerdict({ ...kept, alive: false }, [none])], ["gone", "attach", "attach"], "verdict: a kept tab without a shell has no other one either");
+    ok(!/another shell/i.test(h.seatNotice("gone", true, true).title) && !/by itself/.test(h.seatNotice("gone", true, true).note), "notice: …and it is not said to come back");
     const held = { id: "a", alive: false, held: "its holder does not answer", run: "r9", assignment: 0 };
     eq([h.seatVerdict(kept, [held]), h.seatVerdict(plain, [held])], ["held", "held"], "verdict: on hold is neither another shell nor none");
+    eq(h.seatVerdict({ ...plain, shown: false, alive: false }, [held]), "held", "verdict: …nor for a tab that was never on show");
     eq([h.seatVerdict({ ...kept, any: true }, [held]), h.seatVerdict({ ...plain, alive: false }, [held])], ["attach", "attach"], "verdict: …and is shown as it is where that is asked for, or was on show");
     ok(/may still be running/.test(h.seatNotice("held", true, true).note), "notice: what is on hold is not said to be over");
     ok(/last screen/.test(h.seatNotice("ended", true, true).note) && !/last screen/.test(h.seatNotice("ended", true, false).note), "notice: a last screen only where there was one");
-    for (const why of ["ended", "other", "restarting", "stopped", "held", "absent", "starting", "signin", "silent", ""]) {
+    for (const why of ["ended", "other", "restarting", "stopped", "gone", "held", "absent", "starting", "signin", "silent", ""]) {
       const n = h.seatNotice(why, true, true);
       ok(n.title && n.note, "notice: " + (why || "(none)") + " says what and what now");
     }
@@ -324,6 +328,30 @@ async function open(options = {}) {
     t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
     eq(t.connected(), "aaaa0001", "on hold: …and from then on the page goes back to it as it is");
+  }
+  for (const [what, now, why] of [["on hold", { held: "its holder does not answer" }, "held"], ["without a shell", { profile_pending: true }, "gone"]]) {
+    // Try again, with an answer to the poll between the connection and its hello.
+    const t = await open();
+    const tab = t.server.tab("aaaa0001");
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.server.cut(); t.server.resumable = null;
+    Object.assign(tab, { alive: false, run: "run-x", kept: undefined }, now);
+    await t.wait(60000);
+    eq([t.connected(), t.api.why], [null, why], "a kept tab " + what + ": said as it is");
+    t.server.hello = (is) => { t.page.ws && t.api.refreshSessions(); return is; };
+    t.api.retryNow();
+    const polled = t.api.refreshSessions();
+    await t.wait(100); await polled;
+    eq(t.connected(), "aaaa0001", "a kept tab " + what + ": Try again opens it, whatever the poll says meanwhile");
+  }
+  {
+    // A tab that was not known for a kept one, and only the hello says that it waits.
+    const t = await open();
+    t.server.hello = (is) => ({ ...is, alive: false, held: "its holder does not answer" });
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq([t.connected(), t.api.why], [null, "held"], "on hold: said also of a tab that was not known to be kept");
   }
   {
     // Another shell, on somebody's word: the server says so, and closes.

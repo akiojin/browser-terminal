@@ -3533,17 +3533,17 @@ function seatHeld(seat, now) {
 }
 // What to do about `seat`, its connection being gone, as the list of the
 // open tabs stands: "attach"; "other" (another shell runs in it); "restarting"
-// or "stopped" (no shell runs in it now); "held" (it is on hold: its shell may
+// or "stopped" (no shell runs in it now); "gone" (the same, and the one that
+// was on show will not run again); "held" (it is on hold: its shell may
 // still run); "absent" (it is not listed, which does not say that it ended).
 function seatVerdict(seat, list) {
   const now = Array.isArray(list) ? list.find((s) => s && s.id === seat.id) : null;
   if (!now) return "absent";
   if (now.restarting) return "restarting";
   if (sessionHeld(now)) return seatHeld(seat, now) ? "held" : "attach";
-  if (!seatSame(seat, now)) return "other";
   // (One that was on show without a shell is shown so again.)
-  if (!now.alive && !seat.any && (!seat.shown || seat.alive)) return "stopped";
-  return "attach";
+  if (!now.alive) return seat.any || (seat.shown && !seat.alive) ? "attach" : seatSame(seat, now) ? "stopped" : "gone";
+  return seatSame(seat, now) ? "attach" : "other";
 }
 // What is said of it, over its last screen if it was on show: { title, note }.
 var SEAT_KEPT = "Nothing typed here is sent. ";
@@ -3557,6 +3557,8 @@ function seatNotice(why, past, shown) {
       note: SEAT_KEPT + "The tab comes back by itself." };
     case "stopped": return { title: "No shell runs in this tab now.",
       note: SEAT_KEPT + "The tab comes back by itself when a shell runs in it again. Try again opens it as it is now." };
+    case "gone": return { title: "No shell runs in this tab now.",
+      note: SEAT_KEPT + "The one on this screen is gone. Try again opens the tab as it is now." };
     case "held": return { title: "This tab is on hold.",
       note: SEAT_KEPT + "What it ran may still be running. The tab comes back by itself when the server has found it again. Try again opens the tab as it is now, and says why it waits." };
     case "absent": return { title: "The server does not list this tab now.",
@@ -7846,15 +7848,15 @@ function connect() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "session") {
-          const held = !!sessionHeld(msg);
-          if (seatState === "lost" && seat.id === msg.id && (held ? seatHeld(seat, msg) : !seatSame(seat, msg))) {
+          const now = seatState === "lost" && seat.id === msg.id ? seatVerdict(seat, [msg]) : "";
+          if (now === "other" || now === "gone" || now === "held") {
             // The list said otherwise a moment ago. Nothing of this shell
             // is shown under the other one's screen, and nothing is typed
             // into it, unless the user says so.
             dropSocket();
             seatSlow = true;
             setStatus("disconnected", false);
-            seatNote(held ? "held" : "other");
+            seatNote(now);
             return;
           }
           inputGuardUntil = 0; // the switch has settled (Issue #78)
@@ -10636,8 +10638,9 @@ async function refreshSessions() {
       updateControlStates();
     }
     // (As in seatJudge. Once the restart is over, the shell it left — a new
-    // one, or the old one if it did not happen — is the one gone back to.)
-    if (cur && ws && seat && seat.id === cur.id) {
+    // one, or the old one if it did not happen — is the one gone back to.
+    // While the page is on its way back, its hello says what is there.)
+    if (cur && ws && seat && seat.id === cur.id && seatState !== "lost") {
       if (seat.any && !cur.restarting) { seat.run = cur.run; seat.assignment = cur.assignment; }
       seat.any = !!cur.restarting;
     }
@@ -12190,7 +12193,7 @@ function retryNow() {
   if (seatState) {
     if (seatState === "ended") { refreshSessions(); return; }
     // What the page would not do by itself: open the tab whatever runs in it.
-    if (seatWhy === "other" || seatWhy === "stopped" || seatWhy === "held") seat.any = true;
+    if (seatWhy === "other" || seatWhy === "stopped" || seatWhy === "gone" || seatWhy === "held") seat.any = true;
     dropSocket();
     seatSlow = false;
     if (load && load.state === "failed") { load.note = seatTrying(); paintLoading(); }

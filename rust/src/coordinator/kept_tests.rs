@@ -594,7 +594,8 @@ fn a_tab_that_cannot_be_gone_on_with_waits_and_nothing_is_started() {
     });
     assert_eq!(new_shells(&rig), 0);
     let tabs = rig.list();
-    assert!(tabs.iter().all(|t| !t.alive && t.held.is_some()));
+    // (Whether what they had goes on is not known, also where the holder answers.)
+    assert!(tabs.iter().all(|t| !t.alive && t.held.is_some() && !t.kept));
     assert_eq!(tabs[1].held.as_deref(), Some("its holder does not answer"));
     assert_eq!(shown(&mut rig, &a), b"of a");
     assert!(matches!(
