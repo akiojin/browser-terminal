@@ -59,11 +59,20 @@ impl Area {
         .unwrap();
     }
     fn invoke(&self, slot: Slot, seat: &str, action: &str, birth: &str) -> Output {
-        Command::new(layout::product_path(&self.install(), slot))
-            .current_dir(&self.0)
-            .args(["--fixture-seat", action, seat, birth])
-            .output()
-            .unwrap()
+        // (While another test copies its product, what this one starts has
+        // that open for a moment: some systems do not run it then.)
+        loop {
+            let out = Command::new(layout::product_path(&self.install(), slot))
+                .current_dir(&self.0)
+                .args(["--fixture-seat", action, seat, birth])
+                .output();
+            match out {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                out => return out.unwrap(),
+            }
+        }
     }
     fn call(&self, seat: &str, action: &str, birth: &str) -> Status {
         let out = self.invoke(
@@ -152,10 +161,15 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
         (&updated.birth, updated.holder, updated.shell)
     );
     assert!(updated.bytes > again.bytes && !updated.exited);
-    // Leave an unexpected entry so the seat directory cannot be removed
-    // after all its normal records have gone. Retry from a fresh host.
+    // An unexpected entry is not removed, and here it cannot be put aside:
+    // the seat directory stays after all its normal records have gone. Retry
+    // from a fresh host.
     let obstruction = dir.join("keep");
     fs::write(&obstruction, b"keep").unwrap();
+    let aside = format!("pty-supervisor-other-files-{}", first.birth);
+    let aside = area.0.join(aside);
+    fs::create_dir(&aside).unwrap();
+    fs::write(aside.join("taken"), b"").unwrap();
     assert!(!area
         .invoke(Slot::B, a, "stop", &first.birth)
         .status
@@ -166,8 +180,9 @@ fn retained_seats_survive_restart_and_replacement_and_release_only_after_drain()
         .invoke(Slot::B, a, "stop", &second.birth)
         .status
         .success());
-    fs::remove_file(obstruction).unwrap();
+    fs::remove_dir_all(&aside).unwrap();
     let done = area.call(a, "stop", &first.birth);
+    assert_eq!(fs::read(aside.join("keep")).unwrap(), b"keep");
     assert!(done.exited && done.bytes >= updated.bytes);
     assert!(!first.holder.is_running() && !first.shell.is_running());
     assert!(binary.is_file());
@@ -298,7 +313,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
         exited: false,
     };
     let intent = json!({
-        "area":area.0,"seat":id,"birth":status.birth,"host":me,"slot":"a",
+        "area":area.0,"seat":id,"birth":status.birth,"host":me,"boot":([0u8; 16]),"slot":"a",
         "launcher":null,"digest":"0".repeat(64),"version":"0.5.1","protocol":3,"args":[]
     });
     fs::write(dir.join("intent"), intent.to_string()).unwrap();
@@ -488,6 +503,57 @@ fn the_output_waits_for_the_next_host_and_the_input_arrives() {
     assert!(!first.holder.is_running());
 }
 
+/// BT-003 FR-88. Nobody is there while the program writes a lot.
+#[test]
+fn what_memory_has_no_room_for_waits_in_files_for_the_next_host() {
+    let area = Area::new();
+    let files = |id: &str| {
+        let dir = area.0.join("pty-supervisor").join(id).join("output");
+        fs::read_dir(dir).map_or(0, |entries| entries.count())
+    };
+    let wait = |what: &str, done: &dyn Fn() -> bool| {
+        for _ in 0..600 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        panic!("{what}");
+    };
+    let (kept, off) = ("a1000001", "b2000002");
+    let first = area.call(kept, "flood", "");
+    let second = area.call(off, "flood-memory", "");
+    // Every line is there, whatever else a console adds.
+    let all = 250_000 * 7;
+    wait("too little output", &|| {
+        [kept, off]
+            .iter()
+            .all(|id| area.call(id, "inspect", "").bytes >= all)
+    });
+    wait("no files", &|| files(kept) >= 2);
+    assert!(!area
+        .0
+        .join("pty-supervisor")
+        .join(off)
+        .join("output")
+        .exists());
+    area.call(kept, "drain", "");
+    let notes: serde_json::Value =
+        serde_json::from_slice(&fs::read(area.0.join("kept.json")).unwrap()).unwrap();
+    let bytes: Vec<u8> = serde_json::from_value(notes["history"].clone()).unwrap();
+    assert_eq!(notes["point"]["out"], bytes.len());
+    // The console of Windows writes a screen, not the lines of a program.
+    if cfg!(unix) {
+        let lines: String = (1..=250_000).map(|i| format!("{i:06}\r\n")).collect();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text == lines + "<done>\r\n");
+    }
+    wait("saved output still in files", &|| files(kept) == 0);
+    area.call(kept, "stop", &first.birth);
+    area.call(off, "stop", &second.birth);
+    assert!(!area.0.join("pty-supervisor").exists());
+}
+
 /// A seat whose output nobody could fetch must not start.
 #[test]
 fn no_program_starts_when_the_place_of_its_output_is_taken() {
@@ -495,6 +561,16 @@ fn no_program_starts_when_the_place_of_its_output_is_taken() {
     let out = area.invoke(Slot::A, "a1000001", "taken", "");
     let error = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{error}");
+}
+
+/// Issue #382. Only a figure: a busy machine is no failure.
+#[test]
+fn what_a_kept_terminal_costs_is_measured() {
+    let area = Area::new();
+    let out = area.invoke(Slot::A, "a1000001", "speed", "");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+    println!("{}", String::from_utf8_lossy(&out.stdout));
 }
 
 /// #358. A peer that connects and says nothing.
@@ -523,5 +599,71 @@ fn a_silent_peer_does_not_keep_the_writer_out() {
         assert!(!again.exited && start.elapsed() < Duration::from_secs(10));
         drop(silent);
     }
+    area.call(id, "stop", &first.birth);
+}
+
+/// BT-002 AC-13 (#356). The record here is never changed. The holder of
+/// another version is asked over its own channel, and refuses.
+#[test]
+fn a_holder_refuses_another_protocol_over_the_wire() {
+    use browser_terminal::supervisor::holder::transport::{self, Endpoint};
+    use browser_terminal::update::process::ProcessId;
+    use serde_json::{json, Value};
+    use std::io::Read;
+    use std::time::Instant;
+
+    let area = Area::new();
+    let id = "a1000001";
+    let first = area.call(id, "start", "");
+    let dir = area.0.join("pty-supervisor").join(id);
+    let load = |name: &str| -> Value {
+        serde_json::from_slice(&fs::read(dir.join(name)).unwrap()).unwrap()
+    };
+    let intent = load("intent");
+    let common = intent["protocol"].as_u64().unwrap();
+    let endpoint = Endpoint::Seat(Uuid::parse_str(&first.birth).unwrap());
+    let ask = |protocol: u64| -> Option<Value> {
+        let start = Instant::now();
+        let mut link = loop {
+            match transport::connect(endpoint, first.holder.pid) {
+                Ok(link) => break link,
+                Err(e) => assert!(start.elapsed() < Duration::from_secs(5), "{e}"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let request = json!({
+            "generation":{"host":ProcessId::current(),"nonce":"trial"},
+            "holder":first.holder,"area":intent["area"],"birth":first.birth,
+            "protocol":protocol,"secret":load("secret"),"action":{"Query":{"seat":id}}
+        })
+        .to_string();
+        link.write_all(&(request.len() as u32).to_le_bytes())
+            .unwrap();
+        link.write_all(request.as_bytes()).unwrap();
+        let asked = Instant::now();
+        let mut size = [0; 4];
+        if link.read_exact(&mut size).is_err() {
+            // The holder closed it. It did not just fail to answer.
+            assert!(asked.elapsed() < Duration::from_secs(3));
+            return None;
+        }
+        let mut answer = vec![0; u32::from_le_bytes(size) as usize];
+        link.read_exact(&mut answer).unwrap();
+        link.write_all(&[1]).unwrap();
+        Some(serde_json::from_slice(&answer).unwrap())
+    };
+    let generation = fs::read(dir.join("generation")).unwrap();
+    for other in [common - 1, common + 1] {
+        assert_eq!(ask(other), None, "answered version {other}");
+    }
+    // Only the version made the difference.
+    let answer = ask(common).expect("refused its own version");
+    assert_eq!(answer["protocol"], common);
+    assert_eq!(answer["nonce"], "trial");
+    assert_eq!(answer["birth"], first.birth);
+    assert_eq!(fs::read(dir.join("generation")).unwrap(), generation);
+    let again = area.call(id, "inspect", "");
+    assert_eq!((again.holder, again.shell), (first.holder, first.shell));
+    assert!(!again.exited);
     area.call(id, "stop", &first.birth);
 }

@@ -58,6 +58,7 @@ fn fixture(dir: &TempDir) -> (History, Decoder, Point) {
     };
     fs::create_dir(&h.records).unwrap();
     h.initialize(&zero).unwrap();
+    assert!(h.initialize(&zero).is_err(), "there is a record");
     (h, decoder, zero)
 }
 

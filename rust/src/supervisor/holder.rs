@@ -6,14 +6,14 @@
 //! trial and the operator all come this way. The other carries the output
 //! to the one host that owns the seat, for as long as that host lives.
 use super::{
-    output::{Output, MEMORY},
+    output::{Keep, Output, LIMITS},
     replay::Point,
     Writer,
 };
 use crate::{
     image::Images,
     install,
-    pty::{self, PtyEvent, PtyOp, PtyWorker, SpawnSpec},
+    pty::{self, PtyEvent, SpawnSpec},
     update::{
         build,
         journal::write_atomically,
@@ -42,19 +42,24 @@ use std::{
 use uuid::Uuid;
 pub mod transport;
 use transport::Endpoint;
+mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
 mod handoff;
 pub(super) use handoff::Ownership;
+pub mod left;
 mod placement;
+pub(super) use placement::forget_visitors;
 pub mod query;
 mod stream;
+mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
     answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
 pub use stream::Stream;
+pub use typing::Typing;
 
 // v2 requires acknowledged detach and stable writer generations. v3 keeps
 // the output for the next host and takes input.
@@ -95,6 +100,8 @@ struct Intent {
     seat: String,
     birth: String,
     host: ProcessId,
+    /// The start of the computer: after another one nothing of it is left.
+    boot: [u8; 16],
     slot: String,
     launcher: Option<String>,
     digest: String,
@@ -132,7 +139,8 @@ impl Intent {
 
 #[derive(Serialize, Deserialize)]
 enum Action {
-    Start(SpawnSpec),
+    Start(SpawnSpec, Keep),
+    Keep(Keep),
     Inspect,
     Detach,
     Query {
@@ -153,31 +161,14 @@ enum Action {
     Image {
         id: u64,
     },
-    Input(#[serde(with = "text")] Vec<u8>),
-    Resize {
-        cols: u16,
-        rows: u16,
-    },
+    /// Only on the channel for typing (`typing`).
+    Type,
     /// End the program and read its last output, but keep that for the
     /// host (FR-90). Stop also gives up the seat.
     End,
     Stop,
 }
 
-/// JSON would spend up to four bytes on each byte of a number array.
-mod text {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    use serde::{de::Error, Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(data: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&STANDARD.encode(data))
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-        STANDARD
-            .decode(String::deserialize(d)?)
-            .map_err(D::Error::custom)
-    }
-}
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 struct Generation {
     host: ProcessId,
@@ -212,8 +203,13 @@ struct Reply {
     witness: Option<[u8; 32]>,
     /// Bytes that no history will hold.
     lost: u64,
+    /// The images of this PTY are numbered after it.
+    images: u64,
     payload: u32,
 }
+
+/// In the folder of a seat whose program could not be started: why.
+const NOT_STARTED: &str = "not-started";
 
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
@@ -229,7 +225,16 @@ impl<'a> Controller<'a> {
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
         let (root, _) = placement::confirmed()?;
-        let epoch = writer.ownership.lock().unwrap().current()?;
+        // Only the first one changes it. A request holds the lock for as long
+        // as its holder takes, and none of them waits for another's.
+        let epoch = match *writer.ownership.read().unwrap() {
+            Ownership::Active(epoch) => Some(epoch),
+            _ => None,
+        };
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => writer.ownership.write().unwrap().current()?,
+        };
         Ok(Self {
             writer,
             epoch,
@@ -237,11 +242,42 @@ impl<'a> Controller<'a> {
             install: root,
         })
     }
-    pub fn start(&self, seat: &str, birth: Uuid, spec: SpawnSpec) -> io::Result<Status> {
+    pub fn start(
+        &self,
+        seat: &str,
+        birth: Uuid,
+        spec: SpawnSpec,
+        keep: Keep,
+    ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         placement::launch(&self.install, &dir, self.area, seat, birth)?;
-        self.request(&dir, &load(&dir.join("intent"))?, Action::Start(spec))
+        let intent = load(&dir.join("intent"))?;
+        self.request(&dir, &intent, Action::Start(spec, keep))
+            .map_err(|e| self.not_started(&dir, &intent).unwrap_or(e))
+    }
+    /// Its holder ends by itself, and says why. The seat is free again after
+    /// that; it stays taken when it is not certain that nothing runs in it.
+    fn not_started(&self, dir: &Path, intent: &Intent) -> Option<io::Error> {
+        let holder = identity(dir).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while holder.is_running() {
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        // (Otherwise it was lost, and `clear` looks after it.)
+        let why: String = load(&dir.join(NOT_STARTED)).ok()?;
+        let nobody = ProcessId { pid: 0, created: 0 };
+        if let Err(e) = placement::abandon(&self.install, dir, intent, holder, nobody) {
+            crate::log_warn!("terminal {}: clearing it away failed: {e}", intent.seat);
+        }
+        Some(io::Error::other(why))
+    }
+    /// The directory of the seats goes with the last of them.
+    pub fn tidy(&self) {
+        placement::tidy(&self.install, &self.area.join(super::STATE));
     }
     pub fn reconnect(&self, seat: &str) -> io::Result<Status> {
         let _owner = self.active()?;
@@ -252,6 +288,15 @@ impl<'a> Controller<'a> {
     /// check the record with. `None`: it cannot be continued from there.
     pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
+    }
+    /// Where the output of the seat began: its first recovery record.
+    pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
+        let reply = self.ask(seat, Action::Inspect)?;
+        require(
+            reply.status.birth == birth.to_string(),
+            "seat was replaced",
+        )?;
+        Ok(Point::origin(birth.into_bytes(), reply.images))
     }
     /// The output from there on: after the last chunk that this host has, a
     /// record it checked, or the beginning. `None`: the holder cannot prove
@@ -264,6 +309,10 @@ impl<'a> Controller<'a> {
     pub fn saved(&self, seat: &str, raw: u64, out: u64) -> io::Result<bool> {
         Ok(self.ask(seat, Action::Saved { raw, out })?.done)
     }
+    /// Where unsaved output may be kept from now on.
+    pub fn keep(&self, seat: &str, keep: Keep) -> io::Result<()> {
+        self.ask(seat, Action::Keep(keep)).map(drop)
+    }
     pub fn image(&self, seat: &str, id: u64) -> io::Result<Option<Vec<u8>>> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
@@ -275,16 +324,9 @@ impl<'a> Controller<'a> {
         })?;
         Ok(reply.done.then_some(image))
     }
-    /// At most once: after an error it is not known whether the program got
-    /// it, so it must not be sent again.
-    pub fn input(&self, seat: &str, data: &[u8]) -> io::Result<()> {
-        for part in data.chunks(INPUT) {
-            self.ask(seat, Action::Input(part.to_vec()))?;
-        }
-        Ok(())
-    }
-    pub fn resize(&self, seat: &str, cols: u16, rows: u16) -> io::Result<()> {
-        self.ask(seat, Action::Resize { cols, rows }).map(drop)
+    /// To type into the seat, and to change its size.
+    pub fn typing(&self, seat: &str) -> io::Result<Typing> {
+        Typing::open(self, seat)
     }
     pub fn end(&self, seat: &str) -> io::Result<Status> {
         Ok(self.ask(seat, Action::End)?.status)
@@ -297,7 +339,7 @@ impl<'a> Controller<'a> {
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        if let Some(done) = placement::resume(&self.install, self.area, seat, birth)? {
+        if let Some(done) = placement::resume(&self.install, self.area, seat, Some(birth))? {
             return Ok(done);
         }
         let intent: Intent = load(&dir.join("intent"))?;
@@ -416,11 +458,14 @@ fn identity(dir: &Path) -> io::Result<ProcessId> {
 /// given to the old one after it.
 struct Kept {
     output: Mutex<Output>,
+    /// It has changed.
     grown: Condvar,
+    files: files::Files,
 }
 
 struct Seat {
-    pty: PtyWorker,
+    kill: pty::KillHandle,
+    end: pty::EndHandle,
     shell: ProcessId,
     bytes: Arc<AtomicU64>,
     kept: Arc<Kept>,
@@ -428,26 +473,36 @@ struct Seat {
     exited: bool,
 }
 impl Seat {
-    fn start(spec: SpawnSpec, birth: Uuid) -> io::Result<Self> {
+    fn start(
+        spec: SpawnSpec,
+        birth: Uuid,
+        keep: Keep,
+        gate: &Arc<Gate>,
+        typing: transport::Listener,
+    ) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
         let kept = Arc::new(Kept {
             output: Mutex::new(Output::new(
                 birth.into_bytes(),
                 Images::first_apart(),
-                MEMORY,
+                LIMITS,
+                keep,
             )),
             grown: Condvar::new(),
+            files: files::Files::new(&gate.dir),
         });
+        files::serve(kept.clone())?;
         let sink_to = kept.clone();
         let (tx, exit) = mpsc::channel();
         let sink: pty::EventSink = Box::new(move |event| match event {
             PtyEvent::Output(data) => {
                 // Counted first: a record never names more than a query sees.
                 count.fetch_add(data.len() as u64, Ordering::Relaxed);
-                sink_to.output.lock().unwrap().push(&data);
-                sink_to.grown.notify_all();
+                sink_to.push(&data);
             }
+            // (Only a host is told of these.)
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();
@@ -463,10 +518,11 @@ impl Seat {
             pid,
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
+        let (kill, end) = (pty.kill_handle(), pty.end_handle());
+        typing::serve(gate.clone(), typing, kept.clone(), pty)?;
         Ok(Self {
-            // On a thread of its own: a program that does not read its
-            // input must not keep the request to end it from arriving.
-            pty: PtyWorker::start(pty),
+            kill,
+            end,
             shell,
             bytes,
             kept,
@@ -487,8 +543,8 @@ impl Seat {
     /// The end of the program, and of its output.
     fn end(&mut self) -> io::Result<()> {
         self.exited |= self.exit.try_recv().is_ok();
-        self.pty.kill();
-        self.pty.end();
+        (self.kill)();
+        (self.end)();
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
@@ -501,31 +557,29 @@ impl Seat {
         let mut witness = None;
         let mut payload = vec![];
         match action {
-            Action::Start(_) | Action::Inspect | Action::Detach => {}
-            Action::Query { .. } | Action::Follow(_) => {
+            Action::Start(..) | Action::Inspect | Action::Detach => {}
+            Action::Query { .. } | Action::Follow(_) | Action::Type => {
                 return Err(io::Error::other("wrong channel"));
             }
             Action::Witness { raw, out } => {
                 witness = kept.output.lock().unwrap().witness(raw, out);
                 done = witness.is_some();
             }
-            Action::Saved { raw, out } => done = kept.output.lock().unwrap().saved(raw, out),
+            Action::Saved { raw, out } => done = kept.saved(raw, out),
+            Action::Keep(keep) => kept.keep(keep),
             Action::Image { id } => match kept.output.lock().unwrap().image(id) {
                 Some(image) => payload = image.bytes.to_vec(),
                 None => done = false,
             },
-            Action::Input(data) => self.pty.send(PtyOp::Write(data)),
-            Action::Resize { cols, rows } => {
-                require(cols > 0 && rows > 0, "no size")?;
-                self.pty.send(PtyOp::Resize(cols, rows));
-            }
             Action::End | Action::Stop => self.end()?,
         }
+        let output = kept.output.lock().unwrap();
         let reply = Reply {
             status: self.status(birth),
             done,
             witness,
-            lost: kept.output.lock().unwrap().lost(),
+            lost: output.lost(),
+            images: output.origin().last_id,
             payload: payload.len() as u32,
         };
         Ok((reply, payload))
@@ -541,13 +595,16 @@ struct Gate {
     /// The writer that has given the seats up, from before the record says
     /// so. Read and changed under the lock of the output.
     detached: Mutex<Option<Generation>>,
+    /// How often that has happened. A stream is of one time only: the last
+    /// writer to go may not be the one it belongs to.
+    handoffs: AtomicU64,
 }
 impl Gate {
-    fn attached(&self, generation: &Generation) -> io::Result<()> {
-        require(
-            self.detached.lock().unwrap().as_ref() != Some(generation),
-            "stale writer",
-        )
+    /// Which time it is, if this writer has not given the seat up.
+    fn attached(&self, generation: &Generation) -> io::Result<u64> {
+        let held = self.detached.lock().unwrap();
+        require(held.as_ref() != Some(generation), "stale writer")?;
+        Ok(self.handoffs.load(Ordering::Relaxed))
     }
     /// Fences delayed messages, and the output channel, before the handoff
     /// is acknowledged. The query of a trial intentionally accepts no owner.
@@ -555,6 +612,7 @@ impl Gate {
         let put = |value| {
             let held = kept.map(|kept| kept.output.lock().unwrap());
             *self.detached.lock().unwrap() = value;
+            self.handoffs.fetch_add(1, Ordering::Relaxed);
             drop(held);
         };
         put(Some(generation));
@@ -615,15 +673,25 @@ pub fn run() -> io::Result<()> {
         secret: load(&dir.join("secret"))?,
         me: startup.process,
         detached: Mutex::new(None),
+        handoffs: AtomicU64::new(0),
         intent,
         dir,
     });
-    // Both places are taken before there is a PTY, or there will be none: a
+    // All places are taken before there is a PTY, or there will be none: a
     // seat whose output nobody can fetch must not start.
-    let mut output = Some(transport::Listener::bind(Endpoint::Output(birth))?);
+    let mut channels = Some((
+        transport::Listener::bind(Endpoint::Output(birth))?,
+        transport::Listener::bind(Endpoint::Typing(birth)).inspect_err(|_| {
+            #[cfg(unix)]
+            transport::cleanup(Endpoint::Output(birth));
+        })?,
+    ));
     let requests = transport::Listener::bind(endpoint).inspect_err(|_| {
         #[cfg(unix)]
-        transport::cleanup(Endpoint::Output(birth));
+        {
+            transport::cleanup(Endpoint::Output(birth));
+            transport::cleanup(Endpoint::Typing(birth));
+        }
     })?;
     // If the initiating host disappears before sending Start, there is
     // no PTY to retain. Once Start is accepted, host absence has no limit.
@@ -639,6 +707,7 @@ pub fn run() -> io::Result<()> {
                 {
                     transport::cleanup(endpoint);
                     transport::cleanup(Endpoint::Output(birth));
+                    transport::cleanup(Endpoint::Typing(birth));
                 }
                 std::process::exit(1);
             }
@@ -664,7 +733,7 @@ pub fn run() -> io::Result<()> {
             if matches!(request.action, Action::Detach) {
                 gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
             }
-            if let Action::Start(spec) = &request.action {
+            if let Action::Start(spec, keep) = &request.action {
                 require(
                     seat.is_none() && gate.intent.host == request.generation.host,
                     "duplicate launch",
@@ -673,8 +742,14 @@ pub fn run() -> io::Result<()> {
                 // leaving the reservation for inspection instead of retrying.
                 finished = true;
                 started.send(()).map_err(io::Error::other)?;
-                let live = Seat::start(spec.clone(), birth)?;
-                let output = output.take().ok_or_else(|| io::Error::other("no output"))?;
+                let (output, typing) = channels
+                    .take()
+                    .ok_or_else(|| io::Error::other("no channels"))?;
+                // For a host that has to do without its holder.
+                save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
+                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
+                    .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
+                save(&gate.dir.join(left::SHELL), &Some(live.shell))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;
@@ -701,6 +776,61 @@ pub fn run() -> io::Result<()> {
     {
         transport::cleanup(endpoint);
         transport::cleanup(Endpoint::Output(birth));
+        transport::cleanup(Endpoint::Typing(birth));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_ends_with_the_writer_it_belongs_to_however_many_follow() {
+        let dir = env::temp_dir().join(format!("bt-gate-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let me = ProcessId::current();
+        let writer = |nonce: &str| Generation {
+            host: me,
+            nonce: nonce.into(),
+        };
+        let gate = Gate {
+            dir: dir.clone(),
+            intent: Intent {
+                area: dir.clone(),
+                seat: "a1000001".into(),
+                birth: Uuid::new_v4().to_string(),
+                host: me,
+                boot: [0; 16],
+                slot: "a".into(),
+                launcher: None,
+                digest: "0".repeat(64),
+                version: "0".into(),
+                protocol: PROTOCOL,
+                args: vec![],
+            },
+            secret: String::new(),
+            me,
+            detached: Mutex::new(None),
+            handoffs: AtomicU64::new(0),
+        };
+        let first = gate.attached(&writer("first")).unwrap();
+        assert_eq!(gate.attached(&writer("first")).unwrap(), first);
+        gate.detach(writer("first"), None).unwrap();
+        assert!(gate.attached(&writer("first")).is_err());
+        assert_ne!(gate.attached(&writer("second")).unwrap(), first);
+        gate.detach(writer("second"), None).unwrap();
+        assert!(gate
+            .attached(&writer("first"))
+            .is_ok_and(|time| time != first));
+        assert!(gate.current(&writer("first")).is_err());
+        // It could not be written: the writer still has the seat, and opens
+        // its stream again.
+        fs::remove_file(dir.join("generation")).unwrap();
+        fs::create_dir_all(dir.join("generation").join("in the way")).unwrap();
+        let third = gate.attached(&writer("third")).unwrap();
+        gate.detach(writer("third"), None).unwrap_err();
+        assert_ne!(gate.attached(&writer("third")).unwrap(), third);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }
