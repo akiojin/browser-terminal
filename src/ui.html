@@ -355,7 +355,7 @@
   #tabmenu .tmcolors button.none::after { content: ""; position: absolute; left: 50%; top: -1px; bottom: -1px; width: 1.5px; background: var(--warn);
                                          transform: rotate(45deg); }
   #tabmenu .tmcolors button.none[aria-checked="true"] { border-color: var(--text); }
-  /* The menu of a tab or of a group's label (right-click; Shift+F10). */
+  /* The menu of a tab or of a group's label (right-click; Shift+F10, on a Mac Ctrl+Return). */
   #tabmenu { position: fixed; z-index: 40; min-width: 190px; max-width: 320px; padding: 4px;
              background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
              box-shadow: 0 8px 24px var(--shadow); display: flex; flex-direction: column; gap: 1px; }
@@ -4165,6 +4165,13 @@ var KEYS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(naviga
 // The name of the Alt key, as it is shown (`mac`: on a Mac's keyboard;
 // left out: on this one).
 function keyAltName(mac) { return (mac === undefined ? KEYS_MAC : mac) ? "Option" : "Alt"; }
+// Whether the keydown event `e` is the key that opens the menu of a tab on a
+// Mac's keyboard (Issue #353): Ctrl+Return, the key of macOS itself for it.
+// That keyboard has no menu key, and Shift+F10 opens no menu there; any
+// other has both, and the browser makes a contextmenu event of them.
+function menuKeyOf(e, mac) {
+  return (mac === undefined ? KEYS_MAC : mac) && e.key === "Enter" && !!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey;
+}
 // Why the key may not be one of the page's ("": it may). What types a
 // character, and what a program needs as it is, stay the program's; Ctrl+C
 // and Ctrl+V stay what they are.
@@ -9846,7 +9853,7 @@ function stepGroup(id, down) {
 // --- Groups of tabs (Issue #169; BT-009 FR-20) ------------------------------
 // A group is the server's (BT-003 FR-63): the page asks for each change and
 // shows what the server then has. A tab's menu (right-click, or Shift+F10 /
-// the menu key on the focused tab) puts it into a new group, into another
+// the menu key on the focused tab; on a Mac Ctrl+Return) puts it into a new group, into another
 // one, or takes it out; the menu of a group's label names, colours, folds
 // and takes apart the group. Taking a group apart closes no tab.
 const tabMenu = document.createElement("div");
@@ -9930,6 +9937,8 @@ tabMenu.addEventListener("keydown", (ev) => {
   else if (ev.key === "Home") to = 0;
   else if (ev.key === "End") to = buttons.length - 1;
   else if (ev.key === "Escape" || ev.key === "Tab") { ev.preventDefault(); closeTabMenu(true); }
+  // (The key that opened the menu, still held down: it chooses nothing.)
+  else if (ev.key === "Enter" && (ev.repeat || menuKeyOf(ev))) ev.preventDefault();
   if (to >= 0) { ev.preventDefault(); buttons[to].focus(); }
   ev.stopPropagation(); // the keys of the menu are nobody else's
 });
@@ -10216,6 +10225,16 @@ tabsEl.addEventListener("keydown", (ev) => {
   // tab, Delete closes it. The × is a button of its own.
   // The headings of the groups are in the list too: the arrows reach
   // them, Enter / Space folds or unfolds the group, F2 names it.
+  if (menuKeyOf(ev) && !ev.target.closest("input")) {
+    // The menu, on a Mac (Issue #353) — from the × of a tab too, which
+    // Return would press. Elsewhere it comes as a contextmenu event.
+    const row = ev.target.closest(".tab, .tgroup");
+    if (!row) return;
+    ev.preventDefault();
+    const box = row.getBoundingClientRect();
+    if (!ev.repeat) tabMenuFor(row, box.left, box.bottom + 2);
+    return;
+  }
   const onChip = ev.target.classList.contains("tgroup");
   if (!ev.target.classList.contains("tab") && !onChip) return;
   const tabs = Array.from(tabsEl.querySelectorAll(".tab, .tgroup"));
