@@ -5,11 +5,6 @@ use super::*;
 pub fn answer_fixture() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.first().and_then(|a| a.to_str()) {
-        Some(PROBE) => {
-            println!("{} {PROTOCOL}", build::version());
-            Ok(())
-        }
-        Some(RUN) => run(),
         Some("--fixture-seat") => driver(&args[1..]),
         _ => return,
     };

@@ -556,6 +556,10 @@ struct Hello<'a> {
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     experiments: &'a [&'static str],
+    /// Sessions that are opened now go on while bt restarts (BT-005 FR-19).
+    /// Not there: they end with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keeps: bool,
 }
 
 /// To every page, when what is on of the experiments has changed.
@@ -2339,6 +2343,7 @@ impl Core {
             cast: true,
             assignment: &session.binding.assignment,
             experiments: &self.experiments,
+            keeps: self.backend.keeps(),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.

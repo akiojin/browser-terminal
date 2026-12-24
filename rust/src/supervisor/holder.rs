@@ -1,6 +1,5 @@
-//! Per-seat holder lifecycle (BT-001 FR-14/15, #330). Not wired into
-//! session creation or restore. Only the instrumented driver exercises
-//! this boundary until product acceptance.
+//! Per-seat holder lifecycle (BT-001 FR-14/15, #330). A host comes here only
+//! where terminals are kept (`supervisor::keeps`).
 //!
 //! Two channels per seat. One takes requests, a connection each: a host, a
 //! trial and the operator all come this way. The other carries the output
@@ -638,6 +637,24 @@ impl Gate {
             "stale writer",
         )
     }
+}
+
+/// `--holder-capabilities` and `--seat-holder`, if that is how the process was
+/// started: by [`placement`], from a copy outside of the slots.
+pub fn answer() {
+    let result = match env::args_os().nth(1).as_ref().and_then(|arg| arg.to_str()) {
+        Some(PROBE) => {
+            println!("{} {PROTOCOL}", build::version());
+            Ok(())
+        }
+        Some(RUN) => run(),
+        _ => return,
+    };
+    if let Err(e) = result {
+        eprintln!("seat holder: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 /// Entry for the verified, out-of-slot copy. Never pass the PTY command

@@ -449,6 +449,68 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     assert!(!shown.contains("session restored"), "{shown}");
 }
 
+/// BT-001 FR-16: the version before this one can come back. If it would start
+/// every shell a second time, or cannot be asked, no new terminal is kept.
+/// What is kept already goes on.
+#[cfg(unix)]
+#[test]
+fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut product = Product::new(true);
+    let old = product.open();
+    let told = |page: &Page| page.shown().contains("\"replay_bytes\"");
+    let page = Page::open(&product, &old);
+    product.wait("no hello", || told(&page));
+    assert!(page.shown().contains("\"keeps\":true"), "{}", page.shown());
+    let pids = product.pids(&old);
+    let install = product.dir.join("install");
+    let before = layout::product_path(&install, Slot::B);
+    fs::create_dir_all(before.parent().unwrap()).unwrap();
+    selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
+    let report = "probe=ok\\nproduct_version=0.5.6\\nlaunched=direct\\nlauncher_version=\\nlauncher_entry=\\nlaunch_id=\\nslot=\\nreason=\\n";
+    let answers = [
+        (format!("printf '{report}' > \"$2\""), false),
+        ("exit 2".to_owned(), false),
+        (
+            format!("printf '{report}kept_terminals=waits\\n' > \"$2\""),
+            true,
+        ),
+    ];
+    for (answer, kept) in answers {
+        fs::write(&before, format!("#!/bin/sh\n{answer}\n")).unwrap();
+        fs::set_permissions(&before, fs::Permissions::from_mode(0o755)).unwrap();
+        product.wait("no recovery record", || !product.recorded().is_empty());
+        product.lose_the_host();
+        product.start();
+        let new = product.made();
+        assert_eq!(
+            product.seat(&new).exists(),
+            kept,
+            "{answer}\n{}",
+            product.log()
+        );
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert_eq!(product.pids(&old), pids);
+        let page = Page::open(&product, &new);
+        product.wait("no hello", || told(&page));
+        assert_eq!(
+            page.shown().contains("\"keeps\":true"),
+            kept,
+            "{}",
+            page.shown()
+        );
+        product.call("DELETE", &format!("/sessions/{new}"), "");
+        product.wait("its seat is still there", || !product.seat(&new).exists());
+    }
+    // (One that was closed right before the host was lost is back.)
+    for tab in product.json("GET", "/sessions", "").as_array().unwrap() {
+        let path = format!("/sessions/{}", tab["id"].as_str().unwrap());
+        product.call("DELETE", &path, "");
+    }
+    product.nothing_is_left();
+}
+
 /// A tab whose opening was answered is there after a crash at that very
 /// moment (BT-003 AC-79).
 #[test]

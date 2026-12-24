@@ -5,11 +5,11 @@
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
 use super::holder::{forget_visitors, handoff, left::Now, Controller, Status, Typing};
-use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
+use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
-    CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty, PtyBackend,
-    PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
+    native_backend, CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty,
+    PtyBackend, PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
 use crate::session_lock::Lock;
 use crate::update::process::ProcessId;
@@ -61,6 +61,7 @@ impl Host {
 }
 
 pub struct Backend {
+    rollout: Rollout,
     writer: Arc<Writer>,
     /// A trial has the data directory only once it is confirmed.
     host: OnceLock<Arc<Host>>,
@@ -119,6 +120,7 @@ impl Said {
 impl Backend {
     pub fn new(writer: Arc<Writer>, keep: Keep) -> Self {
         Self {
+            rollout: Rollout::default(),
             writer,
             host: OnceLock::new(),
             keep: Mutex::new(keep),
@@ -177,6 +179,9 @@ impl PtyBackend for Backend {
         let before = host.seats.lock().unwrap().get(id).cloned();
         if before.is_some_and(|seat| !seat.leave(MAKE_WAY)) {
             return Err(io::Error::other("the terminal before it is still there"));
+        }
+        if self.rollout.may_start().is_err() {
+            return native_backend().spawn(spec, sink);
         }
         // (Said at once: another directory is tried then.)
         let there = std::fs::metadata(&spec.cwd)?.is_dir();
@@ -297,6 +302,10 @@ impl PtyBackend for Backend {
         // (The first key opens the connection for typing, on the tab's own
         // thread: a program that does not read keeps it waiting.)
         Ok(Box::new(Kept { seat, typing: None }))
+    }
+
+    fn keeps(&self) -> bool {
+        self.rollout.starts()
     }
 
     fn leave(&self) -> io::Result<()> {

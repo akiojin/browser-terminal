@@ -319,6 +319,8 @@ fn main() {
     comparison::internal();
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
     browser_terminal::supervisor::holder::answer_fixture();
+    #[cfg(any(windows, target_os = "macos"))]
+    browser_terminal::supervisor::holder::answer();
     answer_version();
     answer_launch_probe();
     browser_terminal::installer::probe::answer_switch_probe();
@@ -1228,7 +1230,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
 /// Where the tabs' shells run: on terminals of this process, or on kept
 /// ones.
 fn terminals(writer: &Arc<supervisor::Writer>, persist: bool) -> Arc<dyn pty::PtyBackend> {
-    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    #[cfg(any(windows, target_os = "macos"))]
     if supervisor::keeps() {
         use supervisor::output::Keep;
         let keep = if persist { Keep::Disk } else { Keep::Memory };
