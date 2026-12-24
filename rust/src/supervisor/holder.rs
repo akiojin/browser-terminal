@@ -1,6 +1,5 @@
-//! Per-seat holder lifecycle (BT-001 FR-14/15, #330). Not wired into
-//! session creation or restore. Only the instrumented driver exercises
-//! this boundary until product acceptance.
+//! Per-seat holder lifecycle (BT-001 FR-14/15, #330). A host comes here only
+//! where terminals are kept (`supervisor::keeps`).
 //!
 //! Two channels per seat. One takes requests, a connection each: a host, a
 //! trial and the operator all come this way. The other carries the output
@@ -38,7 +37,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 pub mod transport;
@@ -216,13 +215,35 @@ struct Reply {
     payload: u32,
     /// What could not be ended.
     why: Option<String>,
+    /// How long no host has followed the output.
+    #[serde(default)]
+    away_ms: Option<u64>,
 }
 
 const CLOSING: &str = "the server is ending";
+/// So long a new terminal waits for its holder, at the most: the system may
+/// look into a program that it has not seen before it runs.
+const FIRST_ANSWER: Duration = Duration::from_secs(10);
+
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
 /// The end of the program is confirmed, and of all that it had started.
 const FINISHED: &str = "finished";
+
+/// No holder could be had for a new terminal, and it is certain that no
+/// program was started.
+#[derive(Debug)]
+struct NoHolder(String);
+impl std::fmt::Display for NoHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NoHolder {}
+/// Whether [`Controller::start`] failed like that.
+pub fn no_holder(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NoHolder>())
+}
 
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
@@ -276,11 +297,44 @@ impl<'a> Controller<'a> {
     ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        placement::launch(&open, &self.install, &dir, self.area, seat, birth)?;
-        require(open(), CLOSING)?;
-        let intent = load(&dir.join("intent"))?;
-        self.request(&dir, &intent, Action::Start(spec, keep))
+        placement::free(&dir, self.area, seat)?;
+        let start = Action::Start(spec, keep);
+        // Up to where it is told what to start no program can come of it.
+        let asked = placement::launch(&open, &self.install, &dir, self.area, seat, birth)
+            .and_then(|()| load::<Intent>(&dir.join("intent")))
+            .and_then(|intent| {
+                require(open(), CLOSING)?;
+                Ok((
+                    self.reach(&dir, &intent, intent.endpoint()?, start)?,
+                    intent,
+                ))
+            })
+            .map_err(|e| self.not_launched(&dir, seat, &e))
+            // (Then it gets no shell elsewhere either.)
+            .map_err(|e| if open() { e } else { io::Error::other(CLOSING) });
+        let ((mut link, holder, request), intent) = asked?;
+        send(&mut link, &request)
+            .and_then(|()| Self::answer(link, holder, &intent, |_, _| Ok(())))
+            .map(|reply| reply.status)
             .map_err(|e| self.not_started(&dir, &intent).unwrap_or(e))
+    }
+    /// Nothing of it stays, as far as that can be had: whatever comes late
+    /// finds neither its folder nor its order, and ends.
+    fn not_launched(&self, dir: &Path, seat: &str, why: &io::Error) -> io::Error {
+        let there = identity(dir).is_ok_and(|holder| !holder.kill());
+        let nobody = ProcessId { pid: 0, created: 0 };
+        let cleared = match load::<Intent>(&dir.join("intent")) {
+            _ if there => Err(io::Error::other("its holder does not end")),
+            Ok(intent) => placement::abandon(&self.install, dir, &intent, nobody, nobody),
+            Err(_) => match dir.try_exists() {
+                Ok(true) => self.judge(seat, &mut None, true).map(drop),
+                there => there.map(drop),
+            },
+        };
+        if let Err(e) = cleared {
+            crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
+        }
+        io::Error::other(NoHolder(why.to_string()))
     }
     /// Its holder ends by itself, and says why. The seat is free again after
     /// that; it stays taken when it is not certain that nothing runs in it.
@@ -412,7 +466,15 @@ impl<'a> Controller<'a> {
         action: Action,
         before_ack: impl FnOnce(&mut transport::Link, &Reply) -> io::Result<()>,
     ) -> io::Result<Reply> {
-        let (mut link, holder) = self.open(dir, intent, intent.endpoint()?, action)?;
+        let (link, holder) = self.open(dir, intent, intent.endpoint()?, action)?;
+        Self::answer(link, holder, intent, before_ack)
+    }
+    fn answer(
+        mut link: transport::Link,
+        holder: ProcessId,
+        intent: &Intent,
+        before_ack: impl FnOnce(&mut transport::Link, &Reply) -> io::Result<()>,
+    ) -> io::Result<Reply> {
         let reply: Reply = receive(&mut link)?;
         before_ack(&mut link, &reply)?;
         link.write_all(&[1])?;
@@ -430,14 +492,34 @@ impl<'a> Controller<'a> {
         endpoint: Endpoint,
         action: Action,
     ) -> io::Result<(transport::Link, ProcessId)> {
+        let (mut link, holder, request) = self.reach(dir, intent, endpoint, action)?;
+        send(&mut link, &request)?;
+        Ok((link, holder))
+    }
+    /// All of it but the sending.
+    fn reach(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        endpoint: Endpoint,
+        action: Action,
+    ) -> io::Result<(transport::Link, ProcessId, Request)> {
         intent.check(dir)?;
         let holder = identity(dir)?;
-        let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
-        let mut link = loop {
+        // (A tab waits for a new one, and gets its shell without it.)
+        let new = matches!(action, Action::Start(..));
+        let limit = if new { FIRST_ANSWER } else { spawn::RELAY_TIMEOUT };
+        let deadline = Instant::now() + limit;
+        let link = loop {
             require(holder.is_running(), "holder unavailable")?;
             match transport::connect(endpoint, holder.pid) {
                 Ok(link) => break link,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                Err(e) if new => {
+                    return Err(io::Error::other(format!(
+                        "its holder did not answer: {e}"
+                    )));
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -455,8 +537,7 @@ impl<'a> Controller<'a> {
             secret: load(&dir.join("secret"))?,
             action,
         };
-        send(&mut link, &req)?;
-        Ok((link, holder))
+        Ok((link, holder, req))
     }
 }
 /// Whether the program and all that it started are gone.
@@ -528,6 +609,9 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
+    /// Since when no host has followed the output. A host always does,
+    /// until it has read the end.
+    alone: Mutex<Option<SystemTime>>,
 }
 
 struct Seat {
@@ -562,6 +646,7 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
+            alone: Mutex::new(Some(SystemTime::now())),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -573,7 +658,7 @@ impl Seat {
                 sink_to.push(&data);
             }
             // (Only a host is told of these.)
-            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();
@@ -670,7 +755,9 @@ impl Seat {
         }
         let status = self.status(birth); // (It looks at the output too.)
         let output = kept.output.lock().unwrap();
+        let alone = *kept.alone.lock().unwrap();
         let reply = Reply {
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
             status,
             done,
             witness,
@@ -738,6 +825,24 @@ impl Gate {
             "stale writer",
         )
     }
+}
+
+/// `--holder-capabilities` and `--seat-holder`, if that is how the process was
+/// started: by [`placement`], from a copy outside of the slots.
+pub fn answer() {
+    let result = match env::args_os().nth(1).as_ref().and_then(|arg| arg.to_str()) {
+        Some(PROBE) => {
+            println!("{} {PROTOCOL}", build::version());
+            Ok(())
+        }
+        Some(RUN) => run(),
+        _ => return,
+    };
+    if let Err(e) = result {
+        eprintln!("seat holder: {e}");
+        std::process::exit(1);
+    }
+    std::process::exit(0);
 }
 
 /// Entry for the verified, out-of-slot copy. Never pass the PTY command
@@ -933,6 +1038,7 @@ mod tests {
                 output: Mutex::new(Output::new([0; 16], 0, LIMITS, Keep::Memory)),
                 grown: Condvar::new(),
                 files: files::Files::new(&dir),
+                alone: Mutex::new(None),
             }),
             exit,
             exited: false,

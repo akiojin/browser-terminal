@@ -70,6 +70,9 @@ pub enum PtyEvent {
     /// In place of all of it: the program could not be started, and why.
     /// Only where the start took longer than the caller waited.
     NotStarted(String),
+    /// The same, and nothing but what was to keep it is the reason: no program
+    /// was started, and another attempt does without.
+    NotKept(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;
@@ -159,6 +162,16 @@ pub struct Left {
     /// The seat: the session's id.
     pub id: String,
     pub now: LeftNow,
+    pub away: Option<Away>,
+}
+/// How long nobody had it, as its holder says (BT-005 FR-19).
+#[derive(Debug, Clone, Copy)]
+pub struct Away {
+    pub since: std::time::SystemTime,
+    /// The host before gave it up for the next one, and was not lost.
+    pub let_go: bool,
+    /// Its program has ended.
+    pub over: bool,
 }
 pub enum LeftNow {
     /// It is there, or its end is: [`PtyBackend::resume`].
@@ -215,9 +228,9 @@ pub trait PtyBackend: Send + Sync {
         let _ = (id, from, sink);
         Err(io::Error::other("nothing was left"))
     }
-    /// Whether the programs can go on without a server: the end of the serving
-    /// need not be theirs (BT-005 FR-19).
-    fn keeps(&self) -> bool {
+    /// Whether the programs go on without a server: the end of the serving is
+    /// not theirs (BT-005 FR-19).
+    fn keeps_on(&self) -> bool {
         false
     }
     /// For a server about to exit that leaves no program behind: returns when
@@ -239,6 +252,11 @@ pub trait PtyBackend: Send + Sync {
     /// every other tab stays as the store has it.
     fn starts(&self) -> bool {
         true
+    }
+    /// Whether what is started now goes on when this process ends. (Not of
+    /// what is there: [`PtyBackend::keeps_on`].)
+    fn keeps(&self) -> bool {
+        false
     }
     /// Another host is to follow, and takes up what is kept: this one does
     /// nothing to it any more. An error: something did not confirm that it was

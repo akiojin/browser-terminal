@@ -79,7 +79,7 @@ impl Controller<'_> {
         for seat in &held.unknown {
             match self.find(seat, false).now {
                 left::Now::Gone => {}
-                left::Now::Here(_) => return Err(not(seat, "it has only just started".into())),
+                left::Now::Here(..) => return Err(not(seat, "it has only just started".into())),
                 left::Now::Unsure(why) => return Err(not(seat, why)),
             }
         }
@@ -128,8 +128,8 @@ impl Controller<'_> {
         }
         let program = matches!(load::<Option<ProcessId>>(&dir.join(left::SHELL)), Ok(Some(_)));
         match self.find(&target.seat, false).now {
-            left::Now::Here(status) if status.exited => Ok(Life::Exited),
-            left::Now::Here(_) => Ok(Life::Running),
+            left::Now::Here(status, _) if status.exited => Ok(Life::Exited),
+            left::Now::Here(..) => Ok(Life::Running),
             left::Now::Gone if program => Ok(Life::Over(Over::Seen)),
             left::Now::Gone => said,
             left::Now::Unsure(why) => Err(io::Error::other(why)),

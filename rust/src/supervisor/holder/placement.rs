@@ -92,6 +92,12 @@ pub(super) fn verify_launch(intent: &Intent, exe: &Path) -> io::Result<()> {
         "invalid holder launch",
     )
 }
+pub(super) fn free(dir: &Path, area: &Path, seat: &str) -> io::Result<()> {
+    require(
+        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
+        "seat already reserved",
+    )
+}
 /// `open`: asked when it is this one's turn, which can take long.
 pub(super) fn launch(
     open: &impl Fn() -> bool,
@@ -105,10 +111,7 @@ pub(super) fn launch(
     require(open(), CLOSING)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
-    require(
-        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
-        "seat already reserved",
-    )?;
+    free(dir, area, seat)?;
     let exe = env::current_exe()?;
     let digest = hash(&exe)?;
     let holders = root.join("holders");

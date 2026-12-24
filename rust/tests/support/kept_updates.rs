@@ -102,6 +102,9 @@ fn updates_in_a_row_end_nothing_that_is_kept() {
         "{}",
         host.output()
     );
+    // (Nobody was missing for long enough to speak of it.)
+    let audit = fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
+    assert!(!audit.contains("was not there from"), "{audit}");
     // Everything that was said is there once.
     for (id, _, _) in &before {
         let text = world.transcript(id);
