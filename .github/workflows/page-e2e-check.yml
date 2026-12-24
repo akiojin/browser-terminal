@@ -1,0 +1,42 @@
+name: Page E2E check (#256)
+
+# On this branch only: the page's browser tests, which CI does not run,
+# for the change and for develop side by side. Not to be merged.
+on:
+  push:
+    branches: [ci/256-page-e2e]
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: ${{ matrix.ref }} ${{ matrix.shard }}/4
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [feature/256-tab-name-first, develop]
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+      - run: cargo build --locked
+        working-directory: rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright test --shard=${{ matrix.shard }}/4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-${{ matrix.ref == 'develop' && 'base' || 'change' }}-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore
