@@ -197,9 +197,18 @@ impl Log {
                     next = if lines.len() < 64 * 1024 { rx.try_recv().ok() } else { None };
                 }
                 if !lines.is_empty() {
-                    if append(&config_dir, &lines, max).is_err() {
-                        lost.fetch_add(lines.lines().count() as u64, Ordering::AcqRel);
+                    // What was lost before is said in front of the first
+                    // lines that are written again, and forgotten only then.
+                    let missing = lost.load(Ordering::Acquire);
+                    let count = lines.lines().count() as u64;
+                    if missing > 0 {
+                        let said = format!("log: {missing} lines before this one could not be written");
+                        lines.insert_str(0, &format_line(&crate::coordinator::now_rfc3339(), Level::Warn, &said));
                     }
+                    match append(&config_dir, &lines, max) {
+                        Ok(()) => lost.fetch_sub(missing, Ordering::AcqRel),
+                        Err(_) => lost.fetch_add(count, Ordering::AcqRel),
+                    };
                 }
                 for done in waiting {
                     let _ = done.send(());
@@ -214,13 +223,6 @@ impl Log {
     }
 
     fn line_at(&self, time: &str, level: Level, text: &str) {
-        let dropped = self.dropped.swap(0, Ordering::AcqRel);
-        if dropped > 0 {
-            let said = format_line(time, Level::Warn, &format!("log: {dropped} lines before this one could not be written"));
-            if self.tx.try_send(Job::Line(said)).is_err() {
-                self.dropped.fetch_add(dropped, Ordering::AcqRel);
-            }
-        }
         if self.tx.try_send(Job::Line(format_line(time, level, text))).is_err() {
             self.dropped.fetch_add(1, Ordering::AcqRel);
         }
@@ -427,13 +429,18 @@ mod tests {
         // A file where the directory should be.
         std::fs::write(super::dir(&dir.0), b"in the way").unwrap();
         let log = Log::start(dir.0.clone(), MAX_BYTES).unwrap();
-        log.line(Level::Info, "lost");
-        log.flush();
+        for _ in 0..5 {
+            log.line(Level::Info, "lost");
+            log.flush();
+        }
         std::fs::remove_file(super::dir(&dir.0)).unwrap();
         log.line(Level::Info, "kept");
         log.flush();
         assert!(dir.text().ends_with("\tINFO\tkept\n") && !dir.text().contains("lost"));
-        assert!(dir.text().contains("\tWARN\tlog: 1 lines before this one could not be written\n"), "{}", dir.text());
+        assert!(dir.text().contains("\tWARN\tlog: 5 lines before this one could not be written\n"), "{}", dir.text());
+        log.line(Level::Info, "said once");
+        log.flush();
+        assert_eq!(dir.text().matches("could not be written").count(), 1);
     }
 
     /// A program that has the file open can keep it from being put aside
