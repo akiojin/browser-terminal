@@ -296,7 +296,8 @@
   .tab.renaming .ttitle { display: none; }
   .tab .tstate { color: var(--warn); white-space: pre; }
   .tab:not(.active) :is(.tuser, .tnum) { color: var(--text); opacity: 0.85; }
-  .tab .tuser ~ .tnum { color: var(--muted); }
+  /* (In one piece: a line may end after the "-" of shell-107.) */
+  .tab .tuser ~ .tnum { color: var(--muted); opacity: 1; display: inline-block; max-width: 100%; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; opacity: 0.55; }
   .tab:hover .tclose, .tab.active .tclose, .tab .tclose:focus-visible, .tab.closing .tclose { opacity: 1; }
@@ -348,7 +349,7 @@
   /* A tab with a colour of its own (BT-009 FR-44): the line, and a wash of it. */
   .tab.tinted { border-left-color: var(--gcolor);
                 background-image: linear-gradient(color-mix(in srgb, var(--gcolor) 22%, transparent), color-mix(in srgb, var(--gcolor) 22%, transparent)); }
-  /* A pinned tab: the pin in front of its number, and no × (it is closed from its menu). */
+  /* A pinned tab: the pin in front of its text, and no × (it is closed from its menu). */
   .tab .tpin { flex: none; width: 9px; height: 11px; margin: 3px 1px 0 0; opacity: 0.8; background: currentColor;
                clip-path: polygon(20% 0, 80% 0, 80% 12%, 68% 12%, 68% 48%, 100% 62%, 100% 72%, 58% 72%, 50% 100%, 42% 72%, 0 72%, 0 62%, 32% 48%, 32% 12%, 20% 12%); }
   .tab.pinned .tclose { display: none; }

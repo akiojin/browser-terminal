@@ -315,6 +315,15 @@ test("a tab shows its shell number beside its name, also after a rename and afte
   });
   expect(seen.num.y > seen.name.y || (seen.num.y === seen.name.y && seen.num.x > seen.name.x), JSON.stringify(seen)).toBe(true);
   expect(seen.num.bottom).toBeGreaterThanOrEqual(seen.end - 1);
+  // Wherever the name's last line ends, the number is in one piece ("shell-" and its digits on one line).
+  const split = await active.evaluate((el) => {
+    const side = document.getElementById("sidebar"), num = el.querySelector(".tnum"), line = parseFloat(getComputedStyle(num).lineHeight);
+    const at = [];
+    for (let w = 160; w <= 480; w += 4) { side.style.width = w + "px"; if (num.getBoundingClientRect().height > line * 1.5) at.push(w); }
+    side.style.width = "";
+    return at;
+  });
+  expect(split, "the widths at which the number is split").toEqual([]);
   // The same order in what the page calls it elsewhere: the close button, the list of the tabs.
   expect(await active.locator(".tclose").getAttribute("aria-label")).toBe("Close " + long + " · " + activeNumber);
   await page.keyboard.press("Alt+Shift+F");
