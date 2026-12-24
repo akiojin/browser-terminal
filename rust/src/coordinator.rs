@@ -576,6 +576,10 @@ pub enum Command {
     Resize { session: String, cols: u16, rows: u16 },
     List { reply: oneshot::Sender<Vec<SessionInfo>> },
     PageList { reply: oneshot::Sender<Option<Vec<SessionInfo>>> },
+    /// How many sessions there are, and how many of them have a shell
+    /// that is alive. Unlike `List` this looks up no shell's directory
+    /// and causes no save: it may be asked every few seconds.
+    SessionCounts { reply: oneshot::Sender<(usize, usize)> },
     Act { id: String, key: Option<String>, action: Action, reply: oneshot::Sender<Result<Outcome, Denied>> },
     ListPast { reply: oneshot::Sender<PastList> },
     /// What the preview of a past session is made of.
@@ -3019,6 +3023,9 @@ impl Core {
                 // already have run when the HTTP task reads this reply.
                 let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
             }
+            Command::SessionCounts { reply } => {
+                let _ = reply.send((self.sessions.len(), self.sessions.iter().filter(|s| s.alive).count()));
+            }
             Command::List { reply } => {
                 let _ = reply.send(self.list());
             }
@@ -3231,6 +3238,11 @@ impl Coordinator {
 
     pub async fn list(&self) -> Vec<SessionInfo> {
         self.ask(|reply| Command::List { reply }).await.unwrap_or_default()
+    }
+
+    /// See [`Command::SessionCounts`]. `None`: the server is stopping.
+    pub async fn session_counts(&self) -> Option<(usize, usize)> {
+        self.ask(|reply| Command::SessionCounts { reply }).await
     }
 
     /// None keeps the page's last tab list while shells are replaced.

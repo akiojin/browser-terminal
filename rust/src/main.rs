@@ -67,7 +67,7 @@ use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, Service
 use browser_terminal::update::resident::{HandoverRequest, UpdateHost, LAUNCHER_COMPAT};
 use browser_terminal::update::trial::{Candidate, Ending, TrialState};
 use browser_terminal::update::{build, handover, lock, now_ms, trial};
-use browser_terminal::{autostart, config, install, launcher_swap, pty, scrollback, store, supervisor, tray};
+use browser_terminal::{autostart, config, diagnostics, install, launcher_swap, pty, scrollback, store, supervisor, tray};
 use bt_install::layout;
 use std::future::IntoFuture;
 use std::io::{Read, Write};
@@ -483,9 +483,13 @@ async fn while_stopped(resident: &mut Resident) -> bool {
     let interrupt =
         interrupt_listener().unwrap_or_else(|e| fail(format!("failed to listen for Ctrl+C and stop requests: {e}")));
     tokio::pin!(interrupt);
+    let tray = resident.tray.clone();
+    let measuring = tray.keep_measured(None);
+    tokio::pin!(measuring);
     loop {
         let pick = tokio::select! {
             _ = &mut interrupt => return false,
+            never = &mut measuring => match never {},
             pick = resident.picks.recv() => pick,
         };
         match pick {
@@ -884,8 +888,22 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // the update host — the ones the local endpoint makes (FR-4). The icon
     // comes up when this process serves: a candidate on trial has none
     // and looks for no update (FR-11; BT-002 FR-18).
-    let serving_now =
-        Arc::new(Serving { cfg: cfg.clone(), coordinator: coordinator.clone(), update: update_host.filter(|host| host.is_host) });
+    let serving_now = Arc::new(Serving {
+        cfg: cfg.clone(),
+        coordinator: coordinator.clone(),
+        update: update_host.filter(|host| host.is_host),
+        diagnostics: diagnostics::Server {
+            coordinator: coordinator.clone(),
+            sockets: sockets.clone(),
+            store: cfg.persist_sessions.then(|| store_file.clone()),
+        },
+    });
+    // Measures only in Developer mode, and only once the tray says that
+    // this process serves.
+    let measure_task = tokio::spawn({
+        let (tray, serving_now) = (resident.tray.clone(), serving_now.clone());
+        async move { tray.keep_measured(Some(&serving_now.diagnostics)).await }
+    });
     let tray_task = tokio::spawn({
         let (tray, serving_now, ready, trial_state) = (resident.tray.clone(), serving_now.clone(), state.ready.clone(), trial_state.clone());
         let pending = pending.clone();
@@ -1067,6 +1085,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if matches!(stop, Stop::Asked(Ok(()))) { comparison::quit(); }
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
+    measure_task.abort();
 
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a

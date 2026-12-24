@@ -1114,7 +1114,11 @@ menu's code. They differ in where the icon lives:
 - **Developer mode** is `update_channel = "rc"` in the config file: that
   one line comes or goes, the rest of the file stays byte for byte
   (`config::set_update_channel`), and the running update host asks the
-  new channel from then on.
+  new channel from then on. While it is on, the submenu *Developer* is in
+  the menu; its first five items say what the product measures about
+  itself (`src/diagnostics.rs`; FR-25, Issue #223): uptime, sessions, the
+  size of the store, memory, connected clients — again every five
+  seconds, and not at all while it is off.
 - **A candidate on trial has no tray** and looks for no update (FR-11;
   BT-002 FR-18): its icon comes up when it is committed and serves — the
   predecessor's goes when that process ends, a moment before or after.
