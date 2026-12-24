@@ -176,12 +176,7 @@ impl Machine {
 
     /// Who answers on the configured port.
     fn who(&self) -> Who {
-        match self.answerer() {
-            Answerer::Nobody => Who::Nobody,
-            Answerer::Product { pid, version } if version == crate::update::build::version() => Who::Rust(pid),
-            Answerer::Product { pid, .. } => Who::Other(Some(pid)),
-            Answerer::Stranger => Who::Other(None),
-        }
+        Who::of(&self.answerer())
     }
 
     /// Only for refusing a switch. If the version does not report a pid,
@@ -274,6 +269,17 @@ enum Who {
     Rust(u32),
     /// Something else (usually Node), and its pid if it gave one.
     Other(Option<u32>),
+}
+
+impl Who {
+    fn of(answered: &Answerer) -> Who {
+        match answered {
+            Answerer::Nobody => Who::Nobody,
+            Answerer::Product { pid, version } if version == crate::update::build::version() => Who::Rust(*pid),
+            Answerer::Product { pid, .. } => Who::Other(Some(*pid)),
+            Answerer::Stranger => Who::Other(None),
+        }
+    }
 }
 
 fn say(line: impl std::fmt::Display) {
@@ -467,7 +473,7 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
             return Err(why);
         }
         if found.node_registered() {
-            if let Some(why) = unregistered_product_serves(machine, &options.dir) {
+            if let Some(why) = unregistered_product_serves(&machine.answerer(), &options.dir) {
                 return Err(why);
             }
             return Err(format!(
@@ -549,11 +555,11 @@ fn product_not_moved(found: &Found) -> Option<String> {
 /// The Node version is registered, and what serves is the Rust product from
 /// outside this install: neither way — a first install, the switch — ends
 /// that process, and each would send to the other.
-fn unregistered_product_serves(machine: &Machine, dir: &Path) -> Option<String> {
-    match machine.serving(dir) {
-        Serving::Elsewhere { pid, version, image: Some(image), .. } if install::is_product_file(&image) => Some(loose::quit_it_first(&version, pid, &image)),
-        _ => None,
-    }
+fn unregistered_product_serves(answered: &Answerer, dir: &Path) -> Option<String> {
+    let Answerer::Product { pid, version } = answered else { return None };
+    // (This process is the product too, and serves nothing.)
+    let image = process::image_path(*pid).filter(|_| *pid != std::process::id())?;
+    (install::is_product_file(&image) && upgrade::slot_of(&image, dir).is_none()).then(|| loose::quit_it_first(version, *pid, &image))
 }
 
 // ---- an install of another version, brought up (FR-19 – FR-26) ----
@@ -1012,11 +1018,6 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
     if let Some(file) = &found.loose {
         return Err(loose::is_not_the_node_version(file));
     }
-    if found.elsewhere.is_none() {
-        if let Some(why) = unregistered_product_serves(machine, &options.dir) {
-            return Err(why);
-        }
-    }
     if let Some(version) = node::without_command_line(&node.tree) {
         return Err(node::no_command_line(&node.tree, &version, &found.node));
     }
@@ -1029,7 +1030,14 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine) -> Result<Ini
     if !status.config_present || status.port != loaded.cfg.port {
         return Err(format!("the Node version does not use the config {} (it says port {}). {nothing}", machine.config_file.display(), status.port));
     }
-    let who = machine.who();
+    // One look at the port: what is decided below is decided about one answer.
+    let answered = machine.answerer();
+    if found.elsewhere.is_none() {
+        if let Some(why) = unregistered_product_serves(&answered, &options.dir) {
+            return Err(why);
+        }
+    }
+    let who = Who::of(&answered);
     let node_running = match (status.server, who) {
         (Server::Running, Who::Other(_)) => true,
         (Server::Stopped, Who::Nobody) => false,

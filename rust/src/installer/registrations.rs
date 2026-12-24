@@ -94,8 +94,9 @@ pub fn loose_registered(command: &str) -> Option<std::path::PathBuf> {
 
 /// The product's file that a registered command starts, whatever else the
 /// command says and whatever the file is called (a release's has its version
-/// in the name) and wherever it is; read, not started, as above. (The line does not say where a path with a space in it ends: the file that is
-/// there says it.)
+/// in the name) and wherever it is; read, not started, as above. (The line
+/// does not say where a path with a space in it ends: the file that is there
+/// says it.)
 pub fn product_started(command: &str) -> Option<std::path::PathBuf> {
     let command = command.trim();
     let is_product = |path: &Path| path.is_absolute() && crate::install::is_product_file(path);
