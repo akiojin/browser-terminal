@@ -318,9 +318,11 @@ impl PtyBackend for Backend {
     fn retake(&self) {
         // Where nothing was given up, the holders still take what this host
         // has open, and only that.
-        let left = self.has_left();
+        if !self.has_left() {
+            return;
+        }
         handoff::retake(&self.writer);
-        if let Some(host) = self.host.get().filter(|_| left) {
+        if let Some(host) = self.host.get() {
             host.turn.fetch_add(1, Ordering::Release);
         }
     }
@@ -638,18 +640,21 @@ impl Kept {
                 let state = self.seat.state.lock().unwrap();
                 let waits = |state: &mut State| state.begun.is_none();
                 drop(self.seat.changed.wait_while(state, waits).unwrap());
-                self.seat.host.controller()?.typing(&self.seat.id)?
+                let host = &self.seat.host;
+                let opened = host.controller().and_then(|c| c.typing(&self.seat.id));
+                opened.map_err(|e| self.lost(e))?
             }
         };
-        if let Err(e) = act(&mut typing) {
-            if self.seat.runs() && !self.seat.released() {
-                let id = &self.seat.id;
-                crate::log_warn!("terminal {id}: what was typed may not have arrived: {e}");
-            }
-            return Err(e);
-        }
+        act(&mut typing).map_err(|e| self.lost(e))?;
         self.typing = Some((turn, typing));
         Ok(())
+    }
+    fn lost(&self, e: io::Error) -> io::Error {
+        if self.seat.runs() && !self.seat.released() {
+            let id = &self.seat.id;
+            crate::log_warn!("terminal {id}: what was typed may not have arrived: {e}");
+        }
+        e
     }
 }
 impl Pty for Kept {

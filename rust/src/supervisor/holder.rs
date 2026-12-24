@@ -417,12 +417,7 @@ impl<'a> Controller<'a> {
             host: ProcessId::current(),
             nonce: self.epoch.to_string(),
         };
-        // Written through to the disk, so not again for every key.
-        let current = load::<Generation>(&dir.join("generation")).ok();
-        if current.as_ref() != Some(&generation) {
-            require(!matches!(action, Action::Detach), "not the current owner")?;
-            save(&dir.join("generation"), &generation)?;
-        }
+        note_owner(dir, &generation, !matches!(action, Action::Detach))?;
         let req = Request {
             generation,
             holder,
@@ -435,6 +430,25 @@ impl<'a> Controller<'a> {
         send(&mut link, &req)?;
         Ok((link, holder))
     }
+}
+/// This host is the seat's writer from here on, if it `may`. Written through
+/// to the disk, so not again for every key.
+fn note_owner(dir: &Path, generation: &Generation, may: bool) -> io::Result<()> {
+    // What is typed and what is printed go their own ways. After a handover
+    // that did not happen both come here at once, and would take the file
+    // from each other before it has its name.
+    static WRITES: Mutex<()> = Mutex::new(());
+    let path = dir.join("generation");
+    let noted = || load::<Generation>(&path).is_ok_and(|noted| noted == *generation);
+    if noted() {
+        return Ok(());
+    }
+    let _one = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    if noted() {
+        return Ok(());
+    }
+    require(may, "not the current owner")?;
+    save(&path, generation)
 }
 fn payload(link: &mut impl Read, len: u32, most: usize) -> io::Result<Vec<u8>> {
     let len = len as usize;
@@ -799,6 +813,28 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_notes_itself_from_several_threads_at_once() {
+        let dir = env::temp_dir().join(format!("bt-owner-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for round in 0..100 {
+            let writer = Generation { host: ProcessId::current(), nonce: round.to_string() };
+            assert!(note_owner(&dir, &writer, false).is_err());
+            let start = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        note_owner(&dir, &writer, true).unwrap();
+                    });
+                }
+            });
+            note_owner(&dir, &writer, false).unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_stream_ends_with_the_writer_it_belongs_to_however_many_follow() {
