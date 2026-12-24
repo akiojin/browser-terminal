@@ -2,19 +2,28 @@
 //! BT-003 FR-90). Files and decisions only: no transport, no process is
 //! ended here.
 //!
-//! `pty-supervisor/quit/` holds:
+//! Every request has a directory of its own, `pty-supervisor/quit/<id>/`:
 //!
 //! | File | Written by | Says |
 //! |---|---|---|
-//! | `request` | the writer, first | which starts of which seats are to end. **Its appearance is the acceptance.** |
-//! | `saved` | the writer | the final save has been dealt with, and how |
+//! | `request` | the writer, first | which starts of which seats are to end. **Its appearance is the acceptance.** It never changes |
+//! | `saved` | the writer that asked | the final save has been dealt with, and how |
 //! | `<birth>` | that seat's holder, last | the seat is reclaimed, or what could not be |
-//! | `left` | the writer, before it exits | what it could not confirm in its time |
+//! | `<birth>.gone` | any later writer | it saw for itself that all of the seat is gone |
+//! | `left` | the writer that asked, before it exits | what it could not confirm in its time |
 //!
-//! The request goes first when all of it is confirmed: from then on
-//! nothing is asked of anybody, and what a crash leaves behind is litter.
-//! As long as `quit/` is there, so is `pty-supervisor/`, and a restore is
-//! deferred (BT-001 FR-17).
+//! Seats that were started while an older request was still open are asked
+//! for by a request of their own; the older one stays as it is.
+//!
+//! A request goes when all of it is confirmed, and its `request` file goes
+//! first: from then on nothing is asked of anybody, and what a crash
+//! leaves behind is litter. As long as `quit/` is there, so is
+//! `pty-supervisor/`, and a restore is deferred (BT-001 FR-17).
+//!
+//! **The format outlives a version.** A holder reads what a newer host
+//! wrote: `request` and `saved` may gain fields that an old holder can do
+//! without, and nothing else about them may change for as long as a holder
+//! that reads version 1 can be alive.
 use crate::update::{journal::write_atomically, process::ProcessId};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{
@@ -30,6 +39,7 @@ const DIR: &str = "quit";
 const REQUEST: &str = "request";
 const SAVED: &str = "saved";
 const LEFT: &str = "left";
+const GONE: &str = ".gone";
 const VERSION: u32 = 1;
 /// Larger than a request for thousands of seats.
 const MAX_FILE: u64 = 1024 * 1024;
@@ -42,6 +52,9 @@ pub const RECLAIM_WAIT: Duration = Duration::from_secs(15);
 /// than a slow save, because the writer's own end is noticed at once and
 /// this is only for one that hangs.
 pub const SAVE_GRACE: Duration = Duration::from_secs(60);
+/// The most that one round of a wait counts for. Some systems' clocks go
+/// on while the machine sleeps: nobody has had that time.
+const ROUND: Duration = Duration::from_secs(2);
 
 /// (The `uuid` crate's own serde support is a feature of the lab only.)
 mod text {
@@ -54,27 +67,31 @@ mod text {
     }
 }
 
-/// One start of one seat. The same seat started again is not it.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One start of one seat, and the process that holds it. The same seat
+/// started again is not it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Target {
     pub seat: String,
     #[serde(with = "text")]
     pub birth: Uuid,
+    pub holder: ProcessId,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Request {
     version: u32,
-    /// Tells this shutdown from any other: every other file names it.
     #[serde(with = "text")]
     pub id: Uuid,
     /// The writer's generation in this area, and its process.
     #[serde(with = "text")]
     pub epoch: Uuid,
     pub writer: ProcessId,
-    pub targets: BTreeSet<Target>,
+    pub targets: Vec<Target>,
+}
+impl Request {
+    fn target(&self, birth: Uuid) -> Option<&Target> {
+        self.targets.iter().find(|t| t.birth == birth)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -108,79 +125,89 @@ pub enum Outcome {
     Unconfirmed(String),
 }
 
+/// A holder's last word on its seat.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Reclaim {
-    pub target: Target,
-    pub holder: ProcessId,
     pub reason: Reason,
     pub outcome: Outcome,
     /// Output that no writer had confirmed as saved, given up with the seat.
     pub unsaved_bytes: u64,
 }
 
-/// Every file but the request: void unless it is about the request that is there.
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct About<T> {
-    #[serde(with = "text")]
-    request: Uuid,
-    what: T,
+/// A writer's word on a seat whose holder left none, or an open one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    pub by: ProcessId,
+    /// How it saw that the shell and its descendants are gone, for the record.
+    pub evidence: String,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Accepted {
-    New(Request),
-    /// Asked before, by this writer or one before it. That one stands.
-    Already(Request),
-    /// Nothing is held: there is nothing to ask of anybody.
-    NothingHeld,
-}
-
-/// What a holder does about the request it sees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// Its start is not in the request.
-    NotMine,
-    Wait,
-    Reclaim(Reason),
+/// What a file says. That it could not be read just now is not that it is
+/// not there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Word<T> {
+    None,
+    Unreadable,
+    Is(T),
 }
 
 /// The state of one target, for the user and for the next start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Seat {
     Reclaimed(Reclaim),
+    /// Confirmed by a writer, not by its holder.
+    Gone(Gone),
     /// The holder says it is done, and its process is still there.
     Ending(Reclaim),
     /// The holder could not confirm it.
     Failed(Reclaim),
-    /// No word of it.
+    /// No word of it, and its holder is (still) there.
     Silent,
+    /// No word of it, and its holder is gone. Its shell may not be.
+    Lost,
+    Unreadable,
+}
+impl Seat {
+    pub fn confirmed(&self) -> bool {
+        matches!(self, Seat::Reclaimed(_) | Seat::Gone(_))
+    }
 }
 
+/// All that is known about one request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Standing {
     pub request: Request,
     /// `None`: the writer never got that far.
-    pub saved: Option<Save>,
+    pub saved: Word<Save>,
     pub seats: Vec<(Target, Seat)>,
-    /// What the writer could not confirm before it exited, if it said so.
-    pub left: Option<BTreeSet<Target>>,
+    /// The starts (`birth`) the writer could not confirm before it exited,
+    /// if it said so.
+    pub left: Word<BTreeSet<String>>,
+}
+impl Standing {
+    pub fn open(&self) -> Vec<Target> {
+        self.seats.iter().filter(|(_, seat)| !seat.confirmed()).map(|(target, _)| target.clone()).collect()
+    }
 }
 
-impl Standing {
-    pub fn open(&self) -> BTreeSet<Target> {
-        let open = |seat: &Seat| !matches!(seat, Seat::Reclaimed(_));
-        self.seats.iter().filter(|(_, seat)| open(seat)).map(|(target, _)| target.clone()).collect()
-    }
+/// The requests of an area. A caller that restores or cleans up must heed
+/// `unreadable`: something is asked there that nobody can tell.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Requests {
+    pub readable: Vec<Request>,
+    pub unreadable: Vec<Uuid>,
 }
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("unverified shutdown record: {what}"))
 }
 
-fn dir(area: &Path) -> PathBuf {
+fn quit(area: &Path) -> PathBuf {
     area.join(super::STATE).join(DIR)
+}
+
+fn dir(area: &Path, id: Uuid) -> PathBuf {
+    quit(area).join(id.to_string())
 }
 
 /// `None` only when the file is positively not there.
@@ -202,229 +229,315 @@ fn load<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
     serde_json::from_slice(&bytes).map(Some).map_err(|_| invalid("not readable"))
 }
 
+fn word<T: DeserializeOwned>(path: &Path) -> Word<T> {
+    match load(path) {
+        Ok(None) => Word::None,
+        Ok(Some(what)) => Word::Is(what),
+        Err(_) => Word::Unreadable,
+    }
+}
+
 fn save(path: &Path, value: &impl Serialize) -> io::Result<()> {
     write_atomically(path, &serde_json::to_vec(value)?)
 }
 
-/// A file about `request`; one about another request is as good as none.
-fn about<T: DeserializeOwned>(path: &Path, request: &Request) -> io::Result<Option<T>> {
-    Ok(load::<About<T>>(path)?.filter(|a| a.request == request.id).map(|a| a.what))
-}
-
-fn tell<T: Serialize>(area: &Path, name: &str, request: &Request, what: T) -> io::Result<()> {
-    // Never bring back a directory that was cleared, and never answer a
-    // request that is not the one there.
-    if read(area)?.as_ref() != Some(request) {
+/// Never brings back a request that was cleared.
+fn tell(area: &Path, name: &str, request: &Request, what: &impl Serialize) -> io::Result<()> {
+    if load(&dir(area, request.id).join(REQUEST))?.as_ref() != Some(request) {
         return Err(invalid("the request is not there any more"));
     }
-    save(&dir(area).join(name), &About { request: request.id, what })
+    save(&dir(area, request.id).join(name), what)
 }
 
-/// The request that is there. `Err`: something is, and it cannot be
-/// relied on. The caller must neither end a seat for it nor go on as if
-/// nothing had been asked.
-pub fn read(area: &Path) -> io::Result<Option<Request>> {
-    match fs::symlink_metadata(dir(area)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-        Ok(m) if !m.is_dir() => return Err(invalid("not a directory")),
-        Ok(_) => {}
+fn directory(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(m) if m.is_dir() => Ok(true),
+        Ok(_) => Err(invalid("not a directory")),
     }
-    let Some(request) = load::<Request>(&dir(area).join(REQUEST))? else { return Ok(None) };
-    if request.version != VERSION || request.targets.is_empty() {
-        return Err(invalid("another version"));
+}
+
+/// The directories of requests, with or without one in them. Anything else
+/// in `quit/` is not this module's, and is left alone.
+fn ids(area: &Path) -> io::Result<Vec<Uuid>> {
+    let mut ids = Vec::new();
+    if directory(&quit(area))? {
+        for entry in fs::read_dir(quit(area))? {
+            let entry = entry?;
+            let id = entry.file_name().to_str().and_then(|name| Uuid::try_parse(name).ok());
+            // (By the name it was given, and no other spelling of it.)
+            ids.extend(id.filter(|id| entry.file_name() == id.to_string().as_str()));
+        }
     }
-    Ok(Some(request))
+    ids.sort();
+    Ok(ids)
+}
+
+/// Every request that is there.
+pub fn requests(area: &Path) -> io::Result<Requests> {
+    let mut found = Requests::default();
+    for id in ids(area)? {
+        let there = directory(&dir(area, id)).and_then(|_| load::<Request>(&dir(area, id).join(REQUEST)));
+        match there {
+            Ok(None) => {}
+            Ok(Some(r)) if r.version == VERSION && r.id == id && !r.targets.is_empty() => found.readable.push(r),
+            _ => found.unreadable.push(id),
+        }
+    }
+    Ok(found)
 }
 
 /// FR-21 step 1. The caller owns the data writer and has stopped creating
 /// and taking over seats: `targets` is everything that is held. The final
-/// save is no condition. On `Err` nothing was accepted: the caller says so
-/// and ends the seats directly.
-pub fn accept(area: &Path, epoch: Uuid, targets: BTreeSet<Target>) -> io::Result<Accepted> {
-    if let Some(request) = read(area)? {
-        return Ok(Accepted::Already(request));
-    }
+/// save is no condition. Returned: every request that covers a target, the
+/// caller's new one (its `writer` is this process) included. There is none
+/// for what an earlier one asks for, so asking twice changes nothing; no
+/// target, no request. On `Err` nothing new was accepted: the caller says
+/// so and ends the seats directly.
+pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<Request>> {
     if targets.is_empty() {
-        return Ok(Accepted::NothingHeld);
+        return Ok(Vec::new());
     }
-    let state = area.join(super::STATE);
-    if !fs::symlink_metadata(&state)?.is_dir() {
-        return Err(invalid("not a directory"));
+    let writer = ProcessId::current();
+    if writer.created == 0 || targets.iter().any(|t| t.holder.created == 0) {
+        // It would read as a process that is gone.
+        return Err(invalid("a process without a time of its start"));
     }
-    sweep(area)?;
-    let quit = dir(area);
-    fs::create_dir(&quit)?;
+    if !directory(&area.join(super::STATE))? {
+        return Err(invalid("no state of any holder"));
+    }
+    let mut asked: Vec<_> = requests(area)?.readable;
+    asked.retain(|r| r.targets.iter().any(|t| targets.contains(t)));
+    let new: Vec<_> = targets.into_iter().filter(|t| !asked.iter().any(|r| r.targets.contains(t))).collect();
+    if new.is_empty() {
+        return Ok(asked);
+    }
+    let request = Request { version: VERSION, id: Uuid::new_v4(), epoch, writer, targets: new };
+    let own = dir(area, request.id);
+    if !directory(&quit(area))? {
+        private(&quit(area))?;
+    }
+    private(&own)?;
+    if let Err(e) = save(&own.join(REQUEST), &request) {
+        let _ = fs::remove_dir(&own);
+        return Err(e);
+    }
+    asked.push(request);
+    Ok(asked)
+}
+
+fn private(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&quit, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        File::open(path.parent().ok_or_else(|| invalid("no directory"))?)?.sync_all()?;
     }
-    let request = Request { version: VERSION, id: Uuid::new_v4(), epoch, writer: ProcessId::current(), targets };
-    if let Err(e) = save(&quit.join(REQUEST), &request) {
-        // The rename may have happened and only its flush failed: then the
-        // holders see a request, and it was accepted.
-        return match read(area) {
-            Ok(Some(there)) if there == request => Ok(Accepted::New(request)),
-            _ => {
-                let _ = sweep(area);
-                Err(e)
-            }
-        };
-    }
-    Ok(Accepted::New(request))
+    Ok(())
 }
 
-/// FR-21 step 2: the writer has dealt with the final save. It is said also
-/// when the save failed: the seats do not live on for it.
+/// FR-21 step 2: the writer that asked has dealt with the final save. It is
+/// said also when the save failed: the seats do not live on for it. On
+/// `Err` they go on when this process ends: there is nothing to wait for.
 pub fn saved(area: &Path, request: &Request, how: Save) -> io::Result<()> {
-    tell(area, SAVED, request, how)
+    own(request)?;
+    tell(area, SAVED, request, &how)
 }
 
-/// What the holder of `me` does. `seen_for`: since it first saw this
-/// request, on a clock that a sleep of the machine does not matter to.
-pub fn decide(request: &Request, me: &Target, saved: Option<Save>, writer_alive: bool, seen_for: Duration) -> Decision {
-    if !request.targets.contains(me) {
-        Decision::NotMine
-    } else if saved.is_some() {
-        Decision::Reclaim(Reason::Saved)
-    } else if !writer_alive {
-        Decision::Reclaim(Reason::WriterGone)
-    } else if seen_for >= SAVE_GRACE {
-        Decision::Reclaim(Reason::GraceOver)
-    } else {
-        Decision::Wait
+/// (What an earlier writer said, or did not get to say, stays so.)
+fn own(request: &Request) -> io::Result<()> {
+    if request.writer == ProcessId::current() { Ok(()) } else { Err(invalid("another writer's request")) }
+}
+
+/// Adds up the time that was really there to be used.
+#[derive(Default)]
+struct Waited {
+    total: Duration,
+    last: Option<Instant>,
+}
+impl Waited {
+    fn at(&mut self, now: Instant) -> Duration {
+        if let Some(last) = self.last.replace(now) {
+            self.total += now.saturating_duration_since(last).min(ROUND);
+        }
+        self.total
     }
 }
 
-/// One holder's watch for the request. Polled for as long as the holder
-/// lives, with or without a writer.
+/// One holder's watch for a request about its start. Polled for as long as
+/// the holder lives, with or without a writer, about once a second.
 pub struct Watch {
     area: PathBuf,
-    me: Target,
-    seen: Option<(Uuid, Instant)>,
+    birth: Uuid,
+    seen: Option<(Uuid, Waited)>,
 }
 
 impl Watch {
-    pub fn new(area: &Path, me: Target) -> Self {
-        Self { area: area.to_owned(), me, seen: None }
+    pub fn new(area: &Path, birth: Uuid) -> Self {
+        Self { area: area.to_owned(), birth, seen: None }
     }
 
-    /// `Err`: cannot be told now. Ask again; nothing ends for it.
+    /// `Some`: the seat is to be reclaimed now, for that reason. `Err`:
+    /// cannot be told now. Ask again; nothing ends for it.
     pub fn poll(&mut self) -> io::Result<Option<(Request, Reason)>> {
         self.poll_at(Instant::now())
     }
 
     fn poll_at(&mut self, now: Instant) -> io::Result<Option<(Request, Reason)>> {
-        let Some(request) = read(&self.area)? else {
-            self.seen = None;
+        let found = requests(&self.area)?;
+        let Some(request) = found.readable.into_iter().find(|r| r.target(self.birth).is_some()) else {
+            if found.unreadable.is_empty() {
+                self.seen = None;
+                return Ok(None);
+            }
+            return Err(invalid("a request that cannot be read"));
+        };
+        if self.seen.as_ref().is_none_or(|(id, _)| *id != request.id) {
+            self.seen = Some((request.id, Waited::default()));
+        }
+        let waited = self.seen.as_mut().map(|(_, w)| w.at(now)).unwrap_or_default();
+        // A word on the save that cannot be read does not keep the seat
+        // alive: the end of the writer or of the grace does as well.
+        let reason = if let Word::Is(_) = word::<Save>(&dir(&self.area, request.id).join(SAVED)) {
+            Reason::Saved
+        } else if !request.writer.is_running() {
+            Reason::WriterGone
+        } else if waited >= SAVE_GRACE {
+            Reason::GraceOver
+        } else {
             return Ok(None);
         };
-        let since = match self.seen {
-            Some((id, since)) if id == request.id => since,
-            _ => now,
-        };
-        self.seen = Some((request.id, since));
-        // An outcome of the save that cannot be read does not keep the seat
-        // alive: the end of the writer or of the grace does as well.
-        let saved = about(&dir(&self.area).join(SAVED), &request).unwrap_or(None);
-        let alive = request.writer.is_running();
-        Ok(match decide(&request, &self.me, saved, alive, now.saturating_duration_since(since)) {
-            Decision::Reclaim(reason) => Some((request, reason)),
-            Decision::NotMine | Decision::Wait => None,
-        })
+        Ok(Some((request, reason)))
     }
 }
 
 /// The holder's last word on its seat, before it exits.
-pub fn reclaimed(area: &Path, request: &Request, reclaim: &Reclaim) -> io::Result<()> {
-    if !request.targets.contains(&reclaim.target) {
-        return Err(invalid("not asked for"));
+pub fn reclaimed(area: &Path, request: &Request, birth: Uuid, reclaim: &Reclaim) -> io::Result<()> {
+    request.target(birth).ok_or_else(|| invalid("not asked for"))?;
+    tell(area, &birth.to_string(), request, reclaim)
+}
+
+/// The data writer has seen for itself that the shell and all descendants
+/// of this start are gone (BT-003 FR-86), where the holder could not say so
+/// any more: it was ended with the system, or its disk was full. That the
+/// holder is gone is checked here.
+pub fn gone(area: &Path, request: &Request, birth: Uuid, evidence: &str) -> io::Result<()> {
+    let target = request.target(birth).ok_or_else(|| invalid("not asked for"))?;
+    if target.holder.is_running() {
+        return Err(invalid("its holder is running"));
     }
-    tell(area, &reclaim.target.birth.to_string(), request, reclaim)
+    let what = Gone { by: ProcessId::current(), evidence: evidence.to_owned() };
+    tell(area, &format!("{birth}{GONE}"), request, &what)
 }
 
-/// Everything there is to know about the request that is there.
-pub fn standing(area: &Path) -> io::Result<Option<Standing>> {
-    let Some(request) = read(area)? else { return Ok(None) };
-    let quit = dir(area);
-    let seats = request
-        .targets
-        .iter()
-        .map(|target| {
-            let said = about::<Reclaim>(&quit.join(target.birth.to_string()), &request)?;
-            let seat = match said {
-                None => Seat::Silent,
-                Some(r) if &r.target != target => return Err(invalid("about another seat")),
-                Some(r) if r.outcome != Outcome::Reclaimed => Seat::Failed(r),
-                Some(r) if r.holder.is_running() => Seat::Ending(r),
-                Some(r) => Seat::Reclaimed(r),
-            };
-            Ok((target.clone(), seat))
-        })
-        .collect::<io::Result<_>>()?;
-    Ok(Some(Standing { saved: about(&quit.join(SAVED), &request)?, left: about(&quit.join(LEFT), &request)?, seats, request }))
-}
-
-/// FR-21 steps 3 and 4: wait for every seat, at most `limit`, and record
-/// what could not be confirmed by then. The seats go on ending without the
-/// writer. Empty: all of it is confirmed.
-pub fn wait(area: &Path, request: &Request, limit: Duration) -> io::Result<BTreeSet<Target>> {
-    let deadline = Instant::now() + limit;
-    loop {
-        let open = match standing(area)? {
-            Some(standing) if standing.request == *request => standing.open(),
-            _ => return Err(invalid("the request is not there any more")),
-        };
-        let now = Instant::now();
-        if open.is_empty() || now >= deadline {
-            tell(area, LEFT, request, &open)?;
-            return Ok(open);
+/// Everything there is to know about a request. What cannot be read is said
+/// to be so and hides nothing else.
+pub fn standing(area: &Path, request: &Request) -> Standing {
+    let at = dir(area, request.id);
+    let seat = |target: &Target| {
+        let running = target.holder.is_running();
+        let birth = target.birth;
+        match (word::<Gone>(&at.join(format!("{birth}{GONE}"))), word::<Reclaim>(&at.join(birth.to_string()))) {
+            (_, Word::Is(r)) if r.outcome == Outcome::Reclaimed && !running => Seat::Reclaimed(r),
+            (Word::Is(g), _) if !running => Seat::Gone(g),
+            (_, Word::Is(r)) if r.outcome == Outcome::Reclaimed => Seat::Ending(r),
+            (_, Word::Is(r)) => Seat::Failed(r),
+            (Word::Unreadable, _) | (_, Word::Unreadable) => Seat::Unreadable,
+            _ if running => Seat::Silent,
+            _ => Seat::Lost,
         }
-        std::thread::sleep(Duration::from_millis(50).min(deadline - now));
+    };
+    Standing {
+        saved: word(&at.join(SAVED)),
+        seats: request.targets.iter().map(|t| (t.clone(), seat(t))).collect(),
+        left: word(&at.join(LEFT)),
+        request: request.clone(),
     }
 }
 
-/// Take the request away, if every seat of it is confirmed. `false`: not
-/// yet; it stays, and so does the hold on the restore. Only for the data
-/// writer, after what [`standing`] says has been shown or logged.
-pub fn clear(area: &Path) -> io::Result<bool> {
-    let Some(standing) = standing(area)? else {
-        sweep(area)?;
-        return Ok(true);
-    };
-    if !standing.open().is_empty() {
+/// FR-21 steps 3 and 4: wait for every seat of these requests, at most
+/// `limit`, and record in this writer's own what could not be confirmed by
+/// then. The seats go on ending without the writer. Returned: how each
+/// stands, whatever happened to the record, and what became of that.
+pub fn wait(area: &Path, requests: &[Request], limit: Duration) -> (Vec<Standing>, io::Result<()>) {
+    let mut waited = Waited::default();
+    loop {
+        let now: Vec<_> = requests.iter().map(|r| standing(area, r)).collect();
+        if waited.at(Instant::now()) < limit && now.iter().any(|s| !s.open().is_empty()) {
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        let mut recorded = Ok(());
+        for s in now.iter().filter(|s| own(&s.request).is_ok()) {
+            let open: BTreeSet<_> = s.open().iter().map(|t| t.birth.to_string()).collect();
+            recorded = recorded.and(tell(area, LEFT, &s.request, &open));
+        }
+        return (now, recorded);
+    }
+}
+
+/// Take a request away, if every seat of it is confirmed. `false`: not yet;
+/// it stays, and so does the hold on the restore. Only for the data writer,
+/// after what [`standing`] says has been shown or logged.
+pub fn clear(area: &Path, request: &Request) -> io::Result<bool> {
+    if !standing(area, request).open().is_empty() {
         return Ok(false);
     }
-    fs::remove_file(dir(area).join(REQUEST))?;
+    remove(&dir(area, request.id).join(REQUEST), fs::remove_file)?;
     sweep(area)?;
     Ok(true)
 }
 
-/// What is left of a shutdown without its request: one that never was
-/// accepted, or one that is over. Never touches a directory in which there
-/// is a request, or anything this module does not know.
-fn sweep(area: &Path) -> io::Result<()> {
-    let quit = dir(area);
-    if !quit.try_exists()? {
-        return Ok(());
-    }
-    if read(area)?.is_some() || !fs::symlink_metadata(&quit)?.is_dir() {
-        return Err(invalid("a request is there"));
-    }
-    for entry in fs::read_dir(&quit)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or_else(|| invalid("an unknown file"))?;
-        // (`write_atomically` leaves `<name>.tmp.<pid>` when it is cut off.)
-        let base = name.split(".tmp.").next().unwrap_or(name);
-        let known = [REQUEST, SAVED, LEFT].contains(&base) || Uuid::try_parse(base).is_ok();
-        if !known || !entry.file_type()?.is_file() {
-            return Err(invalid("an unknown file"));
+/// What is left of shutdowns without their request: one that was never
+/// accepted, or one that is over. Then `quit/` itself, and the state, if
+/// nothing else is in them. Only for the data writer, and not while it
+/// creates seats. Never touches a request, or what this module does not know.
+pub fn sweep(area: &Path) -> io::Result<()> {
+    for id in ids(area)? {
+        let own = dir(area, id);
+        if !directory(&own)? || fs::symlink_metadata(own.join(REQUEST)).is_ok() {
+            continue;
         }
-        fs::remove_file(entry.path())?;
+        for entry in fs::read_dir(&own)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let name = name.to_str().unwrap_or_default();
+            // (`write_atomically` leaves `<name>.tmp.<pid>` when it is cut off.)
+            let base = name.split(".tmp.").next().unwrap_or_default();
+            let birth = base.strip_suffix(GONE).unwrap_or(base);
+            let known = [REQUEST, SAVED, LEFT].contains(&base) || Uuid::try_parse(birth).is_ok();
+            if known && entry.file_type()?.is_file() {
+                remove(&entry.path(), fs::remove_file)?;
+            }
+        }
+        remove_if_empty(&own)?;
     }
-    fs::remove_dir(&quit)
+    remove_if_empty(&quit(area))?;
+    remove_if_empty(&area.join(super::STATE))
+}
+
+fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    if directory(dir)? && fs::read_dir(dir)?.next().is_none() {
+        remove(dir, fs::remove_dir)?;
+    }
+    Ok(())
+}
+
+/// Windows refuses for as long as somebody has the file open: a holder that
+/// is looking for its request, a virus scanner.
+fn remove(path: &Path, how: fn(PathBuf) -> io::Result<()>) -> io::Result<()> {
+    let mut tries = if cfg!(windows) { 80 } else { 1 };
+    loop {
+        tries -= 1;
+        match how(path.to_owned()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if tries > 0 => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("removing {}: {e}", path.display()))),
+            Ok(()) => return Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
