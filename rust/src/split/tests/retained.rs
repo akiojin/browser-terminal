@@ -213,6 +213,26 @@ impl Host {
         self
     }
 
+    /// All that is read of the history, its earlier pieces too, is what was
+    /// put out there.
+    fn true_to_the_stream(&self) -> bool {
+        let history = crate::split::history_dir(&self.dir.store());
+        let mut right = true;
+        read_whole(
+            Some(&history),
+            ID,
+            (self.stream.len() as u64, b""),
+            |part| {
+                if let Whole::Bytes(at, b) = part {
+                    right &= self.stream[at as usize..].starts_with(b);
+                }
+                right
+            },
+        )
+        .unwrap();
+        right
+    }
+
     fn whole(&self) -> (Vec<u8>, u64) {
         let (mut bytes, mut gap) = (Vec::new(), 0);
         let history = crate::split::history_dir(&self.dir.store());
@@ -393,10 +413,18 @@ fn a_history_cut_for_want_of_space_leaves_a_pair_that_verifies_at_every_step() {
 fn a_history_that_cannot_have_two_names_keeps_its_own() {
     fault::linkless(true);
     let (mut host, _) = short(1_000);
+    let marks = host.dir.history("open-seat-7.marks");
+    fs::write(&marks, b"").unwrap();
     host.saved();
     let file = host.dir.history("open-seat-7.log");
     let len = fs::metadata(file).unwrap().len();
     assert_eq!(len, 16 + host.stream.len() as u64);
+    // (Nor is there word of a piece, or its marks.)
+    assert!(marks.exists());
+    let index = fs::read(index_path(&host.dir.store())).unwrap();
+    let index: Value = serde_json::from_slice(&index).unwrap();
+    assert_eq!(index["sessions"][1]["id"], ID);
+    assert_eq!(index["sessions"][1]["history"]["earlier"], Value::Null);
     at_every_step(|| short(1_000), true);
     fault::linkless(false);
 }
@@ -718,8 +746,14 @@ fn bytes_whose_flush_failed_are_written_again_before_there_is_a_receipt() {
 /// A host died with an append done and not flushed, and not all of it came
 /// to the disk.
 fn unfinished() -> Host {
+    unfinished_at(100_000)
+}
+
+fn unfinished_at(confirmed: usize) -> Host {
     let crash = |step| {
-        let mut host = saved_once();
+        let mut host = Host::new();
+        host.put_out(confirmed);
+        host.saved();
         host.put_out(200_000);
         let done = fault::at(step, Stop::Crash, || host.save()).0;
         (done.is_none() && host.restored().unwrap().behind == 200_000).then_some(host)
@@ -772,6 +806,47 @@ fn the_marks_of_what_is_taken_off_go_with_it() {
     let history = crate::split::history_dir(&host.dir.store());
     let sizes = crate::split::read_sizes(&history, ID);
     assert_eq!(sizes, [(at, (100, 30))]);
+}
+
+/// What an unfinished save left is not kept as an earlier piece of the
+/// history either: the file's own end is put right, a piece never is.
+#[test]
+fn a_piece_holds_nothing_that_is_not_known_to_be_right() {
+    for step in 0..30 {
+        for many in 0..4 {
+            let mut host = unfinished_at(400_000);
+            host.taken_over();
+            host.memory = 1_000;
+            host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+            fault::unreadable(many);
+            fault::at(step, Stop::Full(1), || host.save());
+            fault::unreadable(0);
+            host.saved();
+            // The file's front is let go: only the pieces have it now.
+            for _ in 0..3 {
+                host.put_out(200_000);
+                host.saved();
+            }
+            assert!(host.true_to_the_stream(), "{step} {many}");
+        }
+    }
+}
+
+/// A file that is no history, or not all of a header, is not one that
+/// cannot be read just now: the seat goes on.
+#[test]
+fn a_history_that_is_none_does_not_hold_the_seat_up() {
+    for left in [&b""[..], b"BT", b"something else entirely"] {
+        let mut host = saved_once();
+        host.writer = writer_at(&host.dir, &host.room);
+        host.started = false;
+        fs::write(host.dir.history("open-seat-7.log"), left).unwrap();
+        // (The holder is asked for all that memory does not have.)
+        host.brought = 0;
+        let _ = host.save();
+        host.saved();
+        assert!(host.whole() == (host.stream.clone(), 0), "{left:?}");
+    }
 }
 
 /// The history is there and cannot be opened just when it is looked at.
@@ -1073,13 +1148,16 @@ fn whatever_fails_a_receipt_is_right_and_the_seat_goes_on() {
             let file = host.dir.history("open-seat-7.log");
             let bytes = fs::read(file).unwrap();
             let origin = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
-            let there = &host.stream[origin..host.brought];
+            // (It begins behind that receipt when the record of one that
+            // was not given had come to the disk.)
+            let there = host.stream.get(origin..host.brought).unwrap_or_default();
             assert!(bytes[16..].starts_with(there), "{round} {log:?}");
         }
         let kept = host.save();
         assert!(kept.seats[0].is_ok(), "{round} {log:?}");
         let point = host.point();
         host.verified(&[&point]);
+        assert!(host.true_to_the_stream(), "{round} {log:?}");
     }
     fault::linkless(false);
 }

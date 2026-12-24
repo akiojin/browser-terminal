@@ -1447,7 +1447,12 @@ impl Writer {
         if keep - state.origin <= span.max(64 << 10) {
             return Ok(());
         }
-        let suspect = self.suspect.get(name).copied();
+        // (What a write that failed left behind is not to become a piece of
+        // the history: nothing would ever put it right there. The file is
+        // mended first.)
+        if self.suspect.contains_key(name) {
+            return Ok(());
+        }
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
         if !self.ends.contains(name) {
             if proof.is_some() {
@@ -1459,10 +1464,6 @@ impl Writer {
             }
         }
         self.rewrite(name, keep, &tail)?;
-        // (A copy of the file's own bytes is no better than they were.)
-        if let Some(good) = suspect {
-            self.suspect.insert(name.to_string(), good);
-        }
         self.ends.insert(name.to_string());
         Ok(())
     }
