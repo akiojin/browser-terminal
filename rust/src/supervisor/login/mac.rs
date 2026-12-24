@@ -245,6 +245,10 @@ pub fn start(login: &Login, call: Call) -> Result<Stop, String> {
 /// The login has to be on the list to begin with. SSH, a daemon, or a
 /// program that has outlived its login is not.
 fn first(login: &Login) -> Result<Store, String> {
+    // It is what tells an empty list from an end later on.
+    if !on_screen() {
+        return Err("this process has no session with the window server".into());
+    }
     let store = Store::open()?;
     let deadline = Instant::now() + listing::CONFIRM;
     loop {

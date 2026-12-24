@@ -8,8 +8,11 @@ use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, LocalFree, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{
+        CloseHandle, GetLastError, LocalFree, SetLastError, HWND, LPARAM, LRESULT, WPARAM,
+    },
     Security::{
         Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenLogonSid, TOKEN_GROUPS,
         TOKEN_QUERY,
@@ -20,10 +23,13 @@ use windows_sys::Win32::{
             ProcessIdToSessionId, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
             NOTIFY_FOR_THIS_SESSION,
         },
+        Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy},
         StationsAndDesktops::{
             GetProcessWindowStation, GetUserObjectInformationW, UOI_FLAGS, USEROBJECTFLAGS,
         },
-        Threading::{GetCurrentProcess, GetCurrentProcessId, OpenProcessToken},
+        Threading::{
+            GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, SetProcessShutdownParameters,
+        },
     },
     UI::WindowsAndMessaging::*,
 };
@@ -37,8 +43,14 @@ const _: () = assert!(
         && messages::SESSION_LOGOFF == WTS_SESSION_LOGOFF
         && messages::SESSION_TERMINATE == WTS_SESSION_TERMINATE
 );
+const NOT_YET: u32 = 1702; // RPC_S_INVALID_BINDING
 const STOP: u32 = WM_APP + 1;
 const VISIBLE_STATION: u32 = 1; // WSF_VISIBLE
+/// Programs are asked and ended from the highest level down, each before
+/// the next one is asked. Ordinary ones are at 0x280, and 0x100 to 0x1ff is
+/// for the last ones. At the same level a program that is asked after us
+/// could still cancel a sign-out that we were told was final.
+const AFTER_THE_OTHERS: u32 = 0x100;
 
 fn session() -> io::Result<u32> {
     let mut id = 0;
@@ -122,6 +134,17 @@ fn on_a_desktop() -> Result<(), String> {
     Ok(())
 }
 
+/// "Ending the terminal sessions", should the system show it.
+const REASON: &[u16] = &{
+    let (text, mut wide) = (b"Ending the terminal sessions", [0u16; 29]);
+    let mut i = 0;
+    while i < text.len() {
+        wide[i] = text[i] as u16;
+        i += 1;
+    }
+    wide
+};
+
 struct Watched {
     session: u32,
     call: Call,
@@ -143,6 +166,11 @@ impl Stop {
 
 pub fn start(login: &Login, call: Call) -> Result<Stop, String> {
     on_a_desktop()?;
+    // SAFETY: plain numbers.
+    if unsafe { SetProcessShutdownParameters(AFTER_THE_OTHERS, 0) } == 0 {
+        let e = io::Error::last_os_error();
+        return Err(format!("the place in the order of a sign-out: {e}"));
+    }
     open(login, call)
 }
 
@@ -200,7 +228,7 @@ fn create() -> Result<HWND, String> {
         if window.is_null() {
             return Err(failed("the window that would hear of it"));
         }
-        let why = if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
+        let why = if !register(window) {
             failed("the session's notifications")
         } else if GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
             // Asked only now, so that no end falls in between.
@@ -211,6 +239,25 @@ fn create() -> Result<HWND, String> {
         DestroyWindow(window);
         Err(why)
     }
+}
+
+/// Right after a logon the service it needs may not run yet.
+fn register(window: HWND) -> bool {
+    for _ in 0..20 {
+        // SAFETY: a window of this thread.
+        unsafe {
+            if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0 {
+                return true;
+            }
+            if GetLastError() != NOT_YET {
+                return false;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    // SAFETY: a plain number, for the message.
+    unsafe { SetLastError(NOT_YET) };
+    false
 }
 
 fn pump() {
@@ -230,6 +277,11 @@ unsafe extern "system" fn procedure(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        // From our own `Stop`, which takes the call out first. Any program
+        // on this desktop can send the number.
+        STOP if WATCHED.with_borrow(|w| w.as_ref().is_some_and(|w| !w.call.is_taken())) => {
+            return 0;
+        }
         STOP => {
             DestroyWindow(window);
             return 0;
@@ -249,10 +301,21 @@ unsafe extern "system" fn procedure(
     };
     match messages::meaning(message, wparam, lparam, session) {
         Meaning::Other => DefWindowProcW(window, message, wparam, lparam),
-        Meaning::Agree => 1,
-        Meaning::Refuse | Meaning::GoesOn => 0,
+        Meaning::Agree => {
+            // It holds nothing up. A program without a visible window is
+            // given 5 s for its end, and with a reason as long as others.
+            ShutdownBlockReasonCreate(window, REASON.as_ptr());
+            1
+        }
+        Meaning::Refuse => 0,
+        Meaning::GoesOn => {
+            if message == WM_ENDSESSION {
+                ShutdownBlockReasonDestroy(window);
+            }
+            0
+        }
         Meaning::Ended(how) => {
-            // The system waits for this answer, for about 5 s.
+            // The system waits for this answer.
             call.tell(Event::Ended(how));
             0
         }

@@ -98,6 +98,10 @@ impl Call {
     fn take(&self) -> Option<Callback> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+    #[cfg(windows)]
+    fn is_taken(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
     fn tell(&self, event: Event) {
         // (Not called under the lock: the callback may drop the watch.)
         if let Some(call) = self.take() {
@@ -106,7 +110,8 @@ impl Call {
     }
 }
 
-/// Dropped, it calls nothing any more.
+/// Dropped, it begins no call any more. A call that has begun on the
+/// watching thread goes on, and can still run when `drop` has returned.
 pub struct Watch {
     call: Call,
     os: os::Stop,
@@ -121,7 +126,13 @@ impl Drop for Watch {
 /// Call `on_end` once, on a thread of its own, when `login` (the one this
 /// process belongs to) ends. That can be before this returns. On Windows
 /// the process may be ended by the system as soon as the callback returns,
-/// and about 5 s after it began: reap inside it, not after it.
+/// and some time after it began (30 s as documented, not measured; 5 s if
+/// the system did not ask before): reap inside it, not after it. It must
+/// not panic: on Windows that aborts the process.
+///
+/// On Windows this also moves the whole process behind the ordinary
+/// programs in the order of a sign-out: they are asked, and can still
+/// cancel it, before this one is told of an end.
 pub fn watch(
     login: &Login,
     on_end: impl FnOnce(Event) + Send + 'static,

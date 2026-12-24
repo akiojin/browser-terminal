@@ -149,10 +149,30 @@ fn an_end_is_confirmed_and_a_broken_list_is_no_end() {
         track.next(unsure(), PATIENCE + ms(5)),
         Some(Event::Lost("?".into()))
     );
+
+    // What could be read in between was a reading: the wait starts again.
+    let mut track = Track::default();
+    assert_eq!(track.next(unsure(), ms(5)), None);
+    assert_eq!(track.next(Seen::Gone, PATIENCE), None);
+    assert_eq!(track.next(unsure(), PATIENCE + ms(5)), None);
+    assert_eq!(track.next(unsure(), PATIENCE + PATIENCE), None);
+}
+
+/// Taken out by the drop, whichever thread asks next.
+#[test]
+fn a_dropped_watch_begins_no_call() {
+    let (tx, events) = mpsc::channel();
+    let call = Call(Arc::new(Mutex::new(Some(Box::new(move |e| {
+        tx.send(e).unwrap()
+    })))));
+    let other = call.clone();
+    drop(call.take());
+    other.tell(Event::Ended(How::Gone));
+    assert_eq!(events.recv(), Err(mpsc::RecvError));
 }
 
 #[test]
-fn one_event_at_most_and_none_after_the_watch_is_dropped() {
+fn one_event_at_most() {
     let count = |events: mpsc::Receiver<Event>| events.try_iter().count();
     let (tx, events) = mpsc::channel();
     let call = Call(Arc::new(Mutex::new(Some(Box::new(move |e| {
@@ -196,7 +216,19 @@ fn this_login_can_be_watched_or_it_is_said_why_not() {
     };
     assert!(watch(&other, |_| panic!()).is_err());
 
-    match watch(&login, move |e| tx.send(e).unwrap()) {
+    let watch = watch(&login, move |e| tx.send(e).unwrap());
+    #[cfg(windows)]
+    if watch.is_ok() {
+        use windows_sys::Win32::System::Threading::GetProcessShutdownParameters;
+        let (mut level, mut flags) = (0, 0);
+        // SAFETY: writable out-pointers.
+        assert_ne!(
+            unsafe { GetProcessShutdownParameters(&mut level, &mut flags) },
+            0
+        );
+        assert_eq!(level, 0x100, "asked after the ordinary programs");
+    }
+    match watch {
         Err(why) => {
             println!("LOGIN: {why}");
             assert!(!why.0.is_empty());
@@ -260,6 +292,8 @@ fn the_hidden_window_answers_as_the_system_expects() {
     assert_eq!(send(WM_QUERYENDSESSION, 0, ENDSESSION_CLOSEAPP), 0);
     assert_eq!(send(WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP), 0);
     assert_eq!(send(WM_CLOSE, 0, 0), 0);
+    // The number of our own stop, from someone else.
+    assert_eq!(send(WM_APP + 1, 0, 0), 0);
     let own = login.session;
     for what in [
         WTS_SESSION_LOCK,
