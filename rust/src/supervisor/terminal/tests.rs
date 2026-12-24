@@ -413,7 +413,13 @@ fn what_is_too_large_is_not_followed() {
 /// reset, and only for as long as it goes on.
 #[test]
 fn the_work_for_an_output_is_bounded() {
-    for costly in ["\x1b[999999999b", "\x1b[2J", "\x1bc", "\x1b[99S", "\x1b#8"] {
+    for costly in [
+        "\x1b[999999999b",
+        "\x1b[44m\x1b[2J\x1b[m\x1b[2J",
+        "\x1bc",
+        "\x1b[99S",
+        "\x1b#8",
+    ] {
         let mut f = Follower::new(1000, 250);
         f.feed(b"x");
         f.credit = WORK_SAVED / 64; // (all of it takes a minute without optimization)
@@ -435,6 +441,98 @@ fn the_work_for_an_output_is_bounded() {
         new.feed(b"new");
         assert_eq!(f.state().unwrap().1, new.state().unwrap().1);
     }
+}
+
+/// What is erased again and again on a large window that is mostly blank
+/// (a line that shows progress) is no work.
+#[test]
+fn a_blank_screen_erased_again_is_cheap() {
+    let mut f = Follower::new(300, 100);
+    f.feed(b"\x1b[2J");
+    let credit = f.credit;
+    for i in 0..5_000 {
+        f.feed(format!("\r\x1b[J{i}").as_bytes());
+        f.feed(b"\x1b[2J");
+    }
+    assert!(f.credit >= credit.min(WORK_SAVED - 1000));
+}
+
+/// The person's reset is followed at once, the program's when it can be.
+#[test]
+fn a_reset_by_the_person_needs_no_credit() {
+    let given_up = || {
+        let mut f = Follower::new(200, 50);
+        f.leave(200, 50, Reason::TooMuchWork);
+        f.credit = 0;
+        f
+    };
+    let mut f = given_up();
+    f.feed(b"\x1bc");
+    assert!(f.state().is_err());
+    assert!(f.restart());
+    f.feed(b"new");
+    let mut new = Follower::new(200, 50);
+    new.feed(b"new");
+    let (at, state) = f.state().unwrap();
+    assert_eq!((at, &state), (5, &new.state().unwrap().1));
+
+    let mut f = given_up();
+    f.feed(b"\x1b[3");
+    assert!(!f.restart(), "in the middle of a sequence");
+    f.feed(&[b'0'; 200]);
+    f.feed(b"m\x1bc");
+    assert!(f.state().is_ok(), "enough output since");
+    assert!(!Follower::new(1000, 1000).restart());
+}
+
+/// The two differences a page may have, and no other.
+#[test]
+fn a_witness_leaves_out_two_things() {
+    let state = |s: &str, small: bool| {
+        let mut f = Follower::new(20, 5);
+        f.feed(s.as_bytes());
+        if small {
+            f.resize(8, 3);
+        }
+        f.state().unwrap().1
+    };
+    let pair = |a: &State, b: &State| (a == b, Witness::of(0, a) == Witness::of(0, b));
+    for save in ["\x1b7", "\x1b[?1048h"] {
+        let at = |place: &str| state(&format!("\x1b[{place}H{save}\x1b[1;1Hx"), true);
+        assert_eq!(pair(&at("5;18"), &at("4;19")), (false, true), "outside");
+        assert_eq!(pair(&at("2;3"), &at("2;4")), (false, false), "inside");
+    }
+    let long = "x".repeat(20 * 7);
+    let again = state(&format!("{long}\x1b[1;1Hxx\x1b[H"), false);
+    let once = state(&format!("{long}\x1b[H"), false);
+    let not = state("\x1b[2;3Hx", false);
+    assert_eq!(pair(&again, &not), (false, false));
+    let of = |s: &State| serde_json::to_value(s).unwrap();
+    assert_eq!(of(&again)["main"][0]["same"], 2);
+    // (The character printed last is another one, too.)
+    let mut same = of(&once);
+    same["main"][0]["same"] = 2.into();
+    let same = State::decode(same.to_string().as_bytes()).unwrap();
+    assert_eq!(pair(&once, &same), (false, true));
+}
+
+/// Marks for a character far from the cursor: found once.
+#[test]
+fn marks_are_cheap_wherever_their_character_is() {
+    let mut f = Follower::new(1000, 250);
+    f.feed(b"\x1b[?1049h\x1b[250;1000Hx\x1b[H\x1b[?47l");
+    let credit = f.credit;
+    f.feed("\u{301}".repeat(100_000).as_bytes());
+    assert!(f.credit >= credit || f.credit > WORK_SAVED - 1_000_000);
+    let mut f = Follower::new(1000, 250);
+    f.feed(b"\x1b[?1049h\x1b[250;1000Hx\x1b[H");
+    f.feed("\u{301}".repeat(100_000).as_bytes());
+    assert_eq!(f.state().unwrap_err().reason, Reason::TooLarge);
+    assert!(f.credit > WORK_SAVED - 1_000_000);
+    // Another character: looked for again.
+    f.feed(b"\x1bcy");
+    f.feed("\u{301}".as_bytes());
+    assert!(f.state().is_ok());
 }
 
 /// A mark for a character that is gone is dropped, without a search for it
@@ -604,7 +702,8 @@ fn input_is_held_until_the_state_is_proven() {
     assert!(!h.known(now, ours, ours, || true));
     assert_eq!(h.input(b"x"), Ok(()));
     assert_eq!(h.input(b"y"), Ok(()));
-    assert_eq!(h.take(|| true), [b"x", b"y"]);
+    assert_eq!(h.input(b""), Ok(()));
+    assert_eq!(h.take(|| true), b"xy");
 
     // What was not sent when the hold came is not sent after it.
     h.input(b"typed before").unwrap();
@@ -767,13 +866,13 @@ fn speed_and_size() {
     // What the output can cost at the worst: from the start, and later on.
     for costly in [
         "\x1b[999999999b",
-        "\x1b[2J",
+        "\x1b[44m\x1b[2J\x1b[m\x1b[2J",
         "\x1bc",
         "\x1b[99S",
         "\n",
         "\x1b[@",
     ] {
-        for (cols, rows) in [(200, 50), (1000, 250)] {
+        for (cols, rows) in [(200, 50), (1000, 250), (2, 65535)] {
             let s = costly.repeat((1 << 20) / costly.len());
             let mut f = Follower::new(cols, rows);
             f.feed(b"x");

@@ -63,8 +63,7 @@ fn number() -> u64 {
 }
 
 /// What a confirmation rests on: where, and the digest of the state there,
-/// but for the two things a redraw can't set and no input depends on (see
-/// `State::on_page`).
+/// but for the two differences that are allowed (see `State::on_page`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Witness {
     pub at: u64,
@@ -83,8 +82,7 @@ impl Witness {
 pub struct Hold {
     why: Option<Held>,
     /// Input that was taken and not sent yet, from the page and the HTTP API.
-    unsent: Vec<Vec<u8>>,
-    waiting: usize,
+    unsent: Vec<u8>,
     case: u64,
 }
 
@@ -94,7 +92,6 @@ impl Hold {
         Self {
             why: Some(Held::Unknown(why)),
             unsent: Vec::new(),
-            waiting: 0,
             case: number(),
         }
     }
@@ -110,7 +107,6 @@ impl Hold {
     pub fn hold(&mut self, why: Held) {
         self.why = Some(why);
         self.unsent.clear();
-        self.waiting = 0;
         self.case = number();
     }
 
@@ -118,21 +114,19 @@ impl Hold {
     pub fn input(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
         match self.why {
             Some(why) => Err(Refusal::Held(why)),
-            None if bytes.len() > UNSENT_MAX - self.waiting => Err(Refusal::Full),
+            None if bytes.len() > UNSENT_MAX - self.unsent.len() => Err(Refusal::Full),
             None => {
-                self.waiting += bytes.len();
-                self.unsent.push(bytes.to_vec());
+                self.unsent.extend_from_slice(bytes);
                 Ok(())
             }
         }
     }
     /// What may be written to the seat now. `allowed` checks the target (the
     /// seat's birth, lock and profile) at this moment.
-    pub fn take(&mut self, allowed: impl FnOnce() -> bool) -> Vec<Vec<u8>> {
+    pub fn take(&mut self, allowed: impl FnOnce() -> bool) -> Vec<u8> {
         if self.why.is_none() && !allowed() {
             self.hold(Held::Refused);
         }
-        self.waiting = 0;
         std::mem::take(&mut self.unsent)
     }
 

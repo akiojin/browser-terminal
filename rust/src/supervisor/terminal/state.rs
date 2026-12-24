@@ -170,11 +170,12 @@ fn line(row: &Row, goes_on_from: bool, room: &mut usize) -> Option<Line> {
                 run.push(sgr(c.style));
             }
             let link = c.link.as_deref();
-            *room = room.checked_sub(5 + link.map_or(0, str::len))?;
+            let repeated = run.get(1).map_or(0, String::len) + link.map_or(0, str::len);
+            *room = room.checked_sub(5 + repeated)?;
             run.extend(link.map(String::from));
             text.push(run);
         }
-        *room = room.checked_sub(c.ch.len_utf8())?;
+        *room = room.checked_sub(c.ch.len_utf8() + c.marks.as_ref().map_or(0, |m| m.len()))?;
         let run = &mut text.last_mut().unwrap()[0];
         run.push(c.ch);
         run.push_str(c.marks.as_deref().unwrap_or(""));
@@ -293,10 +294,13 @@ impl State {
         s
     }
     /// What a page that was drawn again has to have in common with this
-    /// ([`super::hold::Witness`]). Two things are left out, which decide
-    /// about no input: whether the history's last row goes on in the first
-    /// one (a page that folded the history at another width need not agree),
-    /// and how far outside of the screen a cursor was saved.
+    /// ([`super::hold::Witness`]). Two differences are allowed (BT-009
+    /// FR-51): whether the history's last row goes on in the first one (a
+    /// page that folded the history at another width need not agree; only
+    /// copied text shows it), and how far outside of the screen a cursor was
+    /// saved. That one can show: on a window that was made smaller, drawn
+    /// again, and made larger, a program that then restores the cursor finds
+    /// it at the old edge.
     pub(super) fn on_page(&self) -> Self {
         let mut s = self.within();
         s.joined = false;
@@ -542,6 +546,7 @@ impl Line {
         ok(self.wrapped <= cols && self.pad <= 1 && self.prompt <= 2 && self.same <= cols)?;
         ok(self.pad <= self.wrapped)?;
         let mut row = Row::blank(cols);
+        row.clean = None;
         let mut x = 0;
         for run in &self.text {
             ok((1..=3).contains(&run.len()))?;

@@ -139,11 +139,19 @@ pub(super) struct Row {
     /// How far this row was written again with the text it had.
     pub same: usize,
     pub images: Vec<Image>,
+    /// It was erased whole to this background and not touched since: to
+    /// erase it again is no work. (`None`: not known.)
+    pub clean: Option<Color>,
 }
 impl Row {
     pub fn blank(cols: usize) -> Self {
+        Self::of(vec![Cell::blank(Style::default()); cols])
+    }
+    /// `cells` are blank.
+    fn of(cells: Vec<Cell>) -> Self {
         Self {
-            cells: vec![Cell::blank(Style::default()); cols],
+            cells,
+            clean: Some(Color::Unset),
             ..Self::default()
         }
     }
@@ -247,6 +255,8 @@ pub(super) struct Screen {
     /// The cell of the character printed last is on no screen any more. (A
     /// cell can only go, and be moved: this holds until the next one.)
     gone: bool,
+    /// Where it was found last, if not behind the cursor.
+    found: (u8, usize, usize),
     pub doubt: Doubt,
     /// Cells written since the follower last asked.
     pub work: u64,
@@ -288,6 +298,7 @@ impl Screen {
             last: None,
             printed: 0,
             gone: false,
+            found: (0, 0, 0),
             doubt: Doubt::default(),
             work: 0,
         }
@@ -299,11 +310,10 @@ impl Screen {
         grid.tail.clear();
         for row in &mut grid.rows {
             let mut cells = std::mem::take(&mut row.cells);
-            cells.fill(Cell::blank(Style::default()));
-            *row = Row {
-                cells,
-                ..Row::default()
-            };
+            if row.clean != Some(Color::Unset) {
+                cells.fill(Cell::blank(Style::default()));
+            }
+            *row = Row::of(cells);
         }
         *self = Self::with(grid, self.cols, self.rows);
         self.work = work;
@@ -373,6 +383,10 @@ impl Screen {
         self.joined = row.wrapped != 0;
     }
 
+    /// One row is made anew, the others move (a very high window has many).
+    fn moves_rows(&mut self, n: usize) {
+        self.work += (self.cols + n.saturating_sub(256)) as u64;
+    }
     fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
         if bottom == self.rows - 1 {
             self.grid.tail.clear();
@@ -382,7 +396,7 @@ impl Screen {
         }
         // (Past the region's height it only pushes blank rows.)
         for _ in 0..n.min(bottom - top + 2) {
-            self.work += self.cols as u64;
+            self.moves_rows(bottom - top);
             self.grid.rows[bottom].wrapped = 0;
             let mut row = std::mem::take(&mut self.grid.rows[top]);
             if top == 0 && !self.alt() {
@@ -391,10 +405,7 @@ impl Screen {
             self.grid.rows[top..=bottom].rotate_left(1);
             let mut cells = std::mem::take(&mut row.cells);
             cells.fill(Cell::blank(Style::default()));
-            self.grid.rows[bottom] = Row {
-                cells,
-                ..Row::default()
-            };
+            self.grid.rows[bottom] = Row::of(cells);
         }
     }
     fn scroll_down(&mut self, top: usize, bottom: usize, n: usize) {
@@ -403,7 +414,7 @@ impl Screen {
         }
         self.break_above(top);
         for _ in 0..n.min(bottom - top + 1) {
-            self.work += self.cols as u64;
+            self.moves_rows(bottom - top);
             self.grid.rows[top..=bottom].rotate_right(1);
             self.grid.rows[top] = Row::blank(self.cols);
         }
@@ -529,6 +540,7 @@ impl Screen {
         }
         let blank = Cell::blank(self.pen.style);
         if self.cx + w > cols {
+            self.grid.rows[self.cy].clean = None;
             let cells = &mut self.grid.rows[self.cy].cells;
             if cells[cols - 1].w == 0 {
                 cells[cols - 2] = blank.clone();
@@ -551,6 +563,7 @@ impl Screen {
             self.write_over(text, w);
         }
         let row = &mut self.grid.rows[y];
+        row.clean = None;
         let cells = &mut row.cells;
         if x > 0 && cells[x].w == 0 {
             cells[x - 1] = blank.clone();
@@ -635,6 +648,17 @@ impl Screen {
             .or_else(|| find(&main.rows).map(|(y, x)| (0, y, x)))
             .or_else(|| find(&main.tail).map(|(y, x)| (2, y, x)))
     }
+    fn is_last(&self, (which, y, x): (u8, usize, usize)) -> bool {
+        let rows = match (which, &self.under) {
+            (0, Some(main)) => &main.rows,
+            (2, Some(main)) => &main.tail,
+            (2, None) => &self.grid.tail,
+            (0, None) | (1, Some(_)) => &self.grid.rows,
+            _ => return false,
+        };
+        let cell = rows.get(y).and_then(|r| r.cells.get(x));
+        self.printed != 0 && cell.is_some_and(|c| c.id == self.printed)
+    }
     fn combine(&mut self, ch: char) {
         // Nearly always it is the cell behind the cursor.
         let near = (0..=2).find_map(|d| {
@@ -642,15 +666,21 @@ impl Screen {
             (self.printed != 0 && self.grid.rows[self.cy].cells[x].id == self.printed)
                 .then_some((self.cy, x))
         });
+        let mut on_main = !self.alt();
         let cell = match near {
             Some((y, x)) => &mut self.grid.rows[y].cells[x],
             None if self.gone => return,
             None => {
-                self.work += self.cells();
-                let Some((which, y, x)) = self.last_at() else {
-                    self.gone = true;
-                    return;
-                };
+                if !self.is_last(self.found) {
+                    self.work += self.cells();
+                    let Some(at) = self.last_at() else {
+                        self.gone = true;
+                        return;
+                    };
+                    self.found = at;
+                }
+                let (which, y, x) = self.found;
+                on_main = which != 1;
                 let grid = match &mut self.under {
                     Some(main) if which != 1 => main,
                     _ => &mut self.grid,
@@ -671,14 +701,27 @@ impl Screen {
             cell.marks = Some(marks.into());
             self.doubt.why = Reason::TooLarge;
             self.doubt_screen();
-            self.doubt.main |= self.alt() && self.last_at().is_some_and(|at| at.0 != 1);
+            self.doubt.main |= on_main;
         }
     }
 
     fn erase(&mut self, y: usize, mut x0: usize, mut x1: usize) {
-        self.work += (x1 + 1).saturating_sub(x0) as u64;
         let cols = self.cols;
         let style = self.pen.style.erased();
+        let row = &mut self.grid.rows[y];
+        if row.clean == Some(style.bg) {
+            // (What follows would find it blank and leave it so.)
+            self.work += 1;
+            if x1 >= cols - 1 {
+                row.wrapped = 0;
+                if x0 == 0 {
+                    row.prompt = 0;
+                    row.images.clear();
+                }
+            }
+            return;
+        }
+        self.work += (x1 + 1).saturating_sub(x0) as u64;
         let row = &self.grid.rows[y];
         if x0 > 0 && row.cells[x0].w == 0 {
             x0 -= 1;
@@ -692,6 +735,7 @@ impl Screen {
         }
         let row = &mut self.grid.rows[y];
         row.cells[x0..=x1].fill(Cell::blank(style));
+        row.clean = (x0 == 0 && x1 >= cols - 1).then_some(style.bg);
         if x1 >= cols - 1 {
             row.wrapped = 0;
             if x0 == 0 {
@@ -738,6 +782,7 @@ impl Screen {
                 ch: 'E',
                 ..Cell::blank(Style::default())
             });
+            self.grid.rows[y].clean = None;
             self.break_above(y);
             self.grid.rows[y].wrapped = 0;
         }
@@ -829,6 +874,7 @@ impl Screen {
                 self.writes();
                 self.work += cols as u64;
                 let blank = Cell::blank(self.pen.style.erased());
+                self.grid.rows[self.cy].clean = None;
                 let cells = &mut self.grid.rows[self.cy].cells;
                 let start = character(cells, self.cx);
                 let mut x = start;
@@ -848,6 +894,7 @@ impl Screen {
                 self.work += cols as u64;
                 let blank = Cell::blank(self.pen.style.erased());
                 let row = &mut self.grid.rows[self.cy];
+                row.clean = None;
                 let start = character(&row.cells, self.cx);
                 let n = p1.min(cols - start);
                 row.cells[start..].rotate_right(n);
@@ -1185,6 +1232,7 @@ impl Screen {
             if let Some(under) = &mut self.under {
                 for row in &mut self.grid.rows {
                     let mut next = Row::blank(cols);
+                    next.clean = None;
                     for (x, c) in row.cells.drain(..).enumerate().take(cols) {
                         if x + usize::from(c.w) <= cols {
                             next.cells[x] = c;
@@ -1338,7 +1386,9 @@ fn reflow(
             if here == Some(x) {
                 place(&out, col);
             }
-            out.last_mut().unwrap().cells[col] = cell;
+            let dest = out.last_mut().unwrap();
+            dest.cells[col] = cell;
+            dest.clean = None;
             col += 1;
         }
         if here.is_some_and(|x| x >= extent) {

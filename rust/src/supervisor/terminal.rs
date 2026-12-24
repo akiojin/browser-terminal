@@ -209,6 +209,21 @@ impl Follower {
         self.screen.doubt.why = why;
     }
 
+    /// The person's own reset (BT-009 FR-52): the page's terminal was reset
+    /// at this place, not by the output. Unlike a reset in the output it is
+    /// followed whatever the output cost before. `false`: a sequence is open
+    /// here, or the terminal is too large; nothing was done.
+    pub fn restart(&mut self) -> bool {
+        let (cols, rows) = self
+            .away
+            .map_or((self.screen.cols, self.screen.rows), |a| (a.0, a.1));
+        if self.safe != self.at || cols * rows > CELLS_MAX {
+            return false;
+        }
+        *self = Self::over(Screen::new(cols, rows), self.at);
+        true
+    }
+
     /// How much was read, and the last place where the output can go on.
     pub fn read(&self) -> u64 {
         self.at
