@@ -16,7 +16,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +32,18 @@ struct Product {
     port: u16,
     child: Option<Child>,
     kept: bool,
+}
+/// One that nobody has. Not from the system: what it gives out it may give to
+/// another product, or to a connection of one, before this one has taken it.
+fn port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + (next % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 impl Product {
     fn new(kept: bool) -> Self {
@@ -50,11 +65,7 @@ impl Product {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_browser-terminal"), &exe).unwrap();
         selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = port();
         fs::write(
             dir.join("config.toml"),
             format!(
