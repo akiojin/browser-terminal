@@ -1072,6 +1072,9 @@ fn a_tab_whose_shell_does_not_come_after_all_stays_and_can_be_started() {
             .contains("not be started: no  [31mroom"),
         "{said:?}"
     );
+    // (Also for the API, which gives the text of the tab.)
+    let text = rig.core.sessions[0].transcript.text_since(0.0);
+    assert!(text.contains("not be started: no"), "{text}");
     let tab = &rig.list()[0];
     assert!(!tab.alive && tab.binding.profile_pending);
     p.disk.flush();
@@ -1406,6 +1409,85 @@ fn a_new_tab_that_is_not_saved_is_tried_until_it_is() {
     }
     assert_eq!(p.saved().len(), 2);
     assert!(rig.core.unsaved.is_empty() && rig.core.persist_due().is_none());
+}
+
+/// The second audit of #399, R1: neither a tab that goes nor one that is not
+/// saved yet keeps the output of the others from the disk.
+#[test]
+fn the_next_save_waits_for_no_tab_that_goes_or_is_not_saved() {
+    for kept in [false, true] {
+        let p = Persisted::new();
+        let mut rig = if kept { started(&p) } else { p.started() };
+        let id = rig.attach_new().session();
+        rig.attach_new();
+        let written = |rig: &mut Rig| {
+            p.disk.flush();
+            while let Ok(command) = rig.rx.try_recv() {
+                rig.core.handle(command);
+            }
+        };
+        let soon = |rig: &Rig| {
+            let due = rig.core.persist_due().expect("no save to come");
+            assert!(due <= Instant::now() + PERSIST_DELAY, "{kept}");
+        };
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+        assert!(rig.core.persist_due().is_none());
+        assert!(rig.core.close(&id));
+        written(&mut rig);
+        assert!(
+            rig.core.persist_due().is_none(),
+            "{kept}: nothing is unsaved"
+        );
+        rig.core.schedule_persist();
+        soon(&rig);
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+        let other = rig.core.sessions[0].id.clone();
+        rig.core.opened_saved(&other, false);
+        assert!(rig.core.persist_due().unwrap() > Instant::now() + PERSIST_DELAY);
+        rig.core.schedule_persist();
+        soon(&rig);
+    }
+}
+
+/// Recommendation 2 there: a disk that hangs does not collect a snapshot for
+/// every second.
+#[test]
+fn a_tab_that_is_not_saved_is_asked_about_once_at_a_time() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    p.disk.flush();
+    while let Ok(command) = rig.rx.try_recv() {
+        rig.core.handle(command);
+    }
+    let hold = p.hold_writes();
+    rig.core.opened_saved(&id, false);
+    for _ in 0..5 {
+        rig.core.persist_timer_fired();
+    }
+    drop(hold);
+    p.disk.flush();
+    let answers = std::iter::from_fn(|| rig.rx.try_recv().ok());
+    let answers: Vec<_> = answers
+        .filter(|command| matches!(command, Command::Opened { .. }))
+        .collect();
+    assert_eq!(answers.len(), 1);
+    // The answer lets the next one be asked, if it takes one.
+    let Command::Opened { id, .. } = &answers[0] else {
+        unreachable!()
+    };
+    rig.core.handle(Command::Opened {
+        id: id.clone(),
+        saved: false,
+    });
+    rig.core.persist_timer_fired();
+    p.disk.flush();
+    assert!(matches!(
+        rig.rx.try_recv(),
+        Ok(Command::Opened { saved: true, .. })
+    ));
 }
 
 /// The audit of #399, R1: a save that waits, then a new tab, then the end of
