@@ -152,7 +152,10 @@ pub trait PtyBackend: Send + Sync {
     }
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
-    fn settle(&self) {}
+    /// Returned: what went wrong, for the record.
+    fn settle(&self) -> Vec<String> {
+        vec![]
+    }
     /// The server ends, and every program with it (BT-005 FR-21): said after
     /// the last start of a shell and before the final save. `true`: it is to
     /// be told what became of that save, before [`PtyBackend::settle`].

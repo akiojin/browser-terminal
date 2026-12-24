@@ -198,14 +198,16 @@ impl PtyBackend for Backend {
     }
 
     fn quit(&self) -> bool {
+        // (A trial has no data directory.)
+        let Some(area) = self.writer.area() else {
+            return false;
+        };
         // (Also what an earlier host has left there.)
-        let (Some(area), Ok(host)) = (self.writer.area(), self.host()) else {
-            return false;
-        };
-        let Ok(controller) = host.controller() else {
-            return false;
-        };
-        *self.quit.lock().unwrap() = Some(quit::Quit::begin(&controller, area));
+        let persist = *self.keep.lock().unwrap() != Keep::Memory;
+        let begun = self
+            .host()
+            .and_then(|host| Ok(quit::Quit::begin(&host.controller()?, area, persist)));
+        *self.quit.lock().unwrap() = Some(begun.unwrap_or_else(quit::Quit::refused));
         true
     }
 
@@ -215,8 +217,12 @@ impl PtyBackend for Backend {
         }
     }
 
-    fn settle(&self) {
-        let Some(host) = self.host.get() else { return };
+    fn settle(&self) -> Vec<String> {
+        let quit = self.quit.lock().unwrap().take();
+        let mut notes = vec![];
+        let Some(host) = self.host.get() else {
+            return quit.map_or(notes, quit::Quit::notes);
+        };
         let seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
         seats.iter().for_each(|seat| seat.release());
         let until = Instant::now() + RECLAIM_WAIT;
@@ -224,14 +230,19 @@ impl PtyBackend for Backend {
             if seat.gone_within(until.saturating_duration_since(Instant::now())) {
                 build::die_at("quit:some-reclaimed");
             } else {
-                eprintln!("terminal {}: its end could not be confirmed", seat.id);
+                notes.push(format!(
+                    "terminal {}: its end could not be confirmed",
+                    seat.id
+                ));
             }
         }
-        if let (Some(area), Some(quit)) = (self.writer.area(), self.quit.lock().unwrap().take()) {
-            if let Ok(controller) = host.controller() {
-                quit.end(&controller, area, until);
-            }
+        if let (Some(area), Some(quit)) = (self.writer.area(), quit) {
+            notes.extend(match host.controller() {
+                Ok(controller) => quit.end(&controller, area, until),
+                Err(_) => quit.notes(),
+            });
         }
+        notes
     }
 
     fn pause_saving(&self) {

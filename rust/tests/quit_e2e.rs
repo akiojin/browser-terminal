@@ -290,6 +290,25 @@ impl Product {
         assert_eq!(code, 0, "{}", self.log());
         took
     }
+    /// What it says.
+    fn next_start(&mut self) -> String {
+        let before = self.log().len();
+        self.start("");
+        self.log()[before..].to_owned()
+    }
+    fn kill(&mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    /// The holder cannot write its last word: the place of the new file is
+    /// taken, as a full disk would refuse it.
+    fn jam(&self, tab: &Tab) -> PathBuf {
+        let name = format!("finished.tmp.{}", tab.holder.pid);
+        let jam = self.area().join(&tab.id).join(name);
+        fs::create_dir_all(jam.join("taken")).unwrap();
+        jam
+    }
     /// Quit, for good: a test leaves nothing either.
     fn finish(mut self) {
         self.quit();
@@ -309,6 +328,10 @@ impl Drop for Product {
         }
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+fn not_saved(tab: &Tab) -> String {
+    format!("of the output of terminal {} were not saved", tab.id)
 }
 
 #[cfg(unix)]
@@ -379,7 +402,7 @@ fn quitting_in_the_middle_of_things_leaves_nothing() {
     product.start("");
     product.is_back(&tabs[3..], "last words");
     product.wait("the busy tab is lost", RECLAIM, || {
-        product.text(&tabs[0].id).contains("last words")
+        product.text(&tabs[0].id).contains("number ")
     });
     product.finish();
 }
@@ -403,13 +426,11 @@ fn killed(point: &str, saved: Word<Save>) {
     assert_eq!(standing[0].seats.len(), tabs.len());
     // What the save did not get is not lost in silence: the next start has
     // it, or says so.
-    let before = product.log().len();
-    product.start("");
-    let heard = product.log()[before..].to_owned();
+    let heard = product.next_start();
     assert_eq!(heard.contains("cut off before the tabs were saved"), saved == Word::None, "{heard}");
     for tab in &tabs {
         let there = product.text(&tab.id).contains("last words");
-        assert!(there || heard.contains("not saved"), "{heard}");
+        assert!(there || heard.contains(&not_saved(tab)), "{heard}");
     }
     assert!(product.requests().is_empty());
     product.finish();
@@ -488,8 +509,93 @@ fn a_final_save_that_fails_is_said_at_the_next_start() {
     assert_eq!(standing[0].saved, Word::Is(Save::Failed));
     assert!(standing[0].open().is_empty(), "{standing:?}");
     fs::remove_dir_all(&new).unwrap();
-    let heard = product.log().len();
-    product.start("");
-    assert!(product.log()[heard..].contains("not saved"), "{}", product.log());
+    let heard = product.next_start();
+    assert!(heard.contains("the tabs were not saved"), "{heard}");
     product.finish();
+}
+
+/// The host is killed, the shell goes on, and the next host cannot take its
+/// tab up: what only the holder has goes with the quit, and that is said.
+#[test]
+fn output_that_only_the_holder_has_is_not_lost_in_silence() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    let word = product.dir.join("go on");
+    product.type_line(
+        &tab.id,
+        &if cfg!(windows) {
+            "while (!(Test-Path 'go on')) { sleep -m 100 }; 'x' * 5000; ni done | out-null".to_owned()
+        } else {
+            "while [ ! -e 'go on' ]; do sleep 0.1; done; printf '%05000d' 0; : > done".to_owned()
+        },
+    );
+    thread::sleep(Duration::from_secs(2)); // (what was typed is saved)
+    product.kill();
+    fs::write(&word, "").unwrap();
+    product.wait("the shell did not go on", RECLAIM, || {
+        product.dir.join("done").exists()
+    });
+    let heard = product.next_start();
+    assert!(heard.contains("restore deferred"), "{heard}");
+    product.quit();
+    assert!(tab.over(), "{}", product.log());
+    let heard = product.next_start();
+    assert!(heard.contains(&not_saved(&tab)), "{heard}");
+    // Once.
+    product.quit();
+    let heard = product.next_start();
+    assert!(!heard.contains("the last quit"), "{heard}");
+    product.finish();
+}
+
+/// A holder whose disk refuses its last word: nothing runs in it any more,
+/// the others are gone, and once the word is there all is as after any quit.
+fn jammed(die_at: &str) {
+    let mut product = Product::new(die_at);
+    let tabs = [product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    thread::sleep(Duration::from_secs(2)); // (that is saved)
+    let jam = product.jam(&tabs[0]);
+    product.pick("quit");
+    let (_, took) = product.ended();
+    assert!(took < Duration::from_secs(20), "{took:?}");
+    product.wait("the other terminal stayed", RECLAIM, || {
+        tabs[1].over() && !tabs[0].shell.is_running()
+    });
+    assert!(tabs[0].holder.is_running());
+    let _ = fs::remove_dir_all(jam);
+    product.wait("the holder stayed", RECLAIM, || tabs[0].over());
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+#[test]
+fn a_holder_that_cannot_write_its_end_down_goes_once_it_can() {
+    jammed("");
+}
+
+#[test]
+fn a_holder_alone_that_cannot_write_its_end_down_goes_once_it_can() {
+    jammed("quit:recorded");
+}
+
+/// Killed with its holder, as by a power cut: nobody can say what became of
+/// its programs. That holds the restore, and does not take the 15 seconds.
+#[test]
+fn a_seat_that_is_lost_is_not_waited_for() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.kill();
+    assert!(tab.holder.kill());
+    product.wait("the holder stayed", RECLAIM, || !tab.holder.is_running());
+    let heard = product.next_start();
+    assert!(heard.contains("restore deferred"), "{heard}");
+    let took = product.quit();
+    assert!(took < Duration::from_secs(8), "{took:?}");
+    let heard = product.next_start();
+    assert!(heard.contains(&format!("terminal {} is not confirmed", tab.id)), "{heard}");
 }

@@ -89,8 +89,16 @@ pub struct Request {
     pub epoch: Uuid,
     pub writer: ProcessId,
     pub targets: Vec<Target>,
+    /// The start of the computer it was asked in, where the system names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot: Option<[u8; 16]>,
 }
 impl Request {
+    /// The computer has been started again since. Nothing that ran then runs
+    /// now. `false`: not, or it cannot be told.
+    pub fn from_before(&self) -> bool {
+        matches!((self.boot, super::identity::boot()), (Some(then), Ok(now)) if then != now)
+    }
     fn target(&self, birth: Uuid) -> Option<&Target> {
         self.targets.iter().find(|t| t.birth == birth)
     }
@@ -179,7 +187,7 @@ impl Seat {
         matches!(self, Seat::Reclaimed(_) | Seat::Gone(_))
     }
     /// Whether time alone can still change it.
-    fn moving(&self) -> bool {
+    pub fn moving(&self) -> bool {
         !self.confirmed() && *self != Seat::Lost
     }
 }
@@ -349,7 +357,7 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     if new.is_empty() {
         return Ok(asked);
     }
-    let request = Request { version: VERSION, id: Uuid::new_v4(), epoch, writer, targets: new };
+    let request = Request { version: VERSION, id: Uuid::new_v4(), epoch, writer, targets: new, boot: super::identity::boot().ok() };
     let own = dir(area, request.id);
     if !directory(&quit(area))? {
         private(&quit(area))?;

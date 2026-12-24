@@ -2770,7 +2770,10 @@ impl Core {
         for pty in &shells {
             pty.end();
         }
-        self.backend.settle();
+        for note in self.backend.settle() {
+            eprintln!("{note}");
+            self.audit("server", "server", &note);
+        }
     }
 
     /// What became of the save that was just made. Waits for it.
@@ -3653,8 +3656,9 @@ mod tests {
         fn quit_saved(&self, how: Save) {
             self.ending.lock().unwrap().push(format!("{how:?}"));
         }
-        fn settle(&self) {
+        fn settle(&self) -> Vec<String> {
             self.ending.lock().unwrap().push("settle".to_owned());
+            vec!["a note".to_owned()]
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {

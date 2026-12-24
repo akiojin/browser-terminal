@@ -6,105 +6,139 @@
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
     holder::Controller,
-    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word},
+    shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Word},
     Writer, RECORDS, STATE,
 };
 use crate::update::build;
 use std::{
     fs, io,
     path::Path,
+    thread,
     time::{Duration, Instant},
 };
 
+/// How long a start waits for seats that are just ending.
+const JUST_ENDING: Duration = Duration::from_secs(3);
+const LOOK: Duration = Duration::from_millis(50);
+
 /// One quit of this process.
-#[derive(Default)]
 pub(super) struct Quit {
     requests: Vec<Request>,
-    save: Option<Save>,
-}
-
-fn complain(what: &str, why: impl std::fmt::Display) {
-    eprintln!("quit: {what}: {why}");
+    /// Output is to be on disk at all.
+    persist: bool,
+    /// What went wrong, for the record.
+    notes: Vec<String>,
 }
 
 impl Quit {
     /// No seat is started from now on. Without a request the seats are ended
     /// directly, by the one who asked.
-    pub(super) fn begin(controller: &Controller, area: &Path) -> Self {
+    pub(super) fn begin(controller: &Controller, area: &Path, persist: bool) -> Self {
+        let mut notes = vec![];
         let accepted = controller.held().and_then(|held| {
             for seat in held.unknown {
-                complain(&seat, "what runs there cannot be told");
+                notes.push(format!("quit: what runs in terminal {seat} cannot be told"));
             }
             shutdown::accept(area, controller.epoch(), held.targets)
         });
         build::die_at("quit:recorded");
+        let requests = accepted.unwrap_or_else(|e| {
+            notes.push(format!("{NOT_ACCEPTED}: {e}"));
+            vec![]
+        });
         Self {
-            requests: accepted.unwrap_or_else(|e| {
-                complain("the request to end the terminals is not on record", e);
-                vec![]
-            }),
-            save: None,
+            requests,
+            persist,
+            notes,
         }
     }
 
+    /// There was nobody to ask.
+    pub(super) fn refused(why: io::Error) -> Self {
+        Self {
+            requests: vec![],
+            persist: true,
+            notes: vec![format!("{NOT_ACCEPTED}: {why}")],
+        }
+    }
+
+    pub(super) fn notes(self) -> Vec<String> {
+        self.notes
+    }
+
     pub(super) fn saved(&mut self, area: &Path, save: Save) {
-        self.save = Some(save);
         for request in &self.requests {
             if let Err(e) = shutdown::saved(area, request, save) {
-                complain("the outcome of the save is not on record", e);
+                self.notes.push(format!(
+                    "quit: the outcome of the save is not on record: {e}"
+                ));
             }
         }
     }
 
     /// Until `until` for what is not over yet; the rest goes on without us.
-    pub(super) fn end(self, controller: &Controller, area: &Path, until: Instant) {
+    pub(super) fn end(self, controller: &Controller, area: &Path, until: Instant) -> Vec<String> {
+        let mut notes = self.notes;
         if self.requests.is_empty() {
-            return;
+            return notes;
         }
-        let mut standing = vec![];
-        loop {
-            for request in &self.requests {
-                see(controller, area, request);
-            }
-            let left = until.saturating_duration_since(Instant::now());
-            let (now, recorded) = shutdown::wait(area, &self.requests, left.min(ROUND));
-            standing = now;
-            let open = standing.iter().any(|s| !s.open().is_empty());
-            if !open || left.is_zero() {
-                if let Err(e) = recorded {
-                    complain("what is left is not on record", e);
-                }
-                break;
-            }
+        wait(controller, area, &self.requests, until);
+        let (standing, recorded) = shutdown::wait(area, &self.requests, Duration::ZERO);
+        if let Err(e) = recorded {
+            notes.push(format!("quit: what is left is not on record: {e}"));
         }
         for s in &standing {
             // (One that has something to say is for the next start.)
-            if s.open().is_empty() && matches!(s.saved, Word::Is(Save::Done | Save::NotKept)) {
-                forget(controller, area, s);
+            if s.open().is_empty() && said(s, self.persist).is_empty() {
+                notes.extend(forget(controller, area, s));
             }
         }
-        tidy(controller, area);
+        notes.extend(tidy(controller, area));
+        notes
     }
 }
-/// A holder is looked at again after that long.
-const ROUND: Duration = Duration::from_millis(500);
+/// Why the seats are only ended directly.
+const NOT_ACCEPTED: &str = "quit: the request to end the terminals is not on record";
+
+/// For as long as time can still change something.
+fn wait(controller: &Controller, area: &Path, requests: &[Request], until: Instant) {
+    loop {
+        let mut moving = false;
+        for request in requests {
+            see(controller, area, request);
+            let seats = shutdown::standing(area, request).seats;
+            moving |= seats.iter().any(|(_, seat)| seat.moving());
+        }
+        if !moving || Instant::now() >= until {
+            return;
+        }
+        thread::sleep(LOOK);
+    }
+}
 
 /// What this process sees for itself of the seats that nobody has confirmed.
 fn see(controller: &Controller, area: &Path, request: &Request) {
+    let before = request.from_before();
     for (target, seat) in shutdown::standing(area, request).seats {
         if seat.confirmed() || target.holder.is_running() {
             continue;
         }
-        if controller.over(&target).is_ok() {
-            let _ = shutdown::gone(area, target.birth, "its holder had ended it, and is gone");
+        if controller.over(&target, before).is_ok() {
+            let evidence = if before {
+                "the computer was started again"
+            } else {
+                "its holder had ended it, and is gone"
+            };
+            let _ = shutdown::gone(area, target.birth, evidence);
         }
     }
 }
 
-fn forget(controller: &Controller, area: &Path, standing: &Standing) {
+/// Only of one of which everything is confirmed. Returned: what went wrong.
+fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<String> {
     let cleared = (|| {
         for target in &standing.request.targets {
-            controller.over(target)?;
+            controller.over(target, true)?;
             let record = format!("{}.json", target.birth);
             match fs::remove_file(area.join(STATE).join(RECORDS).join(record)) {
                 Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
@@ -113,24 +147,23 @@ fn forget(controller: &Controller, area: &Path, standing: &Standing) {
         }
         shutdown::clear(area, &standing.request).map(drop)
     })();
-    if let Err(e) = cleared {
-        complain("what is left of the terminals stays", e);
-    }
+    cleared
+        .err()
+        .map(|e| format!("quit: what is left of the terminals stays: {e}"))
 }
 
-fn tidy(controller: &Controller, area: &Path) {
+fn tidy(controller: &Controller, area: &Path) -> Option<String> {
     let _ = fs::remove_dir(area.join(STATE).join(RECORDS)); // (only if it is empty)
-    if let Err(e) = shutdown::sweep(area) {
-        complain("clearing up", e);
-    }
+    let swept = shutdown::sweep(area);
     controller.tidy();
+    swept.err().map(|e| format!("quit: clearing up: {e}"))
 }
 
 /// Before anything is restored: what became of quits that were not seen to
 /// their end. One of which everything is confirmed is over with this.
 /// Returned: what the user is to know, a line each. Only for the owner of
-/// the data directory.
-pub fn look_back(writer: &Writer) -> Vec<String> {
+/// the data directory. `persist`: output is to be on disk at all.
+pub fn look_back(writer: &Writer, persist: bool) -> Vec<String> {
     let Some(area) = writer.area() else {
         return vec![];
     };
@@ -165,39 +198,49 @@ pub fn look_back(writer: &Writer) -> Vec<String> {
         }
     };
     if let Err(e) = shutdown::share(area) {
-        complain("the last quit", e);
+        lines.push(format!("the last quit: {e}"));
     }
-    for request in readable {
-        see(&controller, area, &request);
-        let standing = shutdown::standing(area, &request);
-        lines.extend(said(&standing));
+    wait(
+        &controller,
+        area,
+        &readable,
+        Instant::now() + JUST_ENDING,
+    );
+    for request in &readable {
+        let standing = shutdown::standing(area, request);
+        for line in said(&standing, persist) {
+            // (Two of them can name the same seat.)
+            if !lines.contains(&line) {
+                lines.push(line);
+            }
+        }
         if standing.open().is_empty() {
-            forget(&controller, area, &standing);
+            lines.extend(forget(&controller, area, &standing));
         }
     }
-    tidy(&controller, area);
+    lines.extend(tidy(&controller, area));
     lines
 }
 
 /// The save and the seats apart: neither says anything about the other.
-fn said(standing: &Standing) -> Vec<String> {
-    let seat = |target: &Target| target.seat.clone();
+fn said(standing: &Standing, persist: bool) -> Vec<String> {
     let mut lines = vec![];
     match standing.saved {
         Word::Is(Save::Done | Save::NotKept) => {}
         Word::Is(Save::Failed) => lines.push("the last quit: the tabs were not saved".into()),
-        _ => lines.push(
-            "the last quit: it was cut off before the tabs were saved; their last output may be not saved".into(),
-        ),
+        _ => lines.push("the last quit: it was cut off before the tabs were saved".into()),
     }
-    for (target, seat_is) in &standing.seats {
-        let id = seat(target);
-        match seat_is {
+    // What came after a save that went well is lost with every shell that is
+    // ended, held or not.
+    let count = persist && standing.saved != Word::Is(Save::Done);
+    for (target, seat) in &standing.seats {
+        let id = &target.seat;
+        match seat {
             Seat::Reclaimed(Reclaim {
                 unsaved_bytes: lost @ 1..,
                 ..
-            }) => lines.push(format!(
-                "the last quit: {lost} bytes of the output of {id} were not saved"
+            }) if count => lines.push(format!(
+                "the last quit: {lost} bytes of the output of terminal {id} were not saved"
             )),
             Seat::Reclaimed(_) | Seat::Gone(_) => {}
             Seat::Failed(Reclaim {

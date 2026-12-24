@@ -629,7 +629,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let pending = Arc::new(supervisor::RestoreHold::default());
     // A quit that was not seen to its end holds the restore only for as long
     // as a terminal of it is not confirmed to be over (BT-005 FR-21).
-    let last_quit = if on_trial { vec![] } else { last_quit(&writer) };
+    let last_quit = if on_trial { vec![] } else { last_quit(&writer, cfg.persist_sessions) };
     let deferred = if on_trial { None } else { supervisor::check(&area).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
@@ -1144,12 +1144,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
 }
 
-fn last_quit(writer: &supervisor::Writer) -> Vec<String> {
+fn last_quit(writer: &supervisor::Writer, persist: bool) -> Vec<String> {
     #[cfg(any(windows, target_os = "macos"))]
-    return supervisor::host::look_back(writer);
+    return supervisor::host::look_back(writer, persist);
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = writer;
+        let _ = (writer, persist);
         vec![]
     }
 }

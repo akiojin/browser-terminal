@@ -206,6 +206,8 @@ struct Reply {
 
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
+/// The end of the program is confirmed, and of all that it had started.
+const FINISHED: &str = "finished";
 
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
@@ -332,10 +334,10 @@ impl<'a> Controller<'a> {
         intent.check(&dir)?;
         require(intent.birth == birth, "seat was replaced")?;
         let holder = identity(&dir)?;
-        if !dir.join("finished").try_exists()? {
+        if !dir.join(FINISHED).try_exists()? {
             self.request(&dir, &intent, Action::Stop)?;
         }
-        let done: Status = load(&dir.join("finished"))?;
+        let done: Status = load(&dir.join(FINISHED))?;
         require(
             done.exited && done.birth == birth && done.holder == holder,
             "unconfirmed shutdown",
@@ -699,6 +701,7 @@ pub fn run() -> io::Result<()> {
     // (Never locked while a host is waited for: the end by a request on disk
     // does not depend on one.)
     let seat: Arc<Mutex<Option<Seat>>> = Arc::default();
+    let mut unsaid = None;
     requests.serve(|link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
@@ -735,11 +738,16 @@ pub fn run() -> io::Result<()> {
                 let (output, typing) = channels
                     .take()
                     .ok_or_else(|| io::Error::other("no channels"))?;
-                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
-                    .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
-                stream::serve(gate.clone(), output, live.kept.clone())?;
+                let not_started = |e: &io::Error| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string()));
+                // (Before the program: one that nobody watches must not start.)
+                reclaim::watch(gate.clone(), birth, seat.clone()).inspect_err(not_started)?;
+                let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing).inspect_err(not_started)?;
+                if let Err(e) = stream::serve(gate.clone(), output, live.kept.clone()) {
+                    live.end()?;
+                    not_started(&e);
+                    return Err(e);
+                }
                 *seat.lock().unwrap() = Some(live);
-                reclaim::watch(gate.clone(), birth, seat.clone())?;
                 finished = false;
             }
             let stop = matches!(request.action, Action::Stop);
@@ -750,9 +758,14 @@ pub fn run() -> io::Result<()> {
                     .ok_or_else(|| io::Error::other("no active PTY"))?
                     .act(request.action, &gate.intent.birth)?;
                 if stop {
+                    // Nothing is left to be asked for after this: the process
+                    // ends, and leaves its word behind as soon as it can.
                     drop(seat.take());
-                    save(&gate.dir.join("finished"), &done.0.status)?;
                     finished = true;
+                    if let Err(e) = save(&gate.dir.join(FINISHED), &done.0.status) {
+                        unsaid = Some(done.0.status);
+                        return Err(e);
+                    }
                 }
                 done
             };
@@ -764,6 +777,9 @@ pub fn run() -> io::Result<()> {
         let _ = exchange();
         finished
     });
+    if let Some(status) = unsaid {
+        reclaim::say(&gate, birth, Some(&status), None);
+    }
     reclaim::leave(birth);
     Ok(())
 }

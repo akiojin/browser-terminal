@@ -8,8 +8,10 @@ use super::{
 
 /// Between two looks.
 const EVERY: Duration = Duration::from_millis(500);
-/// How often the last word is tried again, where the disk refuses it.
-const TRIES: u32 = 20;
+/// How long a holder without a program lives on for a disk that refuses its
+/// word. Without that word nobody can tell later that its seat is over, and
+/// the tabs are not restored.
+const SAY: Duration = Duration::from_secs(600);
 
 /// Starts with the program of the seat, and ends with this process.
 pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>) -> io::Result<()> {
@@ -28,7 +30,7 @@ pub(super) fn watch(gate: Arc<Gate>, birth: Uuid, seat: Arc<Mutex<Option<Seat>>>
             // finds it done.
             let mut seat = seat.lock().unwrap_or_else(|e| e.into_inner());
             let Some(live) = seat.take() else {
-                return; // (it is ending already, by a direct request)
+                return; // (a direct request ended it: this process ends too)
             };
             reclaim(&gate, birth, live, reason);
             leave(birth);
@@ -45,17 +47,28 @@ fn reclaim(gate: &Gate, birth: Uuid, mut live: Seat, reason: Reason) {
         output.kept() as u64 + output.lost()
     };
     drop(live);
-    let recorded = ended.and_then(|()| save(&gate.dir.join("finished"), &status));
     let word = Reclaim {
         reason,
-        outcome: match recorded {
+        outcome: match &ended {
             Ok(()) => Outcome::Reclaimed,
             Err(e) => Outcome::Unconfirmed(e.to_string()),
         },
         unsaved_bytes,
     };
-    for _ in 0..TRIES {
-        if shutdown::reclaimed(&gate.intent.area, birth, &word).is_ok() {
+    say(gate, birth, ended.is_ok().then_some(&status), Some(&word));
+}
+
+/// The last of a holder: in its folder that the end is confirmed, and its
+/// word to those who asked. Each is tried for itself.
+pub(super) fn say(gate: &Gate, birth: Uuid, status: Option<&Status>, word: Option<&Reclaim>) {
+    let until = Instant::now() + SAY;
+    let (mut finished, mut told) = (status.is_none(), word.is_none());
+    loop {
+        finished = finished
+            || status.is_some_and(|status| save(&gate.dir.join(FINISHED), status).is_ok());
+        told = told
+            || word.is_some_and(|word| shutdown::reclaimed(&gate.intent.area, birth, word).is_ok());
+        if finished && told || Instant::now() > until {
             return;
         }
         thread::sleep(EVERY);
