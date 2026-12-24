@@ -59,6 +59,43 @@ impl Controller<'_> {
         Ok(held)
     }
 
+    /// Every start that is there, or of which an open request (`asked`) has
+    /// to hear; `true`: nothing of its program runs any more. An error: that
+    /// cannot be told of all of them.
+    pub fn there(&self, asked: &[Target]) -> io::Result<Vec<(Target, bool)>> {
+        let held = self.held()?;
+        let not = |seat: &str, why| io::Error::other(format!("terminal {seat}: {why}"));
+        for seat in &held.unknown {
+            match self.look(seat).now {
+                left::Now::Gone => {}
+                left::Now::Here(_) => return Err(not(seat, "it has only just started".into())),
+                left::Now::Unsure(why) => return Err(not(seat, why)),
+            }
+        }
+        let mut all = held.targets;
+        all.extend(asked.iter().filter(|a| !all.contains(a)).cloned().collect::<Vec<_>>());
+        let mut there = vec![];
+        for target in all {
+            let ended = match target.holder.is_running() {
+                true => match self.look(&target.seat).now {
+                    left::Now::Here(status) => status.exited,
+                    // (It went just now.)
+                    left::Now::Gone => true,
+                    left::Now::Unsure(why) => return Err(not(&target.seat, why)),
+                },
+                false => match self.over(&target, false) {
+                    Ok(_) => true,
+                    Err(why) => return Err(not(&target.seat, why.to_string())),
+                },
+            };
+            if !target.holder.is_running() && ended && !asked.contains(&target) {
+                continue; // (Nothing is left of it.)
+            }
+            there.push((target, ended));
+        }
+        Ok(there)
+    }
+
     /// Whether this start of the seat is over, all of it: its holder is gone,
     /// and had confirmed the end of what ran there or left nothing of it
     /// running. What it left goes now, if

@@ -42,6 +42,28 @@ pub fn check(dir: &Path) -> Result<(), String> {
     ))
 }
 
+/// Whether this process has its tabs' terminals kept by a process of their
+/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
+/// other has that choice before its conditions are met (BT-001 FR-16).
+pub fn keeps() -> bool {
+    let lab = cfg!(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ));
+    lab && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1")
+}
+
+/// Terminals that an earlier server left behind: whoever keeps its own can
+/// look at them seat by seat (BT-003 FR-86), and nobody else may start
+/// anything beside them.
+pub fn left_behind(area: &Path) -> Result<(), String> {
+    if keeps() {
+        return Ok(());
+    }
+    check(area)
+}
+
 /// Ready and Commit must both reject unknown state in the real store.
 /// Only disposable trials supply a separate, explicit inventory for now.
 pub fn check_trial(area: &Path) -> Result<(), String> {
@@ -187,7 +209,7 @@ pub mod replay;
 pub mod output;
 // Files and decisions only (BT-005 FR-21).
 pub mod shutdown;
-// What a manual rollback asks and ends first (BT-002 FR-48). Nothing calls it yet.
+// What a manual rollback asks and ends first (BT-002 FR-48).
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod rollback;
 

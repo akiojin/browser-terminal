@@ -110,7 +110,7 @@ impl Controller<'_> {
         }
     }
 
-    fn look(&self, seat: &str) -> Found {
+    pub(super) fn look(&self, seat: &str) -> Found {
         let mut birth = None;
         let now = self
             .judge(seat, &mut birth)

@@ -12,7 +12,12 @@
 //! after `Ok` may the caller swap it. Whatever comes in between, it can be
 //! called again and goes on from what is on record.
 use super::shutdown::{self, Request, Save, Seat, Standing, Target, Word};
-use std::{collections::BTreeMap, io, path::Path, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    path::Path,
+    time::Duration,
+};
 use uuid::Uuid;
 
 /// A seat that is there, as its holder, its directory and the store tell of
@@ -35,9 +40,12 @@ pub trait Holders {
     /// ended too. `Err`: that cannot be told completely — one that does not
     /// answer and has left no record, a directory that cannot be read.
     fn seats(&mut self) -> io::Result<Vec<Held>>;
+    /// Take in what the holders have and save it, before any end is on
+    /// record. What cannot be saved now is no reason to end anything.
+    fn prepare(&mut self) -> io::Result<()>;
     /// The final save of these seats, history and what the holders still
-    /// have or have left behind.
-    fn save(&mut self, seats: &[Held]) -> Save;
+    /// have or have left behind, and the starts (`birth`) whose output is in it.
+    fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>);
     /// Take away what is left of a start that is confirmed to have ended:
     /// the seat's directory and the copy of the holder. Asked again, also for
     /// one of which nothing is left, it goes on where it was cut off; until
@@ -72,6 +80,8 @@ pub enum Refused {
     /// They are not the seats the user agreed to. Nothing more was asked to
     /// end: show them and ask again.
     Changed(Changes),
+    /// What the holders have could not be saved. Nothing more was asked to end.
+    NotSaved(String),
     /// The end could not be put on record, and nothing more was asked to end.
     /// (A host that quits ends its seats all the same, BT-005 FR-21. Here
     /// there is no need to: everything can stay as it is.)
@@ -116,11 +126,13 @@ pub fn make_way(
     }
     let mut way = Way { area, asked: vec![], told: BTreeMap::new(), saved: now.iter().filter(|s| s.ended).cloned().collect() };
     if !now.is_empty() {
+        holders.prepare().map_err(|e| Refused::NotSaved(e.to_string()))?;
         let targets = now.iter().map(|s| s.target.clone()).collect();
         way.asked = shutdown::accept(area, epoch, targets).map_err(|e| Refused::NotAccepted(e.to_string()))?;
         // BT-005 FR-21: accepted first, then saved; the seats do not live on for it.
         // (Not on record: the holders wait for this process, or their grace.)
-        let _ = way.record(holders.save(&now));
+        let (how, of) = holders.save(&now);
+        let _ = way.record(how, &of);
         let _ = shutdown::wait(area, &way.asked, limit);
     }
     way.finish(holders)
@@ -140,17 +152,17 @@ struct Way<'a> {
     /// The requests of this attempt.
     asked: Vec<Request>,
     /// How the final save went, where the newest word could not be put on record.
-    told: BTreeMap<Uuid, Save>,
+    told: BTreeMap<Uuid, (Save, BTreeSet<Uuid>)>,
     /// The seats that had ended before the final save: all of their output is in it.
     saved: Vec<Held>,
 }
 impl Way<'_> {
     /// Whether it is on record.
-    fn record(&mut self, how: Save) -> io::Result<()> {
+    fn record(&mut self, how: Save, of: &BTreeSet<Uuid>) -> io::Result<()> {
         let mut result = Ok(());
         for request in &self.asked {
-            self.told.insert(request.id, how);
-            match shutdown::saved(self.area, request, how) {
+            self.told.insert(request.id, (how, of.clone()));
+            match shutdown::saved(self.area, request, how, of) {
                 Ok(()) => drop(self.told.remove(&request.id)),
                 other => result = result.and(other),
             }
@@ -161,8 +173,9 @@ impl Way<'_> {
     fn standings(&self, requests: &[Request]) -> Vec<Standing> {
         let mut all: Vec<_> = requests.iter().map(|r| shutdown::standing(self.area, r)).collect();
         for shutdown in &mut all {
-            if let Some(how) = self.told.get(&shutdown.request.id) {
+            if let Some((how, of)) = self.told.get(&shutdown.request.id) {
                 shutdown.saved = Word::Is(*how);
+                shutdown.covered = of.iter().map(Uuid::to_string).collect();
             }
         }
         all
@@ -177,10 +190,13 @@ impl Way<'_> {
         let mut ended = look(holders)?;
         ended.retain(|s| s.ended && open.contains(&s.target) && !s.target.holder.is_running());
         let late: Vec<_> = ended.iter().filter(|s| !self.saved.iter().any(|b| b.target == s.target)).cloned().collect();
-        if !late.is_empty() && holders.save(&late) == Save::Failed {
-            // (Not on record: the next attempt would take the first word for
-            // the last. It finds these seats as they are now.)
-            self.record(Save::Failed)?;
+        if !late.is_empty() {
+            let (how, of) = holders.save(&late);
+            if how == Save::Failed {
+                // (Not on record: the next attempt would take the first word for
+                // the last. It finds these seats as they are now.)
+                self.record(how, &of)?;
+            }
         }
         let mut result = Ok(());
         for seat in &ended {

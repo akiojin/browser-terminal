@@ -32,6 +32,10 @@ use super::manifest::{Installed, STORE_FORMAT};
 use super::version::Version;
 use super::{build, local, stage};
 use crate::config::{self, Config};
+use bt_install::selection::Slot;
+
+#[cfg(any(windows, target_os = "macos"))]
+mod kept;
 
 /// `update apply --confirm`: the sessions are listed with a ticket, and
 /// nothing was ended. Also: the update needs a consent that was not given.
@@ -244,8 +248,7 @@ fn stage_only(cfg: &Config) -> (Vec<String>, i32) {
     }
 }
 
-fn rollback(dir: &std::path::Path) -> Result<String, String> {
-    use std::io::Write;
+fn rollback(loaded: &config::Loaded) -> Result<String, String> {
     use crate::store;
     let (install, slot) = crate::install::current_install().ok_or("rollback requires an installed copy")?;
     let busy = "stop the host and finish any update before rollback";
@@ -259,19 +262,24 @@ fn rollback(dir: &std::path::Path) -> Result<String, String> {
     }
     // A different install can use this store even when both of our
     // install locks are free. Keep ownership through consent and swap.
-    let dir = crate::supervisor::data_dir(dir)?;
-    let writer = crate::supervisor::Writer::default();
+    let dir = crate::supervisor::data_dir(&loaded.dir)?;
+    let writer = std::sync::Arc::new(crate::supervisor::Writer::default());
     writer.acquire(&dir)?;
-    crate::supervisor::check(&dir)?;
+    crate::supervisor::left_behind(&dir)?;
     let reading = store::read_store(&store::store_path(&dir));
     if reading.failure.is_some() { return Err("cannot reliably count affected sessions".into()); }
     let affected = reading.bindings.values().filter(|b| b.profile_ref.is_some() || b.assignment != 0).count();
     let mut deferred = None;
     let swapped = super::permit::manual_rollback(&install, &current, affected, |warning| {
-        println!("{warning}");
-        print!("Switch to slot {previous}? Type ROLLBACK to confirm: ");
-        let mut line = String::new();
-        if std::io::stdout().flush().is_err() || std::io::stdin().read_line(&mut line).is_err() || line.trim() != "ROLLBACK" {
+        let agree = || confirmed(warning, previous);
+        #[cfg(any(windows, target_os = "macos"))]
+        if crate::supervisor::keeps() {
+            return kept::make_way(loaded, &dir, &writer, agree).unwrap_or_else(|why| {
+                deferred = Some(why);
+                false
+            });
+        }
+        if !agree() {
             return false;
         }
         deferred = crate::supervisor::check(&dir).err();
@@ -281,11 +289,19 @@ fn rollback(dir: &std::path::Path) -> Result<String, String> {
     swapped.map(|_| format!("selected slot {previous}")).ok_or_else(|| "rollback cancelled".into())
 }
 
+fn confirmed(warning: &str, previous: Slot) -> bool {
+    use std::io::Write;
+    println!("{warning}");
+    print!("Switch to slot {previous}? Type ROLLBACK to confirm: ");
+    let mut line = String::new();
+    std::io::stdout().flush().is_ok() && std::io::stdin().read_line(&mut line).is_ok() && line.trim() == "ROLLBACK"
+}
+
 fn run(command: &Command) -> (Vec<String>, i32) {
     let cfg_path = command.config.clone().unwrap_or_else(config::default_config_path);
     // Asking never creates a config.
     let cfg = match config::load_existing(&cfg_path) {
-        Ok(loaded) if command.verb == Verb::Rollback => return match rollback(&loaded.dir) {
+        Ok(loaded) if command.verb == Verb::Rollback => return match rollback(&loaded) {
             Ok(message) => (vec![message], 0),
             Err(message) => (vec![message], EXIT_FAILED),
         },

@@ -3,7 +3,7 @@ use super::*;
 use crate::update::process::ProcessId;
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fs,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -40,6 +40,10 @@ struct Lab {
     looks: usize,
     fails_at: usize,
     save: Save,
+    /// Nothing can be saved, and that is known before.
+    full: bool,
+    /// The requests that were there before this attempt.
+    before: usize,
     /// The seats that end when they are told that the save is over.
     obey: fn(&Target) -> bool,
     calls: Vec<String>,
@@ -55,7 +59,7 @@ impl Lab {
         let area = std::env::temp_dir().join(format!("bt-rollback-{}", Uuid::new_v4()));
         fs::create_dir_all(&area).unwrap();
         let mut lab = Lab {
-            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
+            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, full: false, before: 0, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
         };
         for i in 0..n {
             let seat = lab.seat(&format!("{i:08x}"));
@@ -79,6 +83,7 @@ impl Lab {
         let area = self.area.clone();
         let asked = Cell::new(0);
         let want = self.seats.clone();
+        self.before = shutdown::requests(&area).map_or(0, |found| found.readable.len());
         let result = make_way(&area, Uuid::new_v4(), self, limit, |shown| {
             asked.set(asked.get() + 1);
             assert_eq!(shown, want, "all of them are shown");
@@ -117,7 +122,14 @@ impl Holders for Lab {
         }
         Ok(self.seats.clone())
     }
-    fn save(&mut self, seats: &[Held]) -> Save {
+    fn prepare(&mut self) -> io::Result<()> {
+        assert_eq!(shutdown::requests(&self.area).unwrap().readable.len(), self.before, "before the end is on record");
+        if self.full {
+            return Err(io::Error::other("no space"));
+        }
+        Ok(())
+    }
+    fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>) {
         // BT-005 FR-21: it is on record before anything is saved.
         let asked = shutdown::requests(&self.area).unwrap().readable;
         let named = |s: &Held| asked.iter().any(|r| r.targets.contains(&s.target));
@@ -144,7 +156,8 @@ impl Holders for Lab {
             });
         }
         let first = !self.calls[..self.calls.len() - 1].iter().any(|c| c.starts_with("save"));
-        self.late_save.filter(|_| !first).unwrap_or(self.save)
+        let how = self.late_save.filter(|_| !first).unwrap_or(self.save);
+        (how, seats.iter().map(|s| s.target.birth).collect())
     }
     fn release(&mut self, ended: &Target) -> io::Result<()> {
         self.calls.push(format!("release {}", ended.seat));
@@ -157,6 +170,16 @@ impl Holders for Lab {
             _ => Ok(()),
         }
     }
+}
+
+#[test]
+fn nothing_ends_where_its_output_cannot_be_saved() {
+    let mut lab = Lab::new(2);
+    lab.full = true;
+    assert_eq!(lab.go(true), Err(Refused::NotSaved("no space".into())));
+    assert!(lab.untouched());
+    lab.full = false;
+    assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Done)]));
 }
 
 #[test]
@@ -434,8 +457,8 @@ fn a_later_word_on_the_save_holds() {
     let area = lab.area.clone();
     let targets = vec![lab.seats[0].target.clone()];
     let asked = shutdown::accept(&area, Uuid::new_v4(), targets).unwrap();
-    let mut way = Way { area: &area, told: [(asked[0].id, Save::Done)].into(), asked, saved: vec![] };
-    way.record(Save::Failed).unwrap();
+    let mut way = Way { area: &area, told: [(asked[0].id, (Save::Done, BTreeSet::new()))].into(), asked, saved: vec![] };
+    way.record(Save::Failed, &BTreeSet::new()).unwrap();
     assert_eq!(way.standings(&way.asked)[0].saved, Word::Is(Save::Failed));
 }
 

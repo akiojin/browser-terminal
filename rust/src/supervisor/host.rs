@@ -4,7 +4,9 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
+mod aside;
 mod quit;
+pub use aside::{listed, Aside};
 pub use quit::look_back;
 
 use super::holder::{forget_visitors, left::Now, Controller, Status, Typing};
@@ -53,6 +55,8 @@ struct Host {
     seats: Seats,
     /// No program is started any more.
     closing: AtomicBool,
+    /// Nothing is ended from here (see [`Aside`]).
+    aside: bool,
     records: PathBuf,
     area: [u8; 16],
     boot: [u8; 16],
@@ -69,6 +73,7 @@ pub struct Backend {
     host: OnceLock<Arc<Host>>,
     keep: Mutex<Keep>,
     quit: Mutex<Option<quit::Quit>>,
+    aside: bool,
 }
 
 enum Op {
@@ -127,7 +132,16 @@ impl Backend {
             host: OnceLock::new(),
             keep: Mutex::new(keep),
             quit: Mutex::default(),
+            aside: false,
         }
+    }
+
+    /// The starts that tabs of this host have.
+    fn taken(&self) -> std::collections::BTreeSet<Uuid> {
+        let taken = |seat: &Arc<Seat>| seat.taken.load(Ordering::Relaxed).then_some(seat.birth);
+        let host = self.host.get();
+        let seats = host.map(|host| host.seats.lock().unwrap().values().filter_map(taken).collect());
+        seats.unwrap_or_default()
     }
 
     /// Fails where a seat could not be told apart after a restart: then
@@ -147,6 +161,7 @@ impl Backend {
             writer: self.writer.clone(),
             seats: Mutex::default(),
             closing: AtomicBool::new(false),
+            aside: self.aside,
         };
         Ok(self.host.get_or_init(|| Arc::new(host)))
     }
@@ -323,10 +338,7 @@ impl PtyBackend for Backend {
     fn quit_saved(&self, how: Save) {
         if let (Some(area), Some(quit)) = (self.writer.area(), &mut *self.quit.lock().unwrap()) {
             // What this host has no tab for is not in its save.
-            let taken = |seat: &Arc<Seat>| seat.taken.load(Ordering::Relaxed).then_some(seat.birth);
-            let host = self.host.get();
-            let seats = host.map(|host| host.seats.lock().unwrap().values().filter_map(taken).collect());
-            quit.saved(area, how, &seats.unwrap_or_default());
+            quit.saved(area, how, &self.taken());
         }
     }
 
@@ -485,6 +497,7 @@ impl Seat {
                     }
                     continue;
                 }
+                Some(Op::End | Op::Release) if self.host.aside => continue,
                 Some(Op::End) => {
                     let _ = self.host.controller().and_then(|c| c.end(&self.id));
                     continue;
