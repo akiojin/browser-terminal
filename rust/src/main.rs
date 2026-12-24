@@ -454,7 +454,8 @@ fn enter(args: &Args) -> Resident {
         restart::listen_early();
         let Some(installed) = &installed else { fail("--successor works only from an installed copy") };
         let loaded = config::load_existing(&cfg_path).map_err(|e| format!("the config cannot be used: {}", e.without_content()));
-        let quit = restart::take_turn(&installed.dir, id, loaded.as_ref().map(drop).map_err(Clone::clone)).unwrap_or_else(|why| fail(why));
+        let able = loaded.as_ref().map_err(Clone::clone).and_then(|loaded| supervisor::check_successor(&supervisor::data_dir(&loaded.dir)?));
+        let quit = restart::take_turn(&installed.dir, id, able).unwrap_or_else(|why| fail(why));
         if let (true, Ok(loaded)) = (quit, loaded) {
             let area = supervisor::data_dir(&loaded.dir).unwrap_or_else(|why| fail(why));
             let (lines, code) = supervisor::cli::quit_after(&loaded.cfg, &area);

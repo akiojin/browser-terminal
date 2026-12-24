@@ -882,6 +882,10 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
     // It answers before bt has given up: the shell comes to its tab, and gets
     // what was typed meanwhile.
     let (id, holder) = stopped();
+    // Nobody can hand it over yet: no restart, and nothing is changed.
+    let (code, said) = product.call("POST", "/restart", "{}").unwrap();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    assert!(code == 409 && said.contains(&id) && said.contains("being started just now"), "{code} {said}");
     product.type_line(&id, "echo late-$((20 + 1))");
     let longest = silence(&product, || thread::sleep(Duration::from_secs(1)));
     assert!(longest < Duration::from_secs(1), "{longest:?}");

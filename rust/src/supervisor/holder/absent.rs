@@ -154,6 +154,7 @@ fn question(dir: &Path, intent: &Intent, holder: ProcessId, deadline: Instant) -
         Ok((raw, more)) => State::Held { raw, more },
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
         Err(_) if !holder.is_running() => State::Lost,
+        Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => State::Silent("no answer in time".into()),
         Err(e) => State::Silent(e.to_string()),
     }
 }
@@ -220,11 +221,6 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     let area = host.area;
     let mut targets = Vec::new();
     let mut unreachable = Vec::new();
-    let forget = |birth: Uuid| {
-        let records = area.join(super::super::STATE).join(super::super::RECORDS);
-        let _ = fs::remove_file(records.join(format!("{birth}.json")));
-        let _ = fs::remove_dir(records);
-    };
     for one in found {
         match target(one) {
             // Nobody is there to act on a request. If nothing of it runs any
@@ -232,7 +228,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
             Some(target) if one.state == State::Lost => match host.clear(&target.seat, target.birth) {
                 Ok(()) => {
                     let _ = shutdown::gone(area, target.birth, "nothing of it runs any more");
-                    forget(target.birth);
+                    forget(area, target.birth);
                 }
                 Err(_) => unreachable.push(target.seat),
             },
@@ -251,7 +247,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     // One that hangs must not keep the others.
     thread::scope(|scope| {
         for target in &targets {
-            let (host, open, forget) = (&host, &open, &forget);
+            let (host, open) = (&host, &open);
             scope.spawn(move || {
                 let birth = target.birth.to_string();
                 if host.stop(&target.seat, &birth).is_err() {
@@ -259,7 +255,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
                     return;
                 }
                 let _ = shutdown::gone(area, target.birth, "ended by the operator's quit");
-                forget(target.birth);
+                forget(area, target.birth);
             });
         }
     });
@@ -270,7 +266,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
         let left: Vec<_> = standing.iter().flat_map(|s| s.open()).collect();
         open.retain(|target| left.contains(target));
     }
-    let held = !settle(area);
+    let held = !settle(&host);
     let mut open: Vec<_> = open.into_iter().map(|target| target.seat).collect();
     open.append(&mut unreachable);
     open.sort();
@@ -295,16 +291,28 @@ pub fn asked(area: &Path) -> Vec<String> {
     targets.map(|target| target.birth.to_string()).collect()
 }
 
+/// The recovery record of a start of which nothing is left.
+fn forget(area: &Path, birth: Uuid) {
+    let records = area.join(super::super::STATE).join(super::super::RECORDS);
+    let _ = fs::remove_file(records.join(format!("{birth}.json")));
+    let _ = fs::remove_dir(records);
+}
+
 /// Clear the requests of which every seat is confirmed, also those that an
 /// earlier writer did not get to clear. `false`: one is left, or it cannot
 /// be told.
-fn settle(area: &Path) -> bool {
+fn settle(host: &Controller) -> bool {
+    let area = host.area;
     for request in shutdown::requests(area).unwrap_or_default().readable {
         for target in shutdown::standing(area, &request).open() {
-            // Cut off between the two: a seat's place is cleared away only
-            // after its end was confirmed.
+            // Cut off between the two, or before the last of its files was
+            // gone: a seat's place is cleared away only after its end was
+            // confirmed.
+            let birth = target.birth.to_string();
+            let _ = placement::resume(&host.install, area, &target.seat, Some(&birth));
             if cleared(area, &target).unwrap_or(false) {
                 let _ = shutdown::gone(area, target.birth, "its place had been cleared away");
+                forget(area, target.birth);
             }
         }
         let _ = shutdown::clear(area, &request);
@@ -348,8 +356,7 @@ fn forget_all(area: &Path) -> io::Result<()> {
 
 /// The same where there is no seat any more. The caller owns the area.
 pub fn settle_requests(writer: &Writer) -> io::Result<bool> {
-    let (area, _) = writer.held.get().ok_or_else(|| io::Error::other("no data writer"))?;
-    Ok(settle(area))
+    Ok(settle(&Controller::new(writer)?))
 }
 
 fn target(one: &Found) -> Option<shutdown::Target> {

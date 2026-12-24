@@ -195,6 +195,12 @@ pub fn check_left(area: &Path) -> Result<(), String> {
     }
 }
 
+/// Whether the next host would go on with any of it: with something unknown
+/// among the seats it restores none.
+pub fn check_place(area: &Path) -> Result<(), String> {
+    seats(area).map(drop).map_err(|e| format!("the kept terminals cannot be told ({e})"))
+}
+
 fn seats(area: &Path) -> io::Result<Vec<String>> {
     let state = area.join(super::super::STATE);
     match state.symlink_metadata() {

@@ -118,7 +118,7 @@ pub async fn restart(host: Option<Arc<UpdateHost>>, coordinator: &Coordinator) -
     };
     let ending = would_end(&ticket);
     if !ending.is_empty() {
-        return refused(&format!("the programs in {} would end with it: they are not kept apart from this server. Nothing was changed", ending.join(", ")));
+        return refused(&format!("the programs in {} would end with it: they are not kept apart from this server, or are being started just now. Nothing was changed; try again when they have started, or close those tabs", ending.join(", ")));
     }
     match coordinator.update_proceed(Token::parse(&ticket.token())).await {
         HandoverStep::Saved => {}

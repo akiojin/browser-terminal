@@ -963,6 +963,31 @@ mod operator {
         assert!(!first.holder.is_running() && !area.0.join("pty-supervisor").exists());
     }
 
+    /// A file of a seat could not be removed when all had ended: the next
+    /// quit goes on with that, although nothing is left to be ended.
+    #[test]
+    fn a_seat_that_was_half_cleared_away_is_settled_by_the_next() {
+        let (area, first) = kept(None);
+        let place = area.0.join("pty-supervisor").join(SEAT);
+        let _ = fs::remove_file(place.join("lock"));
+        fs::create_dir(place.join("lock")).unwrap();
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("NOT confirmed to have ended: a1000001"), "{shown}");
+        assert!(!first.holder.is_running() && !first.shell.is_running());
+        // Its end is known, and it still has no other place.
+        for command in ["quit", "list"] {
+            let (all, code) = supervisor(&area, &[command]);
+            assert!(code != 0 && all.contains("A quit is not settled"), "{command}: {all}");
+        }
+        fs::remove_dir(place.join("lock")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
+        assert_eq!(fs::read_dir(area.install().join("holders")).unwrap().count(), 0);
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 0 && all.contains("no session is kept"), "{all}");
+    }
+
     /// Whoever is ended while it asks leaves a terminal that can be used.
     #[cfg(unix)]
     #[test]
