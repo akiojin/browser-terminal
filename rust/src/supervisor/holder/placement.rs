@@ -280,6 +280,20 @@ pub(super) fn abandon(
     shell: ProcessId,
 ) -> io::Result<()> {
     let _guard = guard(root)?;
+    if let Ok(note) = load::<Note>(&dir.join(LOGIN_END)) {
+        // (Nobody reads it after this.)
+        match note {
+            Note::Ended { how, reaped: true } => {
+                crate::log_info!("terminal {}: ended with its login ({how})", intent.seat)
+            }
+            Note::Ended { how, reaped: false } => {
+                crate::log_warn!("terminal {}: its login ended ({how}), its program not in time", intent.seat)
+            }
+            Note::Lost(why) => {
+                crate::log_warn!("terminal {}: the end of its login was not watched to the end: {why}", intent.seat)
+            }
+        }
+    }
     let path = receipt(&intent.area, &intent.seat);
     let done = Status {
         holder,

@@ -517,7 +517,7 @@ impl Seat {
             PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
             PtyEvent::Exited => {
                 let kept = sink_to.clone();
-                over.exited(watched && login::is_ending(), move || {
+                over.exited(move || watched && login::is_ending(), move || {
                     kept.output.lock().unwrap().finish();
                     kept.grown.notify_all();
                 });

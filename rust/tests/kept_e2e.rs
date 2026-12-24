@@ -29,7 +29,7 @@ struct Product {
     port: u16,
     child: Option<Child>,
     kept: bool,
-    /// Its holders end with the login. (They are told by [`Self::log_out`].)
+    /// Its holders end with the login. (A file tells them of that.)
     watch: bool,
 }
 impl Product {
@@ -580,6 +580,8 @@ fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
         assert_eq!((&tab["alive"], tab.get("held")), (&true.into(), None));
         product.wait("no shell", || product.begun(id));
         assert_ne!(product.pids(id), before);
+        let said = format!("terminal {id}: ended with its login (sign-out)");
+        assert!(product.log().contains(&said), "{}", product.log());
     }
     let past = product.json("GET", "/past-sessions", "").to_string();
     assert!(!ids.iter().any(|id| past.contains(id)), "{past}");
