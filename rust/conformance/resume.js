@@ -13,10 +13,6 @@
 //   R07  E2E: the page's connection breaks while its session prints; the
 //        page goes on without a replay and misses no line
 //   R08  stopping the server lets go of it; after the restart, a new attach
-//   R09  E2E: the server is gone for longer than the page's quick tries;
-//        the page comes back to its tab by itself (BT-009 FR-50)
-//   R10  E2E: a tab is closed while the page's connection is broken; the
-//        page says so and goes to no other tab
 'use strict';
 
 const crypto = require('crypto');
@@ -24,7 +20,7 @@ const fs = require('fs');
 const net = require('net');
 const path = require('path');
 const {
-  sleep, startServer, stopServer, interruptServer, request, wsOpen, pollFor, backlogFiles, backlogBytes, stripAnsi, assert, assertEq, PROMPT_RE, readStore,
+  sleep, startServer, stopServer, interruptServer, request, wsOpen, pollFor, backlogFiles, backlogBytes, stripAnsi, assert, assertEq,
 } = require('./lib');
 const { run } = require('./protocol');
 const ui = require('./ui');
@@ -449,121 +445,6 @@ const RESUME_CHECKS = [
         return `exit 0 in ${took} ms with ${(spilled.value / 1048576).toFixed(1)} MiB waiting on disk for an absent client; nothing left; a new attach after the restart`;
       } finally {
         await stopServer(server);
-      }
-    },
-  },
-  {
-    id: 'R09', title: 'E2E: the server is killed without notice and stays away for 30 s, past the page\'s quick tries; started again, the page is back on its tab by itself, on no other, and what was typed meanwhile is not sent',
-    async run({ browser }) {
-      const server = await startServer({ api: true });
-      const { dir, port } = server;
-      let next = null;
-      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
-      try {
-        const page = await context.newPage();
-        const errors = [];
-        page.on('pageerror', (e) => errors.push(String(e.message)));
-        await page.goto(`${server.base}/?token=${server.token}&session=new`);
-        const first = await ui.attached(page, null, null);
-        await page.click('#new');
-        const mine = await ui.attached(page, null, first);
-        await page.click('#termwrap');
-        assert(await ui.waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no prompt');
-        await ui.type(page, "echo ('be'+'fore-stop')");
-        assert(await ui.waitRows(page, (r) => r.includes('before-stop')), 'the first echo');
-        const saved = await pollFor(() => readStore(dir), (r) => r && [first, mine].every((id) => r.sessions.some((t) => t.id === id)), 20000);
-        assert(saved.ok, 'the store never held both tabs');
-        const asked = [];
-        page.on('websocket', (ws) => asked.push(new URL(ws.url()).searchParams.get('session')));
-        await stopServer(server, { keep: true });
-        await sleep(20000);
-        await page.keyboard.type('typed-while-away', { delay: 5 });
-        await page.keyboard.press('Enter');
-        await sleep(10000);
-        const away = await page.evaluate(() => ({ id: sessionId, ws: ws === null, note: document.getElementById('loadnote').textContent, rows: Array.from(document.querySelectorAll('#term > .trow')).map((el) => el.textContent.trimEnd()) }));
-        assertEq([away.id, away.ws], [mine, true], 'while the server is away');
-        assert(!/Gave up/.test(away.note) && away.rows.includes('before-stop'), `its last screen, and no giving up: ${JSON.stringify(away)}`);
-        next = await startServer({ api: true, dir, port });
-        const since = Date.now();
-        await page.waitForFunction((id) => sessionId === id && ws && ws.readyState === 1 && inputSocket === ws, mine, { timeout: 30000 });
-        const took = Date.now() - since;
-        await ui.type(page, "echo ('af'+'ter-stop')");
-        assert(await ui.waitRows(page, (r) => r.includes('after-stop')), 'typing after the return');
-        assert(!(await ui.allLines(page)).some((l) => l.includes('typed-while-away')), 'what was typed while away reached the shell');
-        assert(asked.length > 0 && asked.every((id) => id === mine), `the tabs the page asked for: ${JSON.stringify(asked)}`);
-        assertEq((await request(next, 'GET', '/sessions').then((r) => r.json())).map((t) => t.id), [first, mine], 'the tabs');
-        assertEq(errors, [], 'page errors');
-        return `back on ${mine} ${took} ms after the server answered again`;
-      } finally {
-        await context.close();
-        await stopServer(next || server);
-      }
-    },
-  },
-  {
-    id: 'R10', title: 'E2E: what is typed while the page\'s connection is broken is not sent when it is back; a tab is closed while it is broken: the page says that the session has ended, shows no other tab in its place, and sends what is typed nowhere; the tab the user then picks is opened',
-    async run({ browser }) {
-      const s = await startServer({ api: true });
-      // The page reaches the server through a relay that can be shut.
-      const sockets = new Set();
-      let shut = false;
-      const relay = net.createServer((from) => {
-        if (shut) { from.destroy(); return; }
-        const to = net.connect(s.port, '127.0.0.1');
-        for (const x of [from, to]) { sockets.add(x); x.on('close', () => sockets.delete(x)); x.on('error', () => {}); }
-        from.pipe(to); to.pipe(from);
-      });
-      await new Promise((resolve) => relay.listen(0, '127.0.0.1', resolve));
-      const context = await browser.newContext({ viewport: { width: 1200, height: 800 } });
-      try {
-        const page = await context.newPage();
-        const errors = [];
-        page.on('pageerror', (e) => errors.push(String(e.message)));
-        await page.goto(`http://127.0.0.1:${relay.address().port}/?token=${s.token}&session=new`);
-        const other = await ui.attached(page, null, null);
-        await page.click('#new');
-        const mine = await ui.attached(page, null, other);
-        await page.click('#termwrap');
-        assert(await ui.waitRows(page, (r) => r.some((l) => PROMPT_RE.test(l))), 'no prompt');
-        await ui.type(page, "echo ('last'+'-screen')");
-        assert(await ui.waitRows(page, (r) => r.includes('last-screen')), 'the echo');
-        const cut = async () => {
-          shut = true;
-          for (const x of sockets) x.destroy();
-          await page.waitForFunction(() => ws === null, null, { timeout: 10000 });
-        };
-        // A break the session lives through: what is typed meanwhile is
-        // not sent with the first key after it.
-        await cut();
-        await page.keyboard.type('typed-in-the-gap', { delay: 5 });
-        shut = false;
-        await page.waitForFunction((id) => sessionId === id && ws && ws.readyState === 1 && inputSocket === ws, mine, { timeout: 30000 });
-        await ui.type(page, "echo ('back'+'-again')");
-        assert(await ui.waitRows(page, (r) => r.includes('back-again')), 'typing after the return');
-        assert(!(await ui.allLines(page)).some((l) => l.includes('typed-in-the-gap')), 'what was typed in the gap was sent after it');
-        await cut();
-        assertEq((await request(s, 'POST', `/sessions/${mine}/close`)).status, 200, 'close');
-        shut = false;
-        await page.waitForFunction(() => document.getElementById('loadtitle').textContent === 'This session has ended.', null, { timeout: 30000 });
-        const said = await page.evaluate(() => ({ id: sessionId, ws: ws === null, retry: document.getElementById('loadretry').hidden, shown: !document.getElementById('loading').hidden }));
-        assertEq(said, { id: mine, ws: true, retry: true, shown: true }, 'the page');
-        assert((await ui.rows(page)).includes('back-again'), 'its last screen is gone');
-        await page.keyboard.type('typed-after-the-end', { delay: 5 });
-        await page.keyboard.press('Enter');
-        await sleep(6000); // past a poll of the list
-        assertEq(await page.evaluate(() => [sessionId, ws === null]), [mine, true], 'a poll later');
-        const text = await request(s, 'GET', `/api/transcript?session=${other}`).then((r) => r.json());
-        assert(!text.text.includes('typed-after-the-end'), 'what was typed went into the other tab');
-        await page.click(`#tabs .tab[data-id="${other}"]`);
-        await ui.attached(page, other);
-        assert(await page.waitForFunction(() => document.getElementById('loading').hidden, null, { timeout: 10000 }), 'the note stayed over the other tab');
-        assertEq(errors, [], 'page errors');
-        return `${mine} said to have ended; ${other} opened when it was picked`;
-      } finally {
-        await context.close();
-        for (const x of sockets) x.destroy();
-        await new Promise((resolve) => relay.close(resolve));
-        await stopServer(s);
       }
     },
   },

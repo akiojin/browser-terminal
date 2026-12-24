@@ -113,7 +113,7 @@ async function open(options = {}) {
     clearTimeout: (id) => { timers.delete(id); },
     sessionStorage: options.storage || { getItem: () => null, setItem: noop, removeItem: noop },
     localStorage: { setItem: noop },
-    PANE: !!options.pane, outer: [], toOuter(m) { page.outer.push(m); },
+    PANE: !!options.pane, notes: [], tabNote(text) { page.notes.push(text); }, outer: [], toOuter(m) { page.outer.push(m); },
     sessionId: "aaaa0001", token: "", newSessionWanted: false, newProfile: null, newCwdOf: null, newGroup: null,
     ws: null, inputSocket: null, lastHello: null, sessionList: [], pastList: [], pastSupported: true, pastPreviewOff: false,
     load: null, term: { cols: 80, rows: 24, feed: noop, setHistoryStart: noop }, viewOffset: 0, screenSession: "aaaa0001",
@@ -144,8 +144,8 @@ async function open(options = {}) {
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
     "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
-    "tabNote", "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
-  const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatNotice };")();
+    "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
+  const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatNotice, SEAT_KEPT };")();
   Object.assign(page, helpers);
   const scope = new Proxy(page, {
     has: (_, name) => name !== Symbol.unscopables,
@@ -207,7 +207,7 @@ async function open(options = {}) {
     eq(t.connected(), "aaaa0001", "open: the page is on its tab");
     t.server.cut();
     await t.wait(1000);
-    eq([t.connected(), t.api.state, t.page.load], ["aaaa0001", "", null], "break: back on the same tab, nothing left to say");
+    eq([t.connected(), t.api.state, t.page.load, t.page.notes], ["aaaa0001", "", null, []], "break: back on the same tab, nothing left to say");
     ok(t.sockets[1].seq > 0 && t.sockets.length === 2, "break: the stream went on where it stopped");
   }
 
@@ -244,6 +244,7 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(9000);
     eq(t.connected(), "aaaa0001", "typed while away, " + name + ": back");
+    ok(t.page.notes.length === 1 && /was not sent/.test(t.page.notes[0]), "typed while away, " + name + ": that it was not sent is said, once");
     t.type("l");
     t.compose("\u3042");
     eq(t.server.inputs, [["aaaa0001", "a"], ["aaaa0001", "l"], ["aaaa0001", "\u3042"]], "typed while away, " + name + ": only what is typed afterwards is sent");
@@ -443,12 +444,15 @@ async function open(options = {}) {
       await t.wait(9000);
       eq(t.connected(), "aaaa0001", "kept, restarted by the user (" + (seen ? "seen before" : "seen after") + " the break): the new shell is shown");
     }
-    const t = await open({ server: { tabs: [{ id: "aaaa0001", name: "one", alive: true, run: "run-a", assignment: 0, kept: true }] } });
-    t.server.tab("aaaa0001").restarting = true;
-    await t.api.refreshSessions();
-    t.server.tab("aaaa0001").restarting = false;
-    await t.api.refreshSessions();
-    eq(t.api.seat.any, false, "kept, a restart that did not happen: the same start only, as before");
+    for (const run of ["run-a", "run-b"]) {
+      // (Over while the page stayed connected.)
+      const t = await open({ server: { tabs: [{ id: "aaaa0001", name: "one", alive: true, run: "run-a", assignment: 0, kept: true }] } });
+      t.server.tab("aaaa0001").restarting = true;
+      await t.api.refreshSessions();
+      Object.assign(t.server.tab("aaaa0001"), { restarting: false, run });
+      await t.api.refreshSessions();
+      eq([t.api.seat.any, t.api.seat.run], [false, run], "kept, a restart that is over (" + run + "): that start only, from then on");
+    }
   }
 
   // The user picks another tab while the page is looking.
@@ -518,6 +522,7 @@ async function open(options = {}) {
     const t = await open();
     t.server.refuse = true; t.server.cut(); t.server.resumable = null;
     await t.wait(300000);
+    ok(/^Nothing typed here is sent/.test(t.page.load.note), "refused for 5 minutes: it says that nothing typed is sent (" + t.page.load.note + ")");
     ok(t.server.attaches.length > 20 && t.server.attaches.every((id) => id === "aaaa0001"), "refused for 5 minutes: still tried, for the same tab (" + t.server.attaches.length + " tries)");
     t.server.refuse = false;
     await t.wait(6000);
