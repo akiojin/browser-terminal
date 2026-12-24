@@ -430,19 +430,37 @@ impl<'a> Controller<'a> {
         Ok((link, holder))
     }
 }
+/// One thread of this process at a time writes that file. The others are not
+/// held up: a slow disk would have a holder give its connection up while the
+/// tabs wait for each other.
+struct OneWrites<'a>(&'a Path);
+static WRITTEN: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+impl<'a> OneWrites<'a> {
+    fn to(path: &'a Path) -> Self {
+        let written = WRITTEN.0.lock().unwrap();
+        let mut written = WRITTEN.1.wait_while(written, |all| all.iter().any(|one| one == path)).unwrap();
+        written.push(path.to_owned());
+        Self(path)
+    }
+}
+impl Drop for OneWrites<'_> {
+    fn drop(&mut self) {
+        WRITTEN.0.lock().unwrap().retain(|one| one != self.0);
+        WRITTEN.1.notify_all();
+    }
+}
 /// This host is the seat's writer from here on, if it `may`. Written through
 /// to the disk, so not again for every key.
 fn note_owner(dir: &Path, generation: &Generation, may: bool) -> io::Result<()> {
     // What is typed and what is printed go their own ways. After a handover
     // that did not happen both come here at once, and would take the file
     // from each other before it has its name.
-    static WRITES: Mutex<()> = Mutex::new(());
     let path = dir.join("generation");
     let noted = || load::<Generation>(&path).is_ok_and(|noted| noted == *generation);
     if noted() {
         return Ok(());
     }
-    let _one = WRITES.lock().unwrap_or_else(|e| e.into_inner());
+    let _one = OneWrites::to(&path);
     if noted() {
         return Ok(());
     }
@@ -815,6 +833,15 @@ mod tests {
             note_owner(&dir, &writer, false).unwrap();
         }
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // Another seat does not wait for this one.
+        let (here, there) = (dir.join("generation"), dir.join("other"));
+        let _writing = OneWrites::to(&here);
+        let (tell, done) = mpsc::channel();
+        thread::spawn(move || {
+            drop(OneWrites::to(&there));
+            tell.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
