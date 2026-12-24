@@ -1283,8 +1283,10 @@ pub struct Writer {
     /// Histories that a recovery record names a place in (BT-003 FR-87).
     /// Only while a save of retained seats is under way.
     proofs: HashMap<String, Proof>,
-    /// The histories that this save leaves as they are ([`Snapshot::held`]).
-    waiting: HashSet<String>,
+    /// The histories that this save leaves as they are ([`Snapshot::held`]),
+    /// and what the index said of them before they had to wait. (Nobody
+    /// writes to them meanwhile: it stays true.)
+    waiting: HashMap<String, Option<HistoryRef>>,
     /// The histories this writer flushed after the last byte it wrote to
     /// them. What a writer before it left may never have reached the disk.
     flushed: HashSet<String>,
@@ -1402,7 +1404,7 @@ impl Writer {
             ends: HashSet::new(),
             marks_joined: HashSet::new(),
             proofs: HashMap::new(),
-            waiting: HashSet::new(),
+            waiting: HashMap::new(),
             flushed: HashSet::new(),
             suspect: HashMap::new(),
             failed: HashSet::new(),
@@ -1442,7 +1444,15 @@ impl Writer {
     /// whole history is not lost by it: the file stays, as an earlier
     /// piece. What a file that was begun again so held in front is let
     /// go — the stretch that is not kept.
-    fn hold_back(&mut self, name: &str, keep: u64, span: u64) -> io::Result<()> {
+    fn hold_back(&mut self, name: &str, open: &OpenSave) -> io::Result<()> {
+        let (keep, span) = (open.start.min(open.from), open.end().saturating_sub(open.start));
+        let proven = self.proofs.contains_key(name);
+        // (What a write that failed left behind is not to become a piece of
+        // the history: nothing would ever put it right there. It is taken
+        // off where what is brought has it.)
+        if let Some(&good) = self.suspect.get(name).filter(|&&good| !proven && open.from <= good) {
+            self.cut_back(name, good)?;
+        }
         let Some(state) = self.state(name) else { return Ok(()) };
         let end = state.origin + state.len;
         let proof = self.proofs.get(name).map(|proof| proof.from);
@@ -1451,24 +1461,22 @@ impl Writer {
             return Ok(());
         }
         let suspect = self.suspect.get(name).copied();
-        // (What a write that failed left behind is not to become a piece of
-        // a history that a record speaks of: nothing would ever put it right
-        // there. The next save mends the file first.)
-        if proof.is_some() && suspect.is_some() {
+        // (The next save mends the file of a seat first.)
+        if proven && suspect.is_some() {
             return Ok(());
         }
         let first = !self.ends.contains(name);
-        if first && proof.is_some() && !self.piece_beside(name, state) {
+        if first && proven && !self.piece_beside(name, state) {
             return Ok(());
         }
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
-        if first && proof.is_none() {
+        if first && !proven {
             self.set_piece_aside(name, state)?;
         }
         self.rewrite(name, keep, &tail)?;
         // (A copy of the file's own bytes is no better than they were.)
         if let Some(good) = suspect {
-            self.suspect.insert(name.to_string(), good);
+            self.suspect.insert(name.to_string(), good.max(keep));
         }
         self.ends.insert(name.to_string());
         Ok(())
@@ -1500,7 +1508,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashSet::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), waiting: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1622,21 +1630,51 @@ impl Writer {
         Ok(())
     }
 
-    /// What the last index says about the history of the open tab `id`.
-    fn said_before(&mut self, id: &str) -> Option<HistoryRef> {
-        let index = match load_index(&self.index) {
-            Ok(Some(index)) => index,
+    /// The tabs `held` wait from this save on, or still do.
+    fn leave(&mut self, held: &[String]) {
+        let names: HashSet<String> = held.iter().map(|id| file_name("open", id)).collect();
+        self.waiting.retain(|name, _| names.contains(name));
+        if names.iter().all(|name| matches!(self.waiting.get(name), Some(Some(_)))) {
+            return;
+        }
+        let said = match load_index(&self.index) {
             // (A host died between the two renames of a save.)
-            Ok(None) => load_index(&with_suffix(&self.index, ".bak")).ok()??,
-            Err(_) => return None,
+            Ok(None) => load_index(&with_suffix(&self.index, ".bak")),
+            said => said,
         };
-        let session = index.sessions.into_iter().find(|session| session.id == id)?;
-        let mut history = session.history;
-        let pieces = self.pieces(&history.file);
+        let mut said: HashMap<String, HistoryRef> = match said {
+            Ok(Some(index)) => index.sessions.into_iter().map(|s| (file_name("open", &s.id), s.history)).collect(),
+            _ => HashMap::new(),
+        };
+        for name in names {
+            let before = said.remove(&name).filter(|history| history.from.is_some() && history.file == name);
+            let known = self.waiting.entry(name).or_insert(None);
+            *known = known.take().or(before);
+        }
+    }
+
+    /// The history of a tab that waits: what is on disk, whatever memory has
+    /// of it. (It may have nothing: the host could not read it when it
+    /// started.) `None`: there is no such file, and what is brought is all
+    /// there is.
+    fn left_as_it_is(&mut self, name: &str, open: &OpenSave) -> io::Result<Option<HistoryRef>> {
+        let state = self.read_state(name);
+        if let Ok(None) = state {
+            return Ok(None);
+        }
+        let mut history = match (self.waiting.get(name).cloned().flatten(), state) {
+            (Some(history), _) => history,
+            (None, Ok(Some(state))) => {
+                let end = state.origin + state.len;
+                HistoryRef { file: name.to_string(), from: Some(state.origin), start: open.start.clamp(state.origin, end), end, earlier: Vec::new(), alt_entry: None, held_end: None }
+            }
+            (None, state) => return state.map(|_| None),
+        };
+        let pieces = self.pieces(name);
         if !pieces.is_empty() {
             history.earlier = pieces;
         }
-        Some(history)
+        Ok(Some(history))
     }
 
     /// One open tab's history; what the index is to say about it.
@@ -1646,8 +1684,8 @@ impl Writer {
     /// history (`open.start..`) is what the index says a start reads.
     fn save_open(&mut self, open: &OpenSave, saved: &mut Saved) -> io::Result<HistoryRef> {
         let name = file_name("open", &open.id);
-        if self.waiting.contains(&name) {
-            if let Some(history) = self.said_before(&open.id) {
+        if self.waiting.contains_key(&name) {
+            if let Some(history) = self.left_as_it_is(&name, open)? {
                 return Ok(history);
             }
         }
@@ -1660,7 +1698,7 @@ impl Writer {
             }
         }
         if self.valve.stopped() {
-            self.hold_back(&name, open.start.min(open.from), open.end().saturating_sub(open.start))?;
+            self.hold_back(&name, open)?;
         }
         let state = self.state(&name);
         let said = |writer: &mut Writer, state: FileState, start: u64, alt_entry, held_end| HistoryRef {
@@ -1912,10 +1950,13 @@ impl Writer {
     pub fn save(&mut self, snapshot: &Snapshot) -> io::Result<Saved> {
         self.failed.clear();
         self.indexed = false;
+        self.leave(&snapshot.held);
         create_private_dir(&self.dir)?;
         self.judge();
         let mut saved = Saved::default();
         let mut failed: Option<io::Error> = None;
+        // A history that is to stay as it is, and nothing is known of it now.
+        let mut unknown = false;
         let mut sessions = Vec::with_capacity(snapshot.open.len());
         for open in &snapshot.open {
             let history = match self.save_open(open, &mut saved) {
@@ -1928,6 +1969,7 @@ impl Writer {
                     self.marks_joined.remove(&name);
                     self.failed.insert(name.clone());
                     let state = self.read_state(&name);
+                    unknown |= state.is_err() && self.waiting.contains_key(&name);
                     failed.get_or_insert(e);
                     let earlier = self.pieces(&name);
                     match state {
@@ -2051,6 +2093,10 @@ impl Writer {
         }
         sync_dir(&self.dir);
 
+        if let Some(e) = failed.take_if(|_| unknown) {
+            // (The index before this one may know: it stays.)
+            return Err(e);
+        }
         let index = Index { version: FORMAT, migrated_from: self.migrated_from.clone(), tab_order: true, groups: snapshot.groups.clone(), sessions, past_sessions };
         let mut text = serde_json::to_string_pretty(&index).expect("serialize the index");
         text.push('\n');

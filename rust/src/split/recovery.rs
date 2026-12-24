@@ -417,7 +417,6 @@ impl Writer {
         seats: &[Retained],
     ) -> Kept {
         self.proofs.clear();
-        self.waiting = snapshot.held.iter().map(|id| file_name("open", id)).collect();
         for id in &snapshot.held {
             let all = Proof {
                 from: 0,
@@ -430,7 +429,6 @@ impl Writer {
         }
         let saved = self.save(snapshot);
         self.proofs.clear();
-        self.waiting.clear();
         if seats.is_empty() {
             return Kept {
                 saved,
@@ -514,7 +512,7 @@ impl Writer {
     }
 
     /// Takes off what the history file `name` holds behind `good`.
-    fn cut_back(&mut self, name: &str, good: u64) -> io::Result<()> {
+    pub(super) fn cut_back(&mut self, name: &str, good: u64) -> io::Result<()> {
         let Some(state) = self.state(name) else {
             // (Either there is none, and what this save writes is all there
             // is. Or it cannot be read just now: when it can be, what it

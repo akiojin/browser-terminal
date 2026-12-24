@@ -416,6 +416,119 @@ fn a_tab_that_waits_with_no_history_read_loses_nothing_on_disk() {
     }
 }
 
+/// The same, and the index cannot be used at that moment either: then the
+/// file says it, and where nothing does, nothing is written.
+#[test]
+fn a_tab_that_waits_loses_nothing_without_an_index_either() {
+    let store = |host: &Host| host.dir.store();
+    let spoil: [(&str, &dyn Fn(&Host)); 4] = [
+        ("damaged", &|host| fs::write(index_path(&store(host)), b"{").unwrap()),
+        ("unknown", &|host| {
+            let text = fs::read_to_string(index_path(&store(host))).unwrap();
+            let mut index: Value = serde_json::from_str(&text).unwrap();
+            index["version"] = json!(99);
+            fs::write(index_path(&store(host)), index.to_string()).unwrap();
+        }),
+        ("no entry", &|host| {
+            let text = fs::read_to_string(index_path(&store(host))).unwrap();
+            let mut index: Value = serde_json::from_str(&text).unwrap();
+            index["sessions"].as_array_mut().unwrap().retain(|s| s["id"] != ID);
+            fs::write(index_path(&store(host)), index.to_string()).unwrap();
+        }),
+        ("none", &|host| {
+            fs::remove_file(index_path(&store(host))).unwrap();
+            let _ = fs::remove_file(index_backup_path(&store(host)));
+        }),
+    ];
+    for (how, spoil) in spoil {
+        for many in 0..5 {
+            let mut host = saved_once();
+            host.put_out(300_000);
+            host.saved();
+            let point = host.point();
+            spoil(&host);
+            host.writer = writer_at(&host.dir, &host.room);
+            let mut snapshot = host.snapshot();
+            snapshot.open[1] = open(ID, 0, 0, b"");
+            snapshot.held.push(ID.to_owned());
+            let (store, records) = (host.dir.store(), records(&host.dir));
+            fault::unreadable(many);
+            let kept = host.writer.save_retained(&snapshot, &store, &records, &[]);
+            fault::unreadable(0);
+            if kept.saved.is_ok() {
+                host.verified(&[&point]);
+            }
+            for _ in 0..2 {
+                // (Also by the way that knows of no records.)
+                host.writer.save(&snapshot).unwrap();
+                host.verified(&[&point]);
+            }
+            assert!(host.whole() == (host.stream.clone(), 0), "{how} {many}");
+        }
+    }
+}
+
+/// A tab waits whose history is only in memory: it is written, and again
+/// when that failed.
+#[test]
+fn what_only_memory_has_of_a_tab_that_waits_is_written() {
+    for step in 0..20 {
+        let dir = TempDir::new();
+        let room = Arc::new(AtomicU64::new(EASED_FROM));
+        let mut writer = writer_at(&dir, &room);
+        let mut snapshot = Snapshot {
+            open: vec![open(ID, 0, 0, b"only in memory\n")],
+            ..Snapshot::default()
+        };
+        snapshot.held.push(ID.to_owned());
+        let _ = fault::at(step, Stop::Full(1), || writer.save(&snapshot));
+        writer.save(&snapshot).unwrap();
+        let read = read_store(&dir.store());
+        assert_eq!(read.plan.sessions[0].scrollback, b"only in memory\n", "{step}");
+    }
+}
+
+/// The shell of a tab has ended after a save whose bytes did not get to the
+/// disk, and the disk is short: no piece is made of them.
+#[test]
+fn a_tab_that_ends_leaves_no_piece_that_is_not_right() {
+    let failed = |step| {
+        let mut host = saved_once();
+        host.put_out(300_000);
+        host.saved();
+        host.put_out(200_000);
+        let kept = fault::at(step, Stop::Full(1), || host.save()).0.unwrap();
+        (kept.seats[0].is_err() && !host.writer.suspect.is_empty()).then_some(host)
+    };
+    let mut stages = 0;
+    for first in 0..30 {
+        for step in 0..20 {
+            let Some(mut host) = failed(first) else {
+                break;
+            };
+            stages += 1;
+            let file = host.dir.history("open-seat-7.log");
+            let mut bytes = fs::read(&file).unwrap();
+            for byte in bytes.iter_mut().skip(16 + host.brought + 1_000).take(500) {
+                *byte ^= 1;
+            }
+            fs::write(&file, &bytes).unwrap();
+            host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+            host.memory = 1_000;
+            let snapshot = host.snapshot();
+            let done = fault::at(step, Stop::Full(1), || {
+                host.writer.mend(ID);
+                host.writer.save(&snapshot)
+            });
+            if done.0.unwrap().is_err() {
+                host.writer.save(&snapshot).unwrap();
+            }
+            assert!(host.true_to_the_stream(), "{first} {step}");
+        }
+    }
+    assert!(stages > 20, "{stages}");
+}
+
 /// An ordinary tab goes on behind a write that failed, and its file is held
 /// short all the same.
 #[test]
