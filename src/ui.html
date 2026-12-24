@@ -6657,6 +6657,7 @@ let awaitingReplay = false; // the next output is the replay of the attach just 
 let replayRestored = false; // ... of a session restored after a restart (Issue #53)
 let replayEscapes = NaN;    // ... the session's count of ESC at its end; NaN: the server does not say
 let replayStarting = false; // ... of a tab whose shell was started just now
+let replayAnswerAfter = 0;  // ... what was asked up to this count is not answered
 function keepScreen() {
   // Put the screen on show away under its session. One that is still
   // waiting for its replay is not kept: put up again later it would pass
@@ -6737,7 +6738,7 @@ function adoptReplay(text, restored) {
   // from the grid before they reach scrollback (Issue #53).
   fresh.replayGuard = restored;
   fresh.past = [];
-  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory, escapes: replayEscapes, starting: replayStarting };
+  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory, escapes: replayEscapes, starting: replayStarting, answerAfter: replayAnswerAfter };
   loadStep("draw", { done: 0 });
   stepReplay();
 }
@@ -6779,7 +6780,7 @@ function stepReplay() {
   // that the replay ends inside is answered when the rest of it comes.)
   const shift = job.escapes - fresh.escapes; // NaN: a server that does not count — no answer
   fresh.escapes = job.escapes;
-  const asked = Number.isFinite(shift) ? fresh.past.filter((a) => job.starting || a.printed === fresh.printed) : [];
+  const asked = Number.isFinite(shift) ? fresh.past.filter((a) => a.asked + shift > job.answerAfter && (job.starting || a.printed === fresh.printed)) : [];
   fresh.past = null;
   for (const a of asked) sendInput(a.s, false, true, a.asked + shift);
   fresh.replayGuard = false;
@@ -7692,6 +7693,7 @@ function connect() {
           replayRestored = !!msg.restored;
           replayEscapes = Number.isFinite(msg.escapes) ? msg.escapes : NaN;
           replayStarting = msg.starting === true;
+          replayAnswerAfter = Number(msg.answer_after) || 0;
           // Where the replay begins in the session's output, and the
           // oldest place the server can still send (Issue #140 §2). A
           // server that does not say has nothing older to give.

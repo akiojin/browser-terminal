@@ -1540,3 +1540,26 @@ fn a_new_tab_without_a_holder_is_answered_at_once() {
     assert_eq!(answer.try_recv().unwrap().unwrap().saved, None);
     assert_eq!(rig.core.save_count, 1);
 }
+
+/// The program goes on after the server was killed. What it asked before the
+/// last save is never answered again; what comes again after it is counted,
+/// and the page is not told that a shell is just starting (BT-009 FR-53).
+#[test]
+fn what_a_kept_program_asked_before_the_crash_has_no_shell_that_is_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"$ \x1b[6n");
+    save(&mut rig, &p);
+    writes(&mut rig, 0, b"\x1b[6nover\r\n$ ");
+    let mut rig = after(&p, rig, here);
+    let mut page = rig.attach_to(&id);
+    let hello = text_json(&page.drain()[0]);
+    assert_eq!((&hello["escapes"], &hello["starting"], &hello["answer_after"]), (&1.into(), &false.into(), &0.into()));
+    let answer = |asked, data: &[u8]| WsInput { data: data.to_vec(), auto: true, asked: Some(asked), ..Default::default() };
+    let client = page.attached.as_ref().unwrap().client;
+    rig.core.ws_input(&id, client, answer(0, b"saved"));
+    writes(&mut rig, 0, b"\x1b[6n");
+    rig.core.ws_input(&id, client, answer(2, b"live"));
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"live".to_vec())]);
+}

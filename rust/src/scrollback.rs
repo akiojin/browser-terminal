@@ -1130,10 +1130,11 @@ impl History {
         (self.len() > cap && entry <= self.len() - cap).then_some(entry)
     }
 
-    /// The replay leaves frames out: what lies in front of them cannot be
-    /// counted back to from its end.
-    pub fn leaves_frames_out(&self, cap: usize) -> bool {
-        self.open_span(cap).is_some() && self.redraw.skip.is_some()
+    /// Where the replay leaves frames out, what it holds after them: only
+    /// that can be counted back to from its end.
+    pub fn after_frames_left_out(&self, cap: usize) -> Option<&[u8]> {
+        self.open_span(cap)?;
+        self.redraw.skip.as_ref().map(|skip| &self[skip.to - self.base..])
     }
 
     /// [`History::replay`], and the stream offset of what it begins with:

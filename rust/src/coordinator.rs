@@ -543,9 +543,11 @@ struct Hello<'a> {
     /// says that with the answer (BT-009 FR-53).
     escapes: u64,
     /// The tab's shell was started just now: what asked is taken to be
-    /// waiting still, whatever was printed since. Not where the replay leaves
-    /// frames out.
+    /// waiting still, whatever was printed since.
     starting: bool,
+    /// What was asked up to this count nobody waits for, or it cannot be
+    /// told from something else: the page leaves it unanswered.
+    answer_after: i64,
     /// Input on this connection can name other sessions that get it too
     /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
     /// says so.
@@ -878,8 +880,9 @@ struct Session {
     /// whoever asked is gone, or it is too long ago to be remembered here.
     answered: BTreeSet<i64>,
     asked_before: i64,
-    /// When its shell was started.
-    shell_started: Instant,
+    /// When its shell was started. `None`: its program was there before this
+    /// server; what it asked then may have been answered.
+    shell_started: Option<Instant>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -931,6 +934,10 @@ struct KeptSeat {
 /// was there yet to give them.
 const SHELL_STARTING: Duration = Duration::from_secs(10);
 
+fn escapes_in(data: &[u8]) -> u64 {
+    data.iter().filter(|b| **b == 0x1b).count() as u64
+}
+
 /// How many answered questions a tab remembers.
 const ANSWERED_KEPT: usize = 1024;
 
@@ -949,7 +956,7 @@ impl Session {
     fn shell_starts(&mut self) {
         self.asked_before = self.escapes as i64;
         self.answered.clear();
-        self.shell_started = Instant::now();
+        self.shell_started = Some(Instant::now());
     }
 
     /// A page answers what was asked by the time of the `asked`th ESC:
@@ -1111,7 +1118,7 @@ impl Session {
     /// Send to every attached client, dropping the ones that are gone.
     fn broadcast(&mut self, msg: &Outbound) {
         if let Outbound::Binary(data) = msg {
-            self.escapes += data.iter().filter(|b| **b == 0x1b).count() as u64;
+            self.escapes += escapes_in(data);
         }
         self.clients.retain(|(_, tx)| tx.send(msg.clone()));
     }
@@ -2023,7 +2030,7 @@ impl Core {
             escapes: 0,
             answered: BTreeSet::new(),
             asked_before: 0,
-            shell_started: Instant::now(),
+            shell_started: kept.is_none().then(Instant::now),
             restored_pending_seal: false,
             restored_replay: false,
             transcript: Transcript::default(),
@@ -2359,9 +2366,12 @@ impl Core {
             history_from,
             history_stopped,
             escapes: session.escapes,
+            starting: session.shell_started.is_some_and(|at| at.elapsed() < SHELL_STARTING),
             // (With frames left out, a page would give what was asked in front
             // of them, and answered, the name of something else.)
-            starting: session.shell_started.elapsed() < SHELL_STARTING && !session.scrollback.leaves_frames_out(self.cfg.scrollback_cap),
+            answer_after: session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).map_or(session.asked_before, |after| {
+                session.asked_before.max(session.escapes as i64 - escapes_in(after) as i64)
+            }),
             cast: true,
             assignment: &session.binding.assignment,
             experiments: &self.experiments,
@@ -4233,7 +4243,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"escapes":0,"starting":true,"cast":true,"assignment":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"escapes":0,"starting":true,"answer_after":0,"cast":true,"assignment":0}}"#
             )
         );
         assert_eq!(id.len(), 8);
@@ -4369,19 +4379,32 @@ mod tests {
     /// Frames that were drawn over are not sent: what lies in front of them
     /// cannot be counted back to from the end.
     #[test]
-    fn with_frames_left_out_a_page_is_not_told_that_the_shell_is_starting() {
+    fn with_frames_left_out_a_page_is_told_from_where_on_it_can_count() {
         let mut rig = rig_with_cap(1024);
         let id = rig.attach_new().session();
+        let after = |client: &mut Client| {
+            let msgs = client.drain();
+            let hello = text_json(&msgs[0]);
+            let Outbound::Binary(replay) = &msgs[1] else { panic!("the replay") };
+            let from_the_end = |what: &[u8]| {
+                let at = replay.windows(what.len()).rposition(|w| w == what).unwrap();
+                hello["escapes"].as_i64().unwrap() - escapes_in(&replay[at + what.len()..]) as i64
+            };
+            (hello["answer_after"].as_i64().unwrap(), from_the_end(b"\x1b[6n"))
+        };
         rig.output(0, b"\x1b[?1049h\x1b[6n");
-        assert!(counted(&mut rig.attach_to(&id)).1);
+        assert_eq!(after(&mut rig.attach_to(&id)), (0, 2));
         for n in 0..40 {
             rig.output(0, format!("\x1b[0m\x1b[H\x1b[2Jframe {n} {}", "x".repeat(80)).as_bytes());
         }
-        let (escapes, starting) = counted(&mut rig.attach_to(&id));
-        assert_eq!((escapes, starting), (2 + 40 * 3, false));
-        // The program is left: the history is sent as it is.
-        rig.output(0, b"\x1b[?1049l$ ");
-        assert!(counted(&mut rig.attach_to(&id)).1);
+        // What a page would take the question for is not one it answers.
+        let (from, named) = after(&mut rig.attach_to(&id));
+        assert!(named != 2 && named <= from, "{named} {from}");
+        // One that is asked after them has its own name.
+        rig.output(0, b"\x1b[6n");
+        let (from, named) = after(&mut rig.attach_to(&id));
+        assert_eq!(named, 2 + 40 * 3 + 1);
+        assert!(named > from, "{named} {from}");
     }
 
     #[test]
@@ -4415,7 +4438,7 @@ mod tests {
         // Another shell in the same tab.
         rig.output(0, b"\x1b[6n");
         let session = rig.core.session_mut(id).unwrap();
-        session.shell_started = Instant::now() - SHELL_STARTING;
+        session.shell_started = Some(Instant::now() - SHELL_STARTING);
         assert_eq!(counted(&mut rig.attach_to(id)), (2, false));
         let session = rig.core.session_mut(id).unwrap();
         session.shell_starts();
@@ -7376,7 +7399,7 @@ mod tests {
         let mut a = rig.attach_new();
         let id = a.session();
         rig.output(0, b"PS> work\r\n");
-        rig.core.session_mut(&id).unwrap().shell_started = Instant::now() - SHELL_STARTING;
+        rig.core.session_mut(&id).unwrap().shell_started = Some(Instant::now() - SHELL_STARTING);
         let ticket = rig.core.ticket();
         let mut answer = proceed(&mut rig, &ticket);
         deliver_final_save(&mut rig, &p);
@@ -7704,9 +7727,9 @@ mod tests {
         assert!(held.list()[0].binding.profile_pending);
         assert!(held.backend.spawns.lock().unwrap().is_empty());
         std::fs::write(&path, good).unwrap();
-        held.core.sessions[0].shell_started = Instant::now() - SHELL_STARTING;
+        held.core.sessions[0].shell_started = Some(Instant::now() - SHELL_STARTING);
         held.core.manage("/profiles/start", serde_json::json!({"session":session,"profile_id":id}),None).unwrap();
-        assert!(held.core.sessions[0].shell_started.elapsed() < SHELL_STARTING, "a shell started in a tab that was there");
+        assert!(held.core.sessions[0].shell_started.unwrap().elapsed() < SHELL_STARTING, "a shell started in a tab that was there");
         assert!(held.list()[0].alive && held.list()[0].binding.assignment != 0);
     }
 

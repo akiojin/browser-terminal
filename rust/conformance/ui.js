@@ -1496,22 +1496,23 @@ const UI_CHECKS = [
 
         // The page by itself: a replay with questions in it, one that comes
         // while it is read, and one that is whole only after it.
-        const read = (said) => p.evaluate(async ({ replay, escapes, starting, live }) => {
+        const read = (said) => p.evaluate(async ({ replay, escapes, after, starting, live }) => {
           while (replayJob || outChunks.length) await new Promise((r) => setTimeout(r, 10));
           window.answers.length = 0;
           window.unsent = true;
           const ask = 'x'.repeat(REPLAY_SLICE) + '\r\n'; // (more than one slice before the end)
-          replayRestored = false; replayStarting = starting; replayEscapes = escapes === null ? NaN : escapes; awaitingReplay = true;
+          replayRestored = false; replayStarting = starting; replayAnswerAfter = after; replayEscapes = escapes === null ? NaN : escapes; awaitingReplay = true;
           takeOutput(ask + replay);
           for (const text of live) takeOutput(text);
           while (replayJob || outChunks.length) await new Promise((r) => setTimeout(r, 10));
           window.unsent = false;
           return window.answers.map(([a, asked]) => [a.replace(/\d+;\d+R$/, 'R'), asked === undefined ? null : asked]);
-        }, { escapes: 100, starting: false, live: [], ...said });
+        }, { escapes: 100, after: 0, starting: false, live: [], ...said });
         const Q = '\x1b[6n', DA = '\x1b[c';
         const POS = '\x1b[R', IS = await p.evaluate(() => { let is; const t = new TermCore(2, 2); t.onResponse = (r) => { is = r; }; t.feed('\x1b[c'); return is; });
         assertEq(await read({ replay: `a${Q}b${DA}c` }), [], 'something was printed since: nobody waits');
         assertEq(await read({ replay: `a${Q}b\x1b[m${DA}${Q}` }), [[IS, 99], [POS, 100]], 'nothing was printed since: who asked may wait still');
+        assertEq(await read({ replay: `${Q}\x1b[m${Q}`, after: 98 }), [[POS, 100]], 'up to where the server says, nothing');
         assertEq(await read({ replay: `${Q}after`, starting: true }), [[POS, 100]], 'a shell that is just starting may wait, too');
         assertEq(await read({ replay: `${Q}${DA}`, escapes: null, starting: true, live: [Q] }), [[POS, null]], 'a server that does not count: only what comes now');
         assertEq(await read({ replay: `${Q}b\x1b[1m`, live: ['x', DA] }), [[IS, 101]], 'asked while the replay is read');
