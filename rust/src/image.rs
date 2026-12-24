@@ -29,10 +29,6 @@ pub const SESSION_IMAGES_MAX: usize = 32 * 1024 * 1024;
 const SIDE_MAX: u32 = 16384;
 const ARGS_MAX: usize = 1024;
 const PREFIX: &[u8] = b"\x1b]1337;File=";
-/// The most bytes of a control string that is followed to its end: one
-/// that goes on longer is taken to be over (a string that never ends
-/// must not keep every later image from being shown).
-const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -64,22 +60,17 @@ pub struct Image {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum State {
-    /// Outside: this many bytes of the opening have been seen.
+    /// Outside: this many bytes of the opening have been seen. (Whatever
+    /// the output is in the middle of there: the opening's ESC ends every
+    /// string and every sequence, here as on a page — BT-009 FR-53 — so
+    /// that an opening is one wherever it comes. The two must agree, or a
+    /// page would show nothing of an image left in the output.)
     #[default]
     Ground,
     Args,
     Data,
     /// `ESC` inside the sequence: `\` ends it.
     Esc,
-    /// Inside another control string — DCS, SOS, PM, APC, or an OSC that
-    /// is no image: it goes through as it is, to its end, and nothing
-    /// inside it is an image. Its end is what ends it for a page (the two
-    /// must agree, or a page would take a reference for a part of the
-    /// string, or show nothing of an image left in the output): BEL, or
-    /// `ESC \`.
-    Str,
-    /// `ESC` inside that string: `\` ends it.
-    StrEsc,
 }
 
 /// One session's images, and the reader that lifts them out of its output.
@@ -91,16 +82,15 @@ pub struct Images {
     data: Vec<u8>,
     /// More data than an image can be: it is no longer kept.
     over: bool,
-    /// The bytes of the control string that is being followed.
-    string_len: usize,
     last_id: u64,
     kept: VecDeque<Image>,
     kept_bytes: usize,
 }
 
 impl Images {
-    /// Restarting a decoder here cannot reinterpret a partial OSC as
-    /// text. This says nothing about terminal or UTF-8 decoder state.
+    /// Restarting a decoder here lifts what this one would. This says
+    /// nothing about terminal or UTF-8 decoder state: the output may be
+    /// in the middle of another string.
     #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
@@ -141,18 +131,6 @@ impl Images {
                     break;
                 }
             }
-            // (Inside another string, up to what may end it: as it is.)
-            if self.state == State::Str {
-                // (No further than the most a string is followed for.)
-                let most = at + STRING_MAX.saturating_sub(self.string_len).min(bytes.len() - at);
-                let next = bytes[at..most].iter().position(|&b| matches!(b, 0x1b | 0x07)).map_or(most, |i| at + i);
-                out.extend_from_slice(&bytes[at..next]);
-                self.string_len += next - at;
-                at = next;
-                if at == bytes.len() {
-                    break;
-                }
-            }
             let byte = bytes[at];
             at += 1;
             self.take(byte, &mut out);
@@ -172,34 +150,10 @@ impl Images {
                 }
                 // Not the opening after all: what was held back is output.
                 out.extend_from_slice(&PREFIX[..self.matched]);
-                let held = std::mem::take(&mut self.matched);
-                if held >= 2 {
-                    // (`ESC ]` and then something else: another OSC.)
-                    (self.state, self.string_len) = (State::Str, held);
-                    self.take(byte, out);
-                } else if held == 1 && matches!(byte, b'P' | b'X' | b'^' | b'_') {
-                    (self.state, self.string_len) = (State::Str, 2);
-                    out.push(byte);
-                } else if byte == PREFIX[0] {
-                    self.matched = 1;
-                } else {
+                self.matched = usize::from(byte == PREFIX[0]);
+                if self.matched == 0 {
                     out.push(byte);
                 }
-            }
-            State::Str | State::StrEsc => {
-                // (A string that does not end is over at its most: what
-                // comes then is read as output — an image's opening too.)
-                if self.string_len >= STRING_MAX {
-                    self.state = State::Ground;
-                    return self.take(byte, out);
-                }
-                out.push(byte);
-                self.string_len += 1;
-                self.state = match (self.state, byte) {
-                    (State::StrEsc, b'\\') | (State::Str, 0x07) => State::Ground,
-                    (State::Str, 0x1b) => State::StrEsc,
-                    _ => State::Str,
-                };
             }
             State::Args => match byte {
                 b':' => self.state = State::Data,
@@ -284,7 +238,7 @@ impl Images {
 
     /// The shell was started again: a sequence the old one left open is none.
     pub fn restart(&mut self) {
-        (self.state, self.matched, self.over, self.string_len) = (State::Ground, 0, false, 0);
+        (self.state, self.matched, self.over) = (State::Ground, 0, false);
         self.args.clear();
         self.data = Vec::new();
     }
@@ -403,54 +357,20 @@ mod tests {
     }
 
     #[test]
-    fn what_is_inside_another_control_string_is_no_image() {
-        // (PR #220, review.) A string — DCS, SOS, PM, APC, another OSC —
-        // goes on to its end: what looks like an image inside it is the
-        // string's, and goes through as it is.
+    fn an_image_ends_the_string_that_was_open_before_it() {
+        // Its ESC does, on a page as here (BT-009 FR-53): the reference
+        // is one there, whatever kind of string it was and whether it was
+        // ended. (tmux's wrapping doubles the ESC.)
         let image = String::from_utf8(sequence("inline=1", &png(640, 480, 0), "\x07")).unwrap();
-        for stream in [
-            format!("\x1bPq{image}visible\x1b\\after"),
-            format!("\x1bX{image}\x1b\\"),
-            format!("\x1b^{image}\x1b\\"),
-            format!("\x1b_{image}\x1b\\"),
-            format!("\x1b]0;title{image}"),
-            format!("\x1b]8;;http://x{image}"),
-            // (An ESC that no `\` follows ends nothing — the ESC after it neither, as on a page.)
-            format!("\x1bPq\x1b\x1b\\{image}"),
+        for before in [
+            "\x1bPq", "\x1bX", "\x1b^", "\x1b_", "\x1b]0;title", "\x1b]8;;http://x", "\x1bPtmux;\x1b", "\x1b[3", "\x1b(", "\x1bPq\x1b\x1b\\",
+            "\x1bPq#0\x1b\\", "\x1b]0;title\x07", "\x1b]0;title\x1b\\", "\x1bPq\x07", "\x1b_x\x07", "\x1bPq\x18",
         ] {
             for step in [1, 3, 4096] {
                 let mut images = Images::default();
-                assert_eq!(lifted(&mut images, stream.as_bytes(), step), stream, "{:?} in pieces of {step}", &stream[..12]);
-                assert!(images.get(1).is_none(), "an image was kept");
+                let out = lifted(&mut images, format!("{before}{image}visible\x1b\\after").as_bytes(), step);
+                assert_eq!(out, format!("{before}\x1b]7373;bt;image;1;640;480;auto;auto;1;0\x07visible\x1b\\after"), "{before:?} in pieces of {step}");
             }
-        }
-        // Behind its end — ST or BEL, as a page ends every string (the
-        // two must agree: a page shows nothing of what is left inside a
-        // string) — an image is one again.
-        for before in ["\x1bPq#0\x1b\\", "\x1b]0;title\x07", "\x1b]0;title\x1b\\", "\x1bPq\x07", "\x1b_x\x07"] {
-            for step in [1, 3, 4096] {
-                let mut images = Images::default();
-                let out = lifted(&mut images, format!("{before}{image}").as_bytes(), step);
-                assert_eq!(out, format!("{before}\x1b]7373;bt;image;1;640;480;auto;auto;1;0\x07"), "{before:?} in pieces of {step}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_string_that_does_not_end_is_over_at_its_most_and_an_image_behind_it_is_one() {
-        // (PR #220, review.) Whatever the pieces: the most is the most.
-        let image = sequence("inline=1", &png(640, 480, 0), "\x07");
-        for step in [4096, 1 << 20, usize::MAX] {
-            let mut stream = b"\x1bPq".to_vec();
-            stream.resize(STRING_MAX, b'x');
-            let mut images = Images::default();
-            let mut out = Vec::new();
-            for piece in stream.chunks(step.min(stream.len())) {
-                out.extend(images.lift(piece));
-            }
-            assert_eq!(out.len(), STRING_MAX);
-            let after = String::from_utf8(images.lift(&image)).unwrap();
-            assert_eq!(after, "\x1b]7373;bt;image;1;640;480;auto;auto;1;0\x07", "in pieces of {step}");
         }
     }
 

@@ -1235,7 +1235,7 @@ class TermCore {
     this.mouseModes = new Set(); // ?1000/1002/1003 tracking, ?1006 SGR encoding
     this.g0 = "B"; this.g1 = "B"; this.gl = 0;
     this.state = "ground"; this.escBuf = ""; this.csiPrefix = "";
-    this.oscBuf = ""; this.oscKind = ""; // escape-string content / opener kind
+    this.oscBuf = ""; // the content of the OSC that is being read
     this.oscMax = 2048;                  // the most of it that is kept (OSC 52: more)
     this.oscOver = false;        // the string was longer than is kept
     this.link = null;            // OSC 8: what the text written now links to
@@ -2461,10 +2461,22 @@ class TermCore {
     for (let i = 1; i < box.r; i++) this.index();
     this.cx = Math.min(this.cols - 1, this.cx + box.c);
   }
-  endString() { // BEL or ST terminated an escape string (OSC / DCS / APC ...)
-    if (this.oscKind === "osc") this.doOsc(this.oscBuf);
-    this.oscBuf = ""; this.oscOver = false; this.oscMax = 2048;
-    this.state = "ground";
+  // An escape string is over (BT-009 FR-53: BEL ends an OSC; ESC, CAN and
+  // SUB end every string). An OSC says something only when it ended as
+  // one does, by BEL or ST; one that was cut off says nothing.
+  endString(said, state) {
+    const payload = this.oscBuf;
+    this.oscBuf = "";
+    this.state = state;
+    if (said) this.doOsc(payload);
+    this.oscOver = false; this.oscMax = 2048;
+  }
+  // A control character inside a control sequence that has begun: a bell
+  // rings, CAN and SUB cancel the sequence, and with any other the
+  // sequence goes on.
+  controlInside(ch) {
+    if (ch === "\x07") this.bells++;
+    else if (ch === "\x18" || ch === "\x1a") this.state = "ground";
   }
   doDecAln() { // ESC # 8: fill screen with E
     for (let y = 0; y < this.rows; y++) {
@@ -2480,6 +2492,9 @@ class TermCore {
     for (const ch of text) {
       const cp = ch.codePointAt(0);
       at += ch.length;
+      let again; // the character is read once more, in the state it brought about
+      do {
+      again = false;
       switch (this.state) {
         case "ground": {
           if (ch === "\x1b") { this.state = "esc"; break; }
@@ -2500,40 +2515,57 @@ class TermCore {
         }
         case "esc": {
           if (ch === "[") { this.state = "csi"; this.escBuf = ""; this.csiPrefix = ""; this.csiInter = ""; }
-          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "osc"; this.oscOver = false; this.oscMax = 2048; }
-          else if (ch === "P" || ch === "X" || ch === "^" || ch === "_") { this.state = "osc"; this.oscBuf = ""; this.oscKind = "str"; this.oscMax = 2048; }
-          else if (ch === "(") this.state = "charset0";
-          else if (ch === ")") this.state = "charset1";
-          else if (ch === "#") this.state = "escHash";
+          else if (ch === "]") { this.state = "osc"; this.oscBuf = ""; this.oscOver = false; this.oscMax = 2048; }
+          else if (ch === "P" || ch === "X" || ch === "^" || ch === "_") this.state = "str";
+          else if (ch >= " " && ch <= "/") { this.state = "escInter"; this.escBuf = ch; }
           else if (ch === "\x1b") { /* stay in esc */ }
+          else if (cp < 0x20 || cp > 0x7e) this.controlInside(ch);
           else { this.doEsc(ch); this.state = "ground"; }
           break;
         }
-        case "charset0": this.g0 = ch; this.state = "ground"; break;
-        case "charset1": this.g1 = ch; this.state = "ground"; break;
-        case "escHash": if (ch === "8") this.doDecAln(); this.state = "ground"; break;
-        case "osc": { // consume until BEL or ESC \; content is buffered so
-          // OSC queries can be answered at the terminator (doOsc). Other
-          // string types (DCS/APC/...) are buffered too but never acted on.
-          if (ch === "\x07") this.endString();
+        case "escInter": { // ESC and intermediates: "(" and ")" name a charset, "#" 8 is DECALN
+          if (ch >= " " && ch <= "/") { if (this.escBuf.length < 4) this.escBuf += ch; }
+          else if (ch === "\x1b") this.state = "esc";
+          else if (cp < 0x20 || cp > 0x7e) this.controlInside(ch);
+          else {
+            this.state = "ground";
+            // (A set named by two characters, "ESC ( % 5", is none that is drawn here.)
+            const set = this.escBuf.length === 1 ? ch : "B";
+            if (this.escBuf[0] === "(") this.g0 = set;
+            else if (this.escBuf[0] === ")") this.g1 = set;
+            else if (this.escBuf === "#" && ch === "8") this.doDecAln();
+          }
+          break;
+        }
+        case "str": { // a DCS, SOS, PM or APC: nothing in it is acted on
+          if (ch === "\x1b") this.state = "esc"; // (of an ST, or of what comes next)
+          else if (ch === "\x18" || ch === "\x1a") this.state = "ground";
+          break;
+        }
+        case "osc": { // The content is buffered: what an OSC asks for is
+          // done when it has ended (doOsc).
+          if (ch === "\x07") this.endString(true, "ground");
+          else if (ch === "\x18" || ch === "\x1a") this.endString(false, "ground");
           else if (ch === "\x1b") this.state = "oscEsc";
           else if (this.oscBuf.length < this.oscMax) {
             this.oscBuf += ch;
             // (A clipboard's text is long. Decided once, at its third
             // character: asking a long string how it begins, a character
             // at a time, takes a time that grows with its square.)
-            if (this.oscBuf.length === 3 && this.oscKind === "osc" && this.oscBuf === "52;") this.oscMax = TC_OSC52_MAX + 16;
+            if (this.oscBuf.length === 3 && this.oscBuf === "52;") this.oscMax = TC_OSC52_MAX + 16;
           }
           else this.oscOver = true;
           break;
         }
-        case "oscEsc": {
-          if (ch === "\\") this.endString();
-          else this.state = "osc";
+        case "oscEsc": { // the ESC ended the OSC: is it the one of an ST?
+          if (ch === "\\") { this.endString(true, "ground"); break; }
+          if (ch === "\x1b") break;
+          // No: it was cut off, and the ESC begins something else.
+          this.endString(false, "esc");
+          again = true;
           break;
         }
         case "csi": {
-          if (ch === "\x07") { this.bells++; break; } // a bell inside a control sequence rings, and the sequence goes on
           if (cp >= 0x40 && cp <= 0x7e) { this.doCsi(ch); this.state = "ground"; }
           else if (cp >= 0x30 && cp <= 0x3f) {
             if (this.escBuf === "" && this.csiPrefix === "" && (ch === "?" || ch === ">" || ch === "<" || ch === "="))
@@ -2542,9 +2574,11 @@ class TermCore {
           }
           else if (cp >= 0x20 && cp <= 0x2f) { if (this.csiInter.length < 4) this.csiInter += ch; }
           else if (ch === "\x1b") this.state = "esc";
+          else this.controlInside(ch);
           break;
         }
       }
+      } while (again);
     }
   }
 }
@@ -3802,15 +3836,15 @@ class SyncScan {
   // TermCore sees it (see the flush logic in the UI script); to feed
   // whole frames it must know where blocks begin and end in data
   // TermCore has not parsed yet. The state machine mirrors TermCore's
-  // own sequence handling (a string swallows everything up to BEL or
-  // ST — an ESC inside it only ends it when followed by "\\"; ESC
-  // aborts a CSI; C0 bytes inside a CSI are ignored) so the two never
+  // own sequence handling (BT-009 FR-53: a string swallows everything up
+  // to an ESC, CAN or SUB, an OSC also up to a BEL; ESC, CAN and SUB
+  // abort a sequence; other C0 bytes inside one are ignored) so the two never
   // disagree about whether a block is open. Positions are char offsets
   // from the head of the pending buffer; consume() shifts them as the
   // head is fed.
   constructor() { this.reset(); }
   reset() {
-    this.state = "ground"; // ground|esc|escx|csi|str|strEsc
+    this.state = "ground"; // ground|esc|escx|csi|osc|str
     this.syncOpen = false;
     this.blocks = [];      // [start, end) per ?2026 block; end = Infinity while open
     this.pos = 0;          // chars scanned from the buffer head
@@ -3832,21 +3866,22 @@ class SyncScan {
         const c = text[i];
         this.pos++; i++;
         if (c === "[") { this.state = "csi"; this.csiText = ""; }
-        else if (c === "]" || c === "P" || c === "X" || c === "^" || c === "_") this.state = "str";
+        else if (c === "]") this.state = "osc";
+        else if (c === "P" || c === "X" || c === "^" || c === "_") this.state = "str";
         else if (c === "\x1b") this.seqStart = this.pos - 1; // stay in esc
         else if (c >= " " && c <= "/") this.state = "escx";  // intermediates (charset, DECID, ...)
-        else this.state = "ground";                          // final byte / control: done
+        else if (c >= "0" && c <= "~" || c === "\x18" || c === "\x1a") this.state = "ground"; // final byte, or cancelled
       } else if (this.state === "escx") {
         const c = text[i];
         this.pos++; i++;
-        if (c >= "@" && c <= "~") this.state = "ground";
+        if (c >= "0" && c <= "~" || c === "\x18" || c === "\x1a") this.state = "ground";
         else if (c === "\x1b") { this.seqStart = this.pos - 1; this.state = "esc"; }
       } else if (this.state === "csi") {
         let j = i;
         while (j < n && j - i <= 2048) {
           const code = text.charCodeAt(j);
           if (code >= 0x40 && code <= 0x7e) break; // final byte
-          if (code === 0x1b) break;                // ESC aborts the CSI
+          if (code === 0x1b || code === 0x18 || code === 0x1a) break; // ESC, CAN, SUB abort the CSI
           j++;                                     // params / intermediates / C0: consumed
         }
         const span = j - i;
@@ -3864,6 +3899,10 @@ class SyncScan {
           this.seqStart = this.pos;
           this.pos++; i++;
           this.state = "esc";
+        } else if (text.charCodeAt(j) < 0x20) { // CAN, SUB
+          this.csiText = "";
+          this.pos++; i++;
+          this.state = "ground";
         } else {
           const body = this.csiText;
           this.csiText = "";
@@ -3871,26 +3910,18 @@ class SyncScan {
           this.state = "ground";
           this.onCsi(body, text[j]);
         }
-      } else if (this.state === "str") {
-        // String content (OSC / DCS / APC / ...): ends at BEL or ST.
+      } else { // osc, str: a string's content
         let j = i;
-        while (j < n && text[j] !== "\x1b" && text[j] !== "\x07") j++;
+        for (; j < n; j++) {
+          const code = text.charCodeAt(j);
+          if (code === 0x1b || code === 0x18 || code === 0x1a || (code === 0x07 && this.state === "osc")) break;
+        }
         this.pos += j - i; i = j;
         if (j >= n) break; // the string continues in the next chunk
-        if (text[j] === "\x07") { this.pos++; i++; this.state = "ground"; }
-        else if (j + 1 < n) {
-          // ESC inside a string: only ESC \ (ST) ends it; any other
-          // next byte is swallowed as content (TermCore does the same).
-          this.pos += 2; i += 2;
-          if (text[j + 1] === "\\") this.state = "ground";
-        } else {
-          this.seqStart = this.pos;
-          this.pos++; i++;
-          this.state = "strEsc"; // the deciding byte is in the next chunk
-        }
-      } else { // strEsc: the previous char was ESC inside a string
-        if (text[i] === "\\") { this.pos++; i++; this.state = "ground"; }
-        else this.state = "str"; // swallowed as content; do not consume here
+        const esc = text[j] === "\x1b"; // (of an ST, or of what comes next)
+        if (esc) this.seqStart = this.pos;
+        this.pos++; i++;
+        this.state = esc ? "esc" : "ground";
       }
     }
   }

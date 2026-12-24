@@ -14,10 +14,12 @@ enum State {
     Ground,
     Esc,
     Csi,
+    /// An OSC: BEL ends it, and what ends every string.
     Osc,
-    OscEsc,
-    Charset,
-    EscHash,
+    /// A DCS, SOS, PM or APC: ESC, CAN and SUB end it (BT-009 FR-53).
+    Str,
+    /// ESC and an intermediate (`ESC (`, `ESC #`): up to the final byte.
+    EscInter,
 }
 
 /// Byte-level scanner mirroring TermCore's parser states (`src/ui.html`).
@@ -38,8 +40,9 @@ struct Scanner {
     /// A parameter byte of the sequence was not kept (there are more
     /// than are held): what the sequence says is not all known.
     csi_cut: bool,
-    /// `ESC )` rather than `ESC (`: the charset named next is G1's.
-    charset_g1: bool,
+    /// The intermediate behind ESC: `(` and `)` name G0's and G1's
+    /// charset. 0 when there is more than one (no set that is drawn).
+    intermediate: u8,
     /// How what is written next is drawn.
     drawn: Drawn,
     /// What `ESC 7` / `CSI s` saved, and what `?1049h` / `?1048h` did:
@@ -89,7 +92,7 @@ impl Scanner {
             csi_prefix: None,
             csi_params: Vec::new(),
             csi_cut: false,
-            charset_g1: false,
+            intermediate: 0,
             drawn: Drawn::START,
             saved: None,
             alt_saved: None,
@@ -186,14 +189,16 @@ impl Scanner {
                     self.csi_params.clear();
                     self.csi_cut = false;
                 }
-                // ] P X ^ _ — TermCore consumes DCS/SOS/PM/APC like OSC
-                b']' | b'P' | b'X' | b'^' | b'_' => self.state = State::Osc,
-                b'(' | b')' => {
-                    self.state = State::Charset;
-                    self.charset_g1 = b == b')';
+                b']' => self.state = State::Osc,
+                b'P' | b'X' | b'^' | b'_' => self.state = State::Str,
+                0x20..=0x2f => {
+                    self.state = State::EscInter;
+                    self.intermediate = b;
                 }
-                b'#' => self.state = State::EscHash,
                 0x1b => self.seq_start = i, // stay in esc
+                0x18 | 0x1a => self.state = State::Ground,
+                // Another control character, a byte of the text: passed over.
+                0x00..=0x1f | 0x7f.. => {}
                 _ => {
                     match b {
                         b'c' => {
@@ -211,26 +216,41 @@ impl Scanner {
                     self.state = State::Ground;
                 }
             },
-            State::Charset => {
-                if self.charset_g1 {
-                    self.drawn.g1 = b == b'B';
-                } else {
-                    self.drawn.g0 = b == b'B';
+            State::EscInter => match b {
+                0x20..=0x2f => {
+                    // (`ESC ( % 5`: G0 is a set of which nothing is known.)
+                    match self.intermediate {
+                        b'(' => self.drawn.g0 = false,
+                        b')' => self.drawn.g1 = false,
+                        _ => {}
+                    }
+                    self.intermediate = 0;
                 }
-                self.state = State::Ground;
-            }
-            State::EscHash => self.state = State::Ground,
-            State::Osc => {
-                if b == 0x07 {
+                0x30..=0x7e => {
+                    match self.intermediate {
+                        b'(' => self.drawn.g0 = b == b'B',
+                        b')' => self.drawn.g1 = b == b'B',
+                        _ => {}
+                    }
                     self.state = State::Ground;
-                } else if b == 0x1b {
-                    self.state = State::OscEsc;
                 }
-            }
-            State::OscEsc => {
-                // `\` terminates, anything else falls back into the string
-                self.state = if b == b'\\' { State::Ground } else { State::Osc };
-            }
+                0x1b => {
+                    self.state = State::Esc;
+                    self.seq_start = i;
+                }
+                0x18 | 0x1a => self.state = State::Ground,
+                _ => {}
+            },
+            State::Osc | State::Str => match b {
+                0x07 if self.state == State::Osc => self.state = State::Ground,
+                0x18 | 0x1a => self.state = State::Ground,
+                // (Of an ST, or of the sequence that cuts the string off.)
+                0x1b => {
+                    self.state = State::Esc;
+                    self.seq_start = i;
+                }
+                _ => {}
+            },
             State::Csi => {
                 if (0x40..=0x7e).contains(&b) {
                     // final byte
@@ -257,6 +277,8 @@ impl Scanner {
                 } else if b == 0x1b {
                     self.state = State::Esc;
                     self.seq_start = i;
+                } else if matches!(b, 0x18 | 0x1a) {
+                    self.state = State::Ground;
                 }
                 // intermediate bytes 0x20-0x2f: ignored, stay in csi
             }
@@ -1473,7 +1495,8 @@ mod tests {
         for tail in [
             "\x1b[2J", "\x1b[H\x1b[J", "\x1b[H\x1b[2K", "\x1b[H\x1b[2 J",
             "\x1b[H\x1b[2", "\x1b[Htext\x1b[2J", "\x1b[41m\x1b[H\x1b[2J",
-            "\x1b]0;\x1b[H\x1b[2J\x07", "\x1bP\x1b[H\x1b[2J\x1b\\",
+            // (Inside a string they are its letters.)
+            "\x1b]0;[H[2J\x07", "\x1bP[H\x07[2J\x1b\\", "\x1b]0;\x1b[H[2J",
         ] {
             let mut h = History::default();
             let bytes = format!("\x1b[?1047hold画面{tail}");
@@ -1741,8 +1764,34 @@ mod tests {
     }
 
     #[test]
-    fn osc_with_stray_esc_inside_is_consumed_to_bel() {
-        assert_eq!(scrollback_cut_offset(&with_tail("\x1b]0;ti\x1bXtle\x07"), 100), 212);
+    fn a_string_ends_as_it_does_on_the_page() {
+        // (BT-009 FR-53.) Each is 200 bytes, a sequence of `len`, and 100
+        // more: a cut that would fall inside the sequence is made behind it.
+        for (sequence, open) in [
+            ("\x1b]0;ti\x1b[31m", 0),   // an ESC ends an OSC ...
+            ("\x1bPq\x1b[31m", 0),      // ... and a DCS
+            ("\x1b_x\x1b(B", 0),        // ... and an APC
+            ("\x1b]0;ti\x18", 0),      // CAN, SUB end every string
+            ("\x1bPq\x1a", 0),
+            ("\x1b[3\x18", 0),         // ... and every sequence
+            ("\x1b(\x1a", 0),
+            ("\x1b\x18", 0),
+            ("\x1b%G", 0),             // an intermediate takes one more byte
+            ("\x1b(%5", 0),
+            ("\x1b\x07c", 0),          // a control inside a sequence ends nothing
+            ("\x1b(\x07B", 0),
+            ("\x1bPq\x07", 100),       // a BEL ends no DCS: it is open to the end
+            ("\x1b_x\x07", 100),
+        ] {
+            let mut buf = b(&format!("{}{sequence}{}", "a".repeat(200), "b".repeat(100)));
+            let len = sequence.len();
+            // Behind an open one the cut falls back to where it was asked for.
+            let want = if open == 0 { 200 + len } else { 200 + len - 1 };
+            assert_eq!(scrollback_cut_offset(&buf, 101), want, "{sequence:?}");
+            // And an ST ends whatever is open.
+            buf.extend_from_slice(b"\x1b\\end");
+            assert_eq!(scrollback_cut_offset(&buf, 3), buf.len() - 3, "{sequence:?}");
+        }
     }
 
     #[test]

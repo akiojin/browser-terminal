@@ -984,7 +984,7 @@ function splitAfter(s, marker) { // [through marker, rest]
 // must know where ?2026 blocks begin and end in output TermCore has
 // not parsed yet, so a flush can feed whole frames and hold a frame
 // whose close has not arrived. The scanner mirrors TermCore's own
-// sequence handling (strings swallow up to BEL/ST, ESC aborts a CSI).
+// sequence handling (BT-009 FR-53).
 {
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */");
   const hEnd = html.indexOf("/* === UI-HELPERS-END === */");
@@ -1038,16 +1038,30 @@ function splitAfter(s, marker) { // [through marker, rest]
     eq(s.blocks[0][1], 18, "scan: a split close completes across chunks");
     eq(s.syncOpen, false, "scan: split close closes the block");
   }
-  // ?2026 bytes inside a string are content, not a block (TermCore
-  // swallows them the same way: an ESC inside a string only ends it
-  // when followed by "\\").
+  // ?2026 without its ESC inside a string is content; an ESC ends the
+  // string, and the block that it begins is one (as TermCore reads it).
   {
     const s = new SyncScan();
-    s.scan("\x1b]0;title\x1b[?2026h\x07");
-    eq(s.blocks.length, 0, "scan: ?2026 inside an OSC string is not a block");
-    const s2 = new SyncScan();
-    s2.scan("\x1bPz\x1b[?2026h\x1b\\");
-    eq(s2.blocks.length, 0, "scan: ?2026 inside a DCS string is not a block");
+    s.scan("\x1b]0;title[?2026h\x07" + "\x1bPz[?2026h\x07[?2026h\x1b\\");
+    eq(s.blocks.length, 0, "scan: the letters of ?2026 inside a string are not a block");
+    for (const cut of ["\x1b]0;title", "\x1bPz\x07", "\x1b_z", "\x1b[3", "\x1b("]) {
+      const text = cut + "\x1b[?2026h";
+      for (let at = 0; at <= text.length; at++) {
+        const s2 = new SyncScan();
+        s2.scan(text.slice(0, at)); s2.scan(text.slice(at));
+        eq(JSON.stringify(s2.blocks.map((b) => b[0])), JSON.stringify([cut.length]), "scan: a block behind " + JSON.stringify(cut) + ", cut off by its ESC, in two pieces at " + at);
+      }
+    }
+    // CAN and SUB cancel: what follows is text.
+    const s4 = new SyncScan();
+    s4.scan("\x1b[?\x182026h" + "\x1b\x1a[?2026h" + "\x1b]0;\x18[?2026h" + "\x1bP\x1a[?2026h");
+    eq(s4.blocks.length, 0, "scan: a cancelled sequence opens no block");
+    s4.scan("\x1b]0;t\x18\x1b[?2026h");
+    eq(s4.blocks.length, 1, "scan: ... and one behind a cancelled string is seen");
+    // "ESC ( 0" is over at its 0: a letter behind it is text.
+    const s5 = new SyncScan();
+    s5.scan("\x1b(0\x1b[?2026h");
+    eq(s5.blocks[0][0], 3, "scan: a block right behind a charset");
     const s3 = new SyncScan();
     s3.scan("\x1b]0;t\x1b\\" + "\x1b[?2026h");
     eq(s3.blocks.length, 1, "scan: a block after an ST-terminated string is seen");
@@ -2860,10 +2874,24 @@ else {
   t.feed("\x1b[\x0732mZ");
   eq(t.bells, 5, "bell: inside a control sequence");
   eq(t.cell(0, 0).t + "|" + t.cell(0, 0).s.fg, "Z|2", "bell: the control sequence around it is whole");
-  // ESC ( takes the next character as its own, whatever it is: no bell.
-  t.feed("\x1b(\x07");
-  eq(t.bells, 5, "bell: the character ESC ( takes is none");
-  t.feed("\x1b(B");
+  // The same between ESC ( and the set it names.
+  t.feed("\x1b(\x070q\x1b(B");
+  eq(t.bells, 6, "bell: between ESC ( and its set");
+  eq(t.lineText(0), "Z\u2500", "bell: the set is the one that follows it");
+}
+// How a sequence ends, and how it is cut off (BT-009 FR-53): the server reads
+// the same inputs (rust/tests/sequence_ends.rs) and must come to the same.
+// Each input whole and cut in two at every place.
+for (const { name, text, row, bells, said } of JSON.parse(fs.readFileSync(path.join(__dirname, "sequence-ends.json"), "utf8"))) {
+  const all = new Set();
+  for (let at = 0; at < text.length; at++) {
+    const t = new TermCore(20, 3);
+    const got = [];
+    t.doOsc = (payload) => got.push(payload);
+    t.feed(text.slice(0, at)); t.feed(text.slice(at));
+    all.add(JSON.stringify([t.lineText(0), t.bells, got, t.state]));
+  }
+  eq([...all].join(" / "), JSON.stringify([row, bells, said, "ground"]), "ends: " + name);
 }
 // --- shell integration: the prompts (OSC 133; BT-009 FR-26) -----------------
 {
