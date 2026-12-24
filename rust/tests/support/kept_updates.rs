@@ -287,8 +287,12 @@ fn a_held_tab_stops_no_update_after_one_that_failed() {
             fs::read_to_string(history(id)).is_ok_and(|text| text.contains("got: "))
         })
     });
-    host.child.kill().unwrap();
+    // (On Windows the process that was started is not the server itself.)
+    let pid = world.wait_serving(OLD);
+    let created = browser_terminal::update::process::created_at(pid).unwrap();
+    ProcessId { pid, created }.kill();
     host.child.wait().unwrap();
+    world.wait_nobody_answers();
     fs::remove_file(history(&before[1].0)).unwrap();
     let host = world.start_host(&fails);
     world.wait_serving(OLD);
