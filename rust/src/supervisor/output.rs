@@ -658,6 +658,10 @@ impl Output {
         true
     }
 
+    pub fn origin(&self) -> &Point {
+        &self.origin
+    }
+
     /// Unsaved, wherever it is.
     pub fn kept(&self) -> usize {
         self.unsaved(|_| true)

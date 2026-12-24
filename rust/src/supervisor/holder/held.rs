@@ -9,14 +9,14 @@ use super::{
 #[derive(Debug, Default)]
 pub struct Held {
     pub targets: Vec<Target>,
-    /// Folders of which nobody can say what runs in them.
+    /// Folders without a holder that can be named: it was still being started.
     pub unknown: Vec<String>,
 }
 
 /// How it is known that nothing of a seat runs any more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Over {
-    /// Its holder had confirmed it.
+    /// Its holder had confirmed it, or never had a program.
     Said,
     /// The holder was lost, and none of its processes is there.
     Seen,
@@ -68,9 +68,9 @@ impl Controller<'_> {
         require(!target.holder.is_running(), "the holder is still running")?;
         let dir = seat_dir(self.area, &target.seat)?;
         let birth = target.birth.to_string();
-        // (A folder goes only after that was confirmed, and another start of
-        // the seat comes only after the folder has gone.)
-        if placement::resume(&self.install, self.area, &target.seat, &birth)?.is_some()
+        // (A folder goes only when nothing of its seat runs any more, and
+        // another start of the seat comes only after that.)
+        if placement::resume(&self.install, self.area, &target.seat, Some(&birth))?.is_some()
             || !dir.try_exists()?
         {
             return Ok(Over::Said);
@@ -88,6 +88,8 @@ impl Controller<'_> {
             placement::abandon(&self.install, &dir, &intent, target.holder, nobody)?;
             return Ok(Over::Said);
         }
-        self.clear(&target.seat, target.birth).map(|()| Over::Seen)
+        let program = matches!(load::<Option<ProcessId>>(&dir.join(left::SHELL)), Ok(Some(_)));
+        self.clear(&target.seat, target.birth)?;
+        Ok(if program { Over::Seen } else { Over::Said })
     }
 }

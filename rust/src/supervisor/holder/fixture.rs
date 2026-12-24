@@ -606,10 +606,10 @@ fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<
     Ok(())
 }
 
-/// For the test of a quit while a program is being started: it is not, for as
-/// long as this file is there.
-pub(super) fn slow_start(area: &Path) {
-    while area.join("slow-start").exists() {
+/// For the tests of a quit while a terminal is being started: that does not go
+/// on for as long as this file is there.
+pub(super) fn slow(area: &Path, what: &str) {
+    while area.join(what).exists() {
         thread::sleep(Duration::from_millis(50));
     }
 }

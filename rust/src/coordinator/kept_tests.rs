@@ -1,5 +1,5 @@
 use super::*;
-use crate::pty::{Identity, Retained};
+use crate::pty::{Identity, Left, LeftNow, Retained};
 use crate::split::{fault, recovery};
 use crate::supervisor::output::{Keep, Next, Output, LIMITS};
 use crate::update::process::ProcessId;
@@ -12,8 +12,11 @@ pub(super) struct Holder {
     birth: uuid::Uuid,
     output: Mutex<Output>,
     told: Mutex<Vec<String>>,
+    /// What it is told of a save does not arrive.
+    deaf: std::sync::atomic::AtomicBool,
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
+    lock: Mutex<Option<Option<Lock>>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -25,12 +28,23 @@ impl Holder {
             birth,
             output: Mutex::new(output),
             told: Mutex::default(),
+            deaf: Default::default(),
             awaited: Mutex::default(),
             gone: Mutex::default(),
+            lock: Mutex::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
         self.told.lock().unwrap().push(what.to_owned());
+    }
+    pub(super) fn is(&self, id: &str) -> bool {
+        self.id == id
+    }
+    pub(super) fn follow(&self, from: Point) -> std::io::Result<()> {
+        let there = self.output.lock().unwrap().attach(Some(from));
+        there
+            .then_some(())
+            .ok_or_else(|| std::io::Error::other("no such place"))
     }
     /// Nobody was told that it is gone. (By then it is.)
     pub(super) fn stays(&self, id: &str) -> bool {
@@ -84,6 +98,9 @@ impl Retained for Holder {
         self.area.join("pty-supervisor/records")
     }
     fn saved(&self, raw: u64, out: u64) {
+        if self.deaf.load(Ordering::Relaxed) {
+            return;
+        }
         assert!(self.output.lock().unwrap().saved(raw, out));
         self.told(&format!("saved {raw} {out}"));
     }
@@ -92,6 +109,20 @@ impl Retained for Holder {
     }
     fn release(&self) {
         self.told("release");
+    }
+    fn locked(&self, lock: Option<Lock>) {
+        if !self.deaf.load(Ordering::Relaxed) {
+            *self.lock.lock().unwrap() = Some(lock);
+        }
+    }
+    fn lock(&self) -> std::io::Result<Option<Option<Lock>>> {
+        Ok(self.lock.lock().unwrap().clone())
+    }
+    fn origin(&self) -> std::io::Result<Point> {
+        Ok(self.output.lock().unwrap().origin().clone())
+    }
+    fn witness(&self, raw: u64, out: u64) -> std::io::Result<Option<[u8; 32]>> {
+        Ok(self.output.lock().unwrap().witness(raw, out))
     }
     fn released(&self) -> bool {
         self.heard().iter().any(|t| t == "release")
@@ -107,13 +138,75 @@ fn started(p: &Persisted) -> Rig {
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     rig
 }
+/// The host is killed, and another one starts: it finds the holders, or
+/// whatever `left` says of them.
+fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    p.disk.flush();
+    let holders = std::mem::take(&mut *killed.backend.holders.lock().unwrap());
+    drop(killed);
+    let mut rig = p.rig();
+    let sink = || Box::new(|_: PtyEvent| {});
+    let spawns = holders.iter().map(|h| FakeSpawn {
+        spec: SpawnSpec {
+            program: h.id.clone(),
+            args: vec![],
+            cwd: PathBuf::new(),
+            env: vec![],
+            unset: vec![],
+            cols: 0,
+            rows: 0,
+        },
+        sink: sink(),
+        ops: Arc::default(),
+    });
+    *rig.backend.spawns.lock().unwrap() = spawns.collect();
+    let left = holders.iter().map(|h| {
+        let (id, now) = (h.id.clone(), left(h.clone()));
+        *h.gone.lock().unwrap() |= matches!(now, LeftNow::Gone);
+        Left { id, now }
+    });
+    *rig.backend.left.lock().unwrap() = Some(left.collect());
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    *rig.backend.holders.lock().unwrap() = holders;
+    let reading = store::read_store(&p.store());
+    rig.core.execute_startup_restore(Some(reading));
+    let found = rig.backend.holders.lock().unwrap().len();
+    for n in 0..found {
+        comes(&mut rig, n);
+    }
+    rig
+}
+fn here(holder: Arc<Holder>) -> LeftNow {
+    LeftNow::Here(holder)
+}
+/// Shells that were started for a tab, and not found.
+fn new_shells(rig: &Rig) -> usize {
+    let spawns = rig.backend.spawns.lock().unwrap();
+    spawns
+        .iter()
+        .filter(|s| s.spec.program == "shell.exe")
+        .count()
+}
+/// What a page that opens the tab is shown.
+fn shown(rig: &mut Rig, id: &str) -> Vec<u8> {
+    let sent = rig.attach_to(id).drain();
+    let bytes = sent.iter().filter_map(|m| match m {
+        Outbound::Binary(b) => Some(b.clone()),
+        _ => None,
+    });
+    bytes.collect::<Vec<_>>().concat()
+}
 fn holder(rig: &Rig, n: usize) -> Arc<Holder> {
     rig.backend.holders.lock().unwrap()[n].clone()
 }
 /// What the program of spawn `n` writes, by way of its holder.
 fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
+    holder(rig, n).output.lock().unwrap().push(bytes);
+    comes(rig, n);
+}
+/// What the holder has for its host.
+fn comes(rig: &mut Rig, n: usize) {
     let holder = holder(rig, n);
-    holder.output.lock().unwrap().push(bytes);
     loop {
         let next = holder.output.lock().unwrap().next(usize::MAX);
         let Next::Chunk(chunk) = next else { return };
@@ -305,6 +398,251 @@ async fn an_image_comes_from_the_holder() {
     }
 }
 
+#[test]
+fn a_tab_goes_on_after_its_server_was_killed() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"saved \x1b]0;a title\x07");
+    save(&mut rig, &p);
+    writes(&mut rig, 0, b"shown and not saved ");
+    let seat = holder(&rig, 0);
+    seat.output.lock().unwrap().push(b"seen by nobody ");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(new_shells(&rig), 0);
+    writes(&mut rig, 0, b"and more");
+    let all = b"saved \x1b]0;a title\x07shown and not saved seen by nobody and more";
+    assert_eq!(shown(&mut rig, &id), all);
+    let tab = rig.list().remove(0);
+    assert!(tab.alive && tab.held.is_none());
+    assert_eq!(
+        (tab.id.as_str(), tab.name.as_str(), tab.title.as_str()),
+        (&*id, "shell-1", "a title")
+    );
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, all);
+    assert_eq!(restored(&p, &seat).behind, 0);
+    assert_eq!(
+        p.audit_lines()
+            .iter()
+            .filter(|l| l.contains("lost"))
+            .count(),
+        0
+    );
+    // Typing arrives, and the end of the program is the end of the tab.
+    assert!(matches!(
+        rig.core.exec(&id, &id, "shell-1", "ls", None),
+        ExecOutcome::Sent { .. }
+    ));
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"ls\r".to_vec())]);
+    rig.emit(0, PtyEvent::Exited);
+    p.disk.flush();
+    assert_eq!(seat.heard().last().unwrap(), "release");
+}
+
+/// The history can be ahead of the record: the server went between the two.
+/// What is ahead comes from the holder again.
+#[test]
+fn what_was_saved_without_its_record_is_not_repeated() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"one ");
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    let record = seat.records().join(format!("{}.json", seat.birth));
+    let before = std::fs::read(&record).unwrap();
+    seat.deaf.store(true, Ordering::Relaxed);
+    writes(&mut rig, 0, b"two ");
+    save(&mut rig, &p);
+    std::fs::write(&record, before).unwrap();
+    seat.deaf.store(false, Ordering::Relaxed);
+    assert_eq!(restored(&p, &seat).behind, 4);
+    let mut rig = after(&p, rig, here);
+    writes(&mut rig, 0, b"three");
+    assert_eq!(shown(&mut rig, &id), b"one two three");
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"one two three");
+    assert_eq!(restored(&p, &seat).behind, 0);
+}
+
+#[test]
+fn a_full_screen_program_goes_on_without_a_marker() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"$ vi\r\n\x1b[?1049h");
+    writes(&mut rig, 0, b"text");
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    writes(&mut rig, 0, b" more\x1b[?1049l$ ");
+    assert_eq!(
+        shown(&mut rig, &id),
+        b"$ vi\r\n\x1b[?1049htext more\x1b[?1049l$ "
+    );
+}
+
+#[test]
+fn a_program_that_ended_meanwhile_is_reported_once() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"working ");
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    seat.output.lock().unwrap().push(b"done");
+    seat.output.lock().unwrap().finish();
+    let mut rig = after(&p, rig, here);
+    rig.emit(0, PtyEvent::Exited);
+    p.disk.flush();
+    assert!(rig.list().is_empty());
+    assert_eq!(seat.heard().last().unwrap(), "release");
+    let past = store::read_store(&p.store()).plan.past;
+    assert_eq!(past.len(), 1);
+    // The server goes again before the holder has: nothing comes twice.
+    let rig = after(&p, rig, here);
+    assert!(rig.core.sessions.is_empty());
+    assert_eq!(rig.core.past.iter().filter(|r| r.id == id).count(), 1);
+    assert_eq!(seat.heard().iter().filter(|h| *h == "release").count(), 2);
+}
+
+#[test]
+fn a_tab_that_had_not_been_saved_is_found() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let release = p.hold_writes();
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"an agent at work");
+    // (Its saves never came to the disk.)
+    *rig.core.cfg.store.as_ref().unwrap().pending.lock().unwrap() = None;
+    drop(release);
+    let mut rig = after(&p, rig, here);
+    assert_eq!(rig.list()[0].id, id);
+    assert_eq!(shown(&mut rig, &id), b"an agent at work");
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"an agent at work");
+}
+
+#[test]
+fn a_tab_that_cannot_be_gone_on_with_waits_and_nothing_is_started() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let (a, b) = (rig.attach_new().session(), rig.attach_new().session());
+    writes(&mut rig, 0, b"of a");
+    writes(&mut rig, 1, b"of b");
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    std::fs::write(seat.records().join(format!("{}.json", seat.birth)), b"{}").unwrap();
+    let index = std::fs::read(p.index()).unwrap();
+    let mut rig = after(&p, rig, |h| match h.is(&b) {
+        true => LeftNow::Unsure("its holder does not answer".into()),
+        false => LeftNow::Here(h),
+    });
+    assert_eq!(new_shells(&rig), 0);
+    let tabs = rig.list();
+    assert!(tabs.iter().all(|t| !t.alive && t.held.is_some()));
+    assert_eq!(tabs[1].held.as_deref(), Some("its holder does not answer"));
+    assert_eq!(shown(&mut rig, &a), b"of a");
+    assert!(matches!(
+        rig.core.exec(&a, &a, "shell-1", "ls", None),
+        ExecOutcome::Exited
+    ));
+    // Both are open tabs for the next start as well.
+    p.disk.flush();
+    let saved = p.saved();
+    assert!(saved.iter().all(|s| s.alive) && saved.len() == 2);
+    assert_eq!(std::fs::read(p.index()).unwrap(), index);
+    // The one whose holder answers can be closed, the other cannot.
+    assert!(matches!(
+        rig.core.act(&b, None, Action::Kill(false)),
+        Err(Denied::Shell(_))
+    ));
+    rig.core.act(&a, None, Action::Kill(false)).unwrap();
+    p.disk.flush();
+    assert_eq!(seat.heard().last().unwrap(), "release");
+    assert_eq!(rig.list().len(), 1);
+}
+
+#[test]
+fn a_terminal_that_is_gone_gives_way_to_a_new_shell() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"before");
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, |_| LeftNow::Gone);
+    assert_eq!(new_shells(&rig), 1);
+    let text = String::from_utf8(shown(&mut rig, &id)).unwrap();
+    assert!(
+        text.starts_with("before") && text.contains("restored"),
+        "{text}"
+    );
+}
+
+#[test]
+fn no_shell_is_started_while_nobody_can_say_what_was_left() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    save(&mut rig, &p);
+    drop(rig);
+    let mut rig = p.rig();
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    rig.core
+        .execute_startup_restore(Some(store::read_store(&p.store())));
+    assert!(rig.list()[0].held.is_some());
+    assert!(rig.backend.spawns.lock().unwrap().is_empty());
+}
+
+/// BT-010 FR-18.
+#[test]
+fn a_lock_that_the_record_does_not_know_opens_to_no_key() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"text");
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    let record = seat.records().join(format!("{}.json", seat.birth));
+    let before = std::fs::read(&record).unwrap();
+    let acquire = Action::Acquire {
+        owner: "line".into(),
+        api: true,
+    };
+    let Ok(Outcome::Key(key, _)) = rig.core.act(&id, None, acquire) else {
+        panic!("acquire")
+    };
+    p.disk.flush();
+    // With the record the key goes on being good.
+    let mut rig = after(&p, rig, here);
+    assert!(matches!(
+        rig.core.exec(&id, &id, "shell-1", "ls", Some(&key)),
+        ExecOutcome::Sent { .. }
+    ));
+    p.disk.flush();
+    std::fs::write(&record, before).unwrap();
+    let mut rig = after(&p, rig, here);
+    for key in [Some(&*key), None] {
+        assert!(matches!(
+            rig.core.exec(&id, &id, "shell-1", "ls", key),
+            ExecOutcome::Locked
+        ));
+    }
+    let revision = rig.list()[0].lock.as_ref().unwrap().revision.clone();
+    let takeover = Action::Takeover {
+        owner: "me".into(),
+        reason: "mine".into(),
+        revision,
+    };
+    let Ok(Outcome::Key(key, _)) = rig.core.act(&id, None, takeover) else {
+        panic!("takeover")
+    };
+    assert!(matches!(
+        rig.core.exec(&id, &id, "shell-1", "ls", Some(&key)),
+        ExecOutcome::Sent { .. }
+    ));
+}
+
 /// The audit of #387, R2: the first attempt has used its name up.
 #[test]
 fn a_tab_whose_directory_is_gone_gets_its_shell_at_home() {
@@ -320,6 +658,7 @@ fn a_tab_whose_directory_is_gone_gets_its_shell_at_home() {
     let mut rig = p.rig();
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     rig.backend.bad_cwds.lock().unwrap().push(gone);
+    *rig.backend.left.lock().unwrap() = Some(vec![]);
     rig.core.execute_startup_restore(Some(plan));
     assert!(rig.list()[0].alive);
     assert_eq!(rig.backend.births.lock().unwrap().len(), 2);
@@ -564,6 +903,8 @@ fn no_record_is_written_for_a_pty_that_was_released() {
     writes(&mut rig, 0, b"words");
     let mut old = rig.core.snapshot();
     let seat = holder(&rig, 0);
+    p.disk.flush();
+    let _ = std::fs::remove_dir_all(seat.records());
     seat.release();
     let target = rig.core.cfg.store.clone().unwrap();
     target.write(&mut old);
@@ -699,6 +1040,61 @@ fn a_handover_asks_for_the_end_of_nothing() {
     assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
 }
 
+/// The third audit of #381: the place can be inside a string that is longer
+/// than 1 MiB. Its end is none for this host either.
+#[test]
+fn a_host_that_goes_on_inside_a_long_string_takes_its_end_for_no_bell() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"$ ");
+    let string = [b"\x1b]52;c;".as_slice(), &vec![b'A'; 1_500_000]].concat();
+    writes(&mut rig, 0, &string);
+    save(&mut rig, &p);
+    let end = restored(&p, &holder(&rig, 0)).out;
+    assert!((1_000_000..string.len() as u64 + 3).contains(&end), "{end}");
+    let mut rig = after(&p, rig, here);
+    writes(&mut rig, 0, b"\x07done");
+    assert!(!rig.list()[0].bell);
+    assert!(shown(&mut rig, &id).ends_with(b"AAAA\x07done"));
+    writes(&mut rig, 0, b"\x07");
+    assert!(rig.list()[0].bell);
+}
+
+/// BT-010 FR-18: the lock beside the PTY is newer than the store.
+#[test]
+fn a_lock_that_only_the_holder_knows_opens_to_no_key() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"text");
+    save(&mut rig, &p);
+    let locked = |rig: &mut Rig, key: Option<&str>| {
+        let sent = rig.core.exec(&id, &id, "shell-1", "ls", key);
+        matches!(sent, ExecOutcome::Locked)
+    };
+    let mut rig = after(&p, rig, here);
+    assert!(!locked(&mut rig, None));
+    // The server went before the store had it: with the tab in the store…
+    let (lock, key) = Lock::issue("line".into());
+    let seat = holder(&rig, 0);
+    seat.locked(Some(lock.clone()));
+    let mut rig = after(&p, rig, here);
+    assert!(locked(&mut rig, None) && locked(&mut rig, Some(&key)));
+    let now = seat.lock().unwrap().unwrap().unwrap();
+    assert!(!now.agrees(&lock), "it is the new one from here on");
+    // …and before it had ever been saved.
+    let release = p.hold_writes();
+    let new = rig.attach_new().session();
+    let seat = holder(&rig, 1);
+    seat.locked(Some(lock));
+    *rig.core.cfg.store.as_ref().unwrap().pending.lock().unwrap() = None;
+    drop(release);
+    let rig = after(&p, rig, here);
+    let tab = rig.core.sessions.iter().find(|s| s.id == new).unwrap();
+    assert!(tab.alive && !tab.lock.as_ref().unwrap().accepts(Some(&key)));
+}
+
 /// The second audit of #387, N2: the tab is open by the time it is known that
 /// its shell does not come.
 #[test]
@@ -763,4 +1159,60 @@ fn a_restart_does_not_wait_for_a_holder_that_is_silent() {
     // Its end comes after all: nothing more happens to the tab.
     rig.emit(0, PtyEvent::Exited);
     assert_eq!(rig.list().len(), 1);
+}
+
+/// The audit of #396, R4: a tab that is held can be closed, which ends its
+/// program. A key that is not known to be the newest one does not do that.
+#[test]
+fn a_held_tab_opens_to_no_key_that_may_be_an_old_one() {
+    let damaged = |seat: &Holder| {
+        let record = seat.records().join(format!("{}.json", seat.birth));
+        std::fs::write(record, b"{}").unwrap();
+    };
+    // What the store has, and what is beside the PTY.
+    for case in ["another", "only the holder", "only the store", "the same"] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        writes(&mut rig, 0, b"text");
+        let (old, key) = Lock::issue("line".into());
+        let seat = holder(&rig, 0);
+        if case != "only the holder" {
+            rig.core.sessions[0].lock = Some(old.clone());
+            seat.locked(Some(old.clone()));
+        }
+        save(&mut rig, &p);
+        match case {
+            "another" | "only the holder" => seat.locked(Some(Lock::issue("me".into()).0)),
+            "only the store" => seat.locked(None),
+            _ => {}
+        }
+        damaged(&seat);
+        let mut rig = after(&p, rig, here);
+        assert!(rig.list()[0].held.is_some());
+        let mut closed = |key: Option<&str>| rig.core.act(&id, key, Action::Kill(false)).is_ok();
+        assert!(!closed(None), "{case}");
+        assert_eq!(closed(Some(&key)), case == "the same", "{case}");
+        p.disk.flush();
+        assert_eq!(seat.released(), case == "the same", "{case}");
+    }
+}
+
+/// Output that was lost while there was no host is said to the first page.
+#[test]
+fn what_was_lost_while_no_page_was_there_is_said_later() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.core.create(None, None, None).unwrap().id;
+    let seat = holder(&rig, 0);
+    let mut small = LIMITS;
+    (small.memory, small.disk, small.part) = (64, 128, 16);
+    *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
+    writes(&mut rig, 0, &[b'x'; 1000]);
+    let said = |rig: &mut Rig| {
+        let sent = rig.attach_to(&id).drain();
+        let lost = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("history_lost"));
+        sent.iter().filter(|m| lost(m)).count()
+    };
+    assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
 }

@@ -14,7 +14,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::image::Image;
+use crate::session_lock::Lock;
 use crate::supervisor::output::Chunk;
+use crate::supervisor::replay::Point;
 use crate::supervisor::shutdown::Save;
 use crate::update::process::ProcessId;
 
@@ -138,6 +140,31 @@ pub trait Retained: Send + Sync {
     /// `tell` hears once whether it is gone: as soon as it is, or after
     /// `limit`. Releases nothing. Does not block.
     fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>);
+    /// The lock of its tab as it is now (BT-010 FR-18): it is kept beside the
+    /// PTY. Does not block.
+    fn locked(&self, lock: Option<Lock>);
+    /// What was kept there last. `None`: nothing yet. Blocks.
+    fn lock(&self) -> io::Result<Option<Option<Lock>>>;
+    /// Where its output began. Blocks.
+    fn origin(&self) -> io::Result<Point>;
+    /// The proof of a place that a recovery record names. `None`: the output
+    /// cannot be gone on with from there. Blocks.
+    fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>>;
+}
+
+/// A PTY that an earlier host left (BT-003 FR-86).
+pub struct Left {
+    /// The seat: the session's id.
+    pub id: String,
+    pub now: LeftNow,
+}
+pub enum LeftNow {
+    /// It is there, or its end is: [`PtyBackend::resume`].
+    Here(Arc<dyn Retained>),
+    /// Nothing of it is there any more.
+    Gone,
+    /// Why nothing may be started in its place.
+    Unsure(String),
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
@@ -156,6 +183,17 @@ pub trait PtyBackend: Send + Sync {
     fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
         let _ = (id, birth);
         self.spawn(spec, sink)
+    }
+    /// What an earlier host left. Asked once, before the first shell. An
+    /// error: that cannot be said, and nothing may be started.
+    fn left(&self) -> io::Result<Vec<Left>> {
+        Ok(Vec::new())
+    }
+    /// Takes the PTY of a tab up where `from` ends; its output goes on from
+    /// there. After an error nothing has changed.
+    fn resume(&self, id: &str, from: Point, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let _ = (id, from, sink);
+        Err(io::Error::other("nothing was left"))
     }
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.

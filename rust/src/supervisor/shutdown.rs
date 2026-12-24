@@ -110,6 +110,10 @@ pub enum Save {
 #[derive(Serialize, Deserialize)]
 struct Saved {
     how: Save,
+    /// The starts (`birth`) that it has: of any other the holder alone had
+    /// what came last.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    of: BTreeSet<String>,
 }
 
 /// Why a holder went ahead.
@@ -190,6 +194,8 @@ pub struct Standing {
     pub request: Request,
     /// `None`: the writer never got that far.
     pub saved: Word<Save>,
+    /// The starts that this save has.
+    pub covered: BTreeSet<String>,
     pub seats: Vec<(Target, Seat)>,
     /// The starts (`birth`) the writer could not confirm before it exited,
     /// if it said so.
@@ -410,12 +416,13 @@ fn private(path: &Path) -> io::Result<()> {
 }
 
 /// FR-21 step 2: the writer that asked has dealt with the final save. It is
-/// said also when the save failed: the seats do not live on for it. On
+/// said also when the save failed: the seats do not live on for it. `of`: the
+/// starts whose tabs it has. On
 /// `Err` they go on when this process ends: there is nothing to wait for.
-pub fn saved(area: &Path, request: &Request, how: Save) -> io::Result<()> {
+pub fn saved(area: &Path, request: &Request, how: Save, of: &BTreeSet<Uuid>) -> io::Result<()> {
     own(request)?;
     let _turn = turn();
-    tell(area, SAVED, request, &Saved { how })
+    tell(area, SAVED, request, &Saved { how, of: of.iter().map(Uuid::to_string).collect() })
 }
 
 /// (What an earlier writer said, or did not get to say, stays so.)
@@ -549,12 +556,14 @@ pub fn standing(area: &Path, request: &Request) -> Standing {
             _ => Seat::Lost,
         }
     };
+    let (saved, covered) = match word::<Saved>(&at.join(SAVED)) {
+        Word::Is(saved) => (Word::Is(saved.how), saved.of),
+        Word::None => (Word::None, BTreeSet::new()),
+        Word::Unreadable => (Word::Unreadable, BTreeSet::new()),
+    };
     Standing {
-        saved: match word::<Saved>(&at.join(SAVED)) {
-            Word::Is(saved) => Word::Is(saved.how),
-            Word::None => Word::None,
-            Word::Unreadable => Word::Unreadable,
-        },
+        saved,
+        covered,
         seats: request.targets.iter().map(|t| (t.clone(), seat(t))).collect(),
         left: word(&at.join(LEFT)),
         request: request.clone(),

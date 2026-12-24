@@ -482,7 +482,8 @@ fn a_holder_that_does_not_answer_keeps_nobody_waiting_and_is_not_forgotten() {
     assert_eq!(open[0].seat, silent.id);
     assert_eq!(standing[0].left, Word::Is([open[0].birth.to_string()].into()));
     // Its record stays for as long as it is not confirmed.
-    product.start("");
+    let heard = product.next_start();
+    assert!(heard.contains("restore deferred"), "{heard}");
     assert!(product.log().contains(&silent.id), "{}", product.log());
     assert_eq!(product.requests().len(), 1);
     signal(silent.holder, "-CONT");
@@ -520,8 +521,8 @@ fn a_final_save_that_fails_is_said_at_the_next_start() {
     product.finish();
 }
 
-/// The host is killed, the shell goes on, and the next host cannot take its
-/// tab up: what only the holder has goes with the quit, and that is said.
+/// The host is killed, the shell goes on, and the next host cannot go on with
+/// its tab: what only the holder has goes with the quit, and that is said.
 #[test]
 fn output_that_only_the_holder_has_is_not_lost_in_silence() {
     let mut product = Product::new("");
@@ -541,8 +542,13 @@ fn output_that_only_the_holder_has_is_not_lost_in_silence() {
     product.wait("the shell did not go on", RECLAIM, || {
         product.dir.join("done").exists()
     });
-    let heard = product.next_start();
-    assert!(heard.contains("restore deferred"), "{heard}");
+    // Nobody can say any more where the tab's history and the output meet.
+    let records = product.area().join("records");
+    for record in fs::read_dir(records).unwrap().flatten() {
+        fs::write(record.path(), "{}").unwrap();
+    }
+    product.start("");
+    assert!(tab.holder.is_running() && tab.shell.is_running());
     product.quit();
     assert!(tab.over(), "{}", product.log());
     let heard = product.next_start();
@@ -589,26 +595,73 @@ fn a_holder_alone_that_cannot_write_its_end_down_goes_once_it_can() {
     jammed("quit:recorded");
 }
 
-/// Killed with its holder, as by a power cut: nobody can say any more what
-/// the holder still had. What is seen is that nothing of it runs. The quit
-/// does not take the 15 seconds, and the start after it says what is missing.
+/// The holder does not answer, and is killed after the host has gone: nobody
+/// can say any more what it still had. What is seen is that nothing of it runs.
+#[cfg(unix)]
 #[test]
 fn a_seat_whose_holder_was_lost_is_over_when_nothing_of_it_runs() {
     let mut product = Product::new("");
     let tab = product.open();
     product.print(&tab, "last words");
-    thread::sleep(Duration::from_secs(2)); // (that is saved)
-    product.kill();
+    signal(tab.holder, "-STOP");
+    product.quit();
+    assert!(tab.holder.is_running());
     assert!(tab.holder.kill());
     product.wait("the terminal stayed", RECLAIM, || tab.over());
     let heard = product.next_start();
-    assert!(heard.contains("restore deferred"), "{heard}");
-    let took = product.quit();
-    assert!(took < Duration::from_secs(8), "{took:?}");
-    let heard = product.next_start();
     assert!(heard.contains(&format!("the holder of terminal {} was lost", tab.id)), "{heard}");
+    assert!(!heard.contains("deferred"), "{heard}");
     product.is_back(&[tab], "last words");
     product.finish();
+}
+
+/// The place where a new tab's holder is being launched, and that does not come
+/// to an end for as long as the file is there.
+fn launching() -> (Product, Tab, PathBuf) {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    let slow = product.dir.join("slow-launch");
+    fs::write(&slow, "").unwrap();
+    let _ = product.call("POST", "/api/sessions", "{}");
+    let secrets = |product: &Product| {
+        let seats = fs::read_dir(product.area()).unwrap().flatten();
+        seats.filter(|seat| seat.path().join("secret").exists()).count()
+    };
+    product.wait("no launch", START, || secrets(&product) == 2);
+    (product, tab, slow)
+}
+
+/// It ends while the host waits: no program is started any more.
+#[test]
+fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
+    let (mut product, tab, slow) = launching();
+    product.pick("quit");
+    product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
+    thread::sleep(Duration::from_secs(1));
+    fs::remove_file(slow).unwrap();
+    let (code, took) = product.ended();
+    assert_eq!(code, 0);
+    assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    product.nothing_is_left(std::slice::from_ref(&tab));
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
+/// It does not end in time. The quit does, and the other tab is there again.
+#[test]
+fn a_launch_without_an_end_holds_up_neither_the_quit_nor_the_next_start() {
+    let (mut product, tab, slow) = launching();
+    let took = product.quit();
+    assert!(took < Duration::from_secs(17), "{took:?}");
+    assert!(tab.over(), "{}", product.log());
+    let _ = fs::remove_file(slow);
+    let heard = product.next_start();
+    assert!(!heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.quit();
 }
 
 /// The program of a tab is still being started when the user quits: it ends

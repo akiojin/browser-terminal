@@ -167,6 +167,30 @@ impl Product {
             .find(|s| s["id"] == id)
             .cloned()
     }
+    /// As in a crash: it is not asked.
+    fn lose_the_host(&mut self) {
+        let mut child = self.child.take().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    /// The holder of the tab and the program it started.
+    fn pids(&self, id: &str) -> [u32; 2] {
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&fs::read(self.seat(id).join(name)).unwrap()).unwrap()
+        };
+        let pid = |of: &serde_json::Value| of["pid"].as_u64().unwrap() as u32;
+        [pid(&read("result")["started"]), pid(&read("shell"))]
+    }
+    fn recorded(&self) -> Vec<PathBuf> {
+        let there = fs::read_dir(self.dir.join("pty-supervisor/records"));
+        let there = there.into_iter().flatten().flatten().map(|e| e.path());
+        there
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect()
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log.txt")).unwrap()
+    }
     fn nothing_is_left(&self) {
         self.wait("something was left of the terminals", || {
             !self.dir.join("pty-supervisor").exists()
@@ -292,12 +316,7 @@ fn lines(product: &Product) {
     image_and_command(product, &id, &page);
     if product.kept {
         assert!(product.seat(&id).join("intent").is_file());
-        product.wait("no recovery record", || {
-            fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| {
-                d.flatten()
-                    .any(|e| e.path().extension().is_some_and(|x| x == "json"))
-            })
-        });
+        product.wait("no recovery record", || !product.recorded().is_empty());
     } else {
         assert!(!product.dir.join("pty-supervisor").exists());
     }
@@ -351,6 +370,202 @@ fn a_tab_is_the_same_with_its_terminal_kept() {
 #[test]
 fn a_tab_without_a_holder_leaves_no_trace_of_one() {
     lines(&Product::new(false));
+}
+
+fn end(pid: u32) {
+    let done = if cfg!(windows) {
+        Command::new("taskkill")
+            .args(["/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .status()
+    } else {
+        Command::new("kill").args(["-9", &pid.to_string()]).status()
+    };
+    assert!(done.unwrap().success());
+}
+
+/// Lines `<first>` to `<last>`, with a pause after each.
+fn count(first: u32, last: u32) -> String {
+    if cfg!(windows) {
+        format!("{first}..{last} | % {{ '<' + $_ + '>'; Start-Sleep -Milliseconds 10 }}")
+    } else {
+        format!(
+            "i={first}; while [ $i -le {last} ]; do echo \"<$i>\"; i=$((i + 1)); sleep 0.01; done"
+        )
+    }
+}
+
+/// The host is killed, and killed again, while the program of a tab prints:
+/// the next one goes on with the same program, and misses and repeats
+/// nothing (BT-003 AC-73).
+#[test]
+fn the_next_host_goes_on_where_the_one_before_was_lost() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    let (set, get) = if cfg!(windows) {
+        ("$mine = 'kept' + '-on'", "echo $mine")
+    } else {
+        ("mine=kept-$((1 + 1))-on", "echo $mine")
+    };
+    product.type_line(&id, set);
+    let pids = product.pids(&id);
+    product.wait("its lock is not kept", || {
+        fs::read(product.seat(&id).join("lock")).is_ok_and(|lock| lock == b"null")
+    });
+    let mut last = 0;
+    for loss in [true, true, false] {
+        product.type_line(&id, &count(last + 1, last + 300));
+        let half = format!("<{}>", last + 100);
+        product.wait("nothing is printed", || product.text(&id).contains(&half));
+        if loss {
+            product.wait("no recovery record", || !product.recorded().is_empty());
+            product.lose_the_host();
+            thread::sleep(Duration::from_millis(500));
+            product.start();
+        }
+        last += 300;
+        let end = format!("<{last}>");
+        product.wait("the rest did not come", || product.text(&id).contains(&end));
+        let tab = product.session(&id).unwrap();
+        assert_eq!((&tab["alive"], tab.get("held")), (&true.into(), None));
+        assert_eq!(product.pids(&id), pids);
+    }
+    product.type_line(&id, get);
+    let said = if cfg!(windows) {
+        "kept-on"
+    } else {
+        "kept-2-on"
+    };
+    product.wait("it is another shell", || product.text(&id).contains(said));
+    // All there is of the tab, in one piece.
+    let page = Page::open(&product, &id);
+    let end = format!("<{last}>");
+    product.wait("the page shows nothing", || page.shown().contains(&end));
+    let shown = page.shown();
+    let wrong: Vec<_> = (1..=last)
+        .filter(|n| shown.matches(&format!("<{n}>")).count() != 1)
+        .collect();
+    assert!(wrong.is_empty(), "missing or repeated: {wrong:?}");
+    assert!(!shown.contains("session restored"), "{shown}");
+}
+
+/// What ended while no host was there is over, with its last output.
+#[test]
+fn a_program_that_ended_meanwhile_leaves_a_past_session() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    let line = if cfg!(windows) {
+        "Start-Sleep 3; echo ('last' + '-words'); exit"
+    } else {
+        "sleep 2; echo last-w$((1 + 1))rds; exit"
+    };
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    product.type_line(&id, line);
+    thread::sleep(Duration::from_millis(500));
+    product.lose_the_host();
+    thread::sleep(Duration::from_secs(4));
+    product.start();
+    product.wait("the tab is still open", || product.session(&id).is_none());
+    let past = product.json("GET", "/past-sessions", "").to_string();
+    assert!(past.contains(&id), "{past}");
+    let path = format!("/past-sessions/{id}/preview");
+    let (_, preview) = product.call("GET", &path, "").unwrap();
+    let words = if cfg!(windows) {
+        "last-words"
+    } else {
+        "last-w2rds"
+    };
+    assert!(String::from_utf8_lossy(&preview).contains(words));
+    product.nothing_is_left();
+}
+
+/// The holder is lost too, and its program with it: a new shell, as ever.
+#[test]
+fn a_tab_whose_holder_is_gone_gets_a_new_shell() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    let pids = product.pids(&id);
+    product.lose_the_host();
+    end(pids[0]);
+    thread::sleep(Duration::from_secs(1));
+    product.start();
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    let line = if cfg!(windows) {
+        "echo ('new' + '-shell')"
+    } else {
+        "echo new-s$((1 + 1))"
+    };
+    product.type_line(&id, line);
+    let said = if cfg!(windows) { "new-shell" } else { "new-s2" };
+    product.wait("no shell", || product.text(&id).contains(said));
+    assert_ne!(product.pids(&id)[1], pids[1]);
+}
+
+/// The holder is lost, but something that its program had started runs on:
+/// nothing is started beside that, until it is gone (BT-003 FR-86).
+#[cfg(unix)]
+#[test]
+fn a_tab_waits_while_something_of_it_still_runs() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.type_line(&id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+    let mut child = 0;
+    product.wait("no child", || {
+        let text = product.text(&id);
+        let mut found = text.split("child-").skip(1);
+        let number = found.find_map(|t| t.split('-').next()?.parse().ok());
+        child = number.unwrap_or(0);
+        child != 0
+    });
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    product.lose_the_host();
+    end(product.pids(&id)[0]);
+    thread::sleep(Duration::from_secs(1));
+    for _ in 0..2 {
+        product.start();
+        let tab = product.session(&id).unwrap();
+        assert_eq!(tab["alive"], false, "{tab}");
+        let why = tab["held"].as_str().unwrap();
+        assert!(why.contains("still run"), "{why}");
+        // It cannot be closed either: that would say that all is over.
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+        assert!(product.session(&id).is_some());
+        product.lose_the_host();
+    }
+    end(child);
+    product.start();
+    let tab = product.session(&id).unwrap();
+    assert_eq!((&tab["alive"], tab.get("held")), (&true.into(), None));
+}
+
+/// Without a record that fits, nothing says where its output belongs. Its
+/// program is not touched, and closing the tab ends it.
+#[test]
+fn a_tab_with_a_damaged_record_is_held_and_can_be_closed() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    let pids = product.pids(&id);
+    product.lose_the_host();
+    for record in product.recorded() {
+        fs::write(record, b"{}").unwrap();
+    }
+    product.start();
+    let tab = product.session(&id).unwrap();
+    assert_eq!(tab["alive"], false);
+    assert!(tab["held"].is_string(), "{tab}");
+    assert!(product.log().contains("is held"));
+    assert_eq!(product.pids(&id), pids);
+    // Another tab is as ever.
+    let other = product.open();
+    assert_eq!(product.session(&other).unwrap()["alive"], true);
+    let (status, _) = product
+        .call("DELETE", &format!("/sessions/{id}"), "")
+        .unwrap();
+    assert_eq!(status / 100, 2);
+    product.wait("it is still there", || !product.seat(&id).exists());
+    assert!(product.session(&id).is_none());
 }
 
 /// A program that cannot be started: the same answer, and the tab's place is
@@ -594,4 +809,88 @@ fn a_holder_that_does_not_answer_is_let_go_later() {
         product.wait("it is still there", || !product.seat(&id).exists());
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// The holder is lost while the host is there: the tab is over, and nothing
+/// of it is left.
+#[test]
+fn a_holder_that_is_killed_ends_its_tab_only() {
+    let product = Product::new(true);
+    let (id, other) = (product.open(), product.open());
+    end(product.pids(&id)[0]);
+    product.wait("the tab is still open", || product.session(&id).is_none());
+    product.wait("its place was not cleared", || !product.seat(&id).exists());
+    assert_eq!(product.session(&other).unwrap()["alive"], true);
+}
+
+/// The audit of #396, R1: a note that cannot be read is no start that was
+/// under way, however old it is. The program runs on, and gets no second one.
+#[test]
+fn a_seat_that_cannot_be_read_gets_no_second_program() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    let pids = product.pids(&id);
+    product.lose_the_host();
+    let seat = product.seat(&id);
+    let result = fs::read(seat.join("result")).unwrap();
+    fs::write(seat.join("result"), b"{").unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(600);
+    let intent = fs::File::options().write(true).open(seat.join("intent"));
+    intent.unwrap().set_modified(old).unwrap();
+    product.start();
+    let tab = product.session(&id).unwrap();
+    assert!(tab["alive"] == false && tab["held"].is_string(), "{tab}");
+    product.lose_the_host();
+    // It can be read again: the same program goes on.
+    fs::write(seat.join("result"), result).unwrap();
+    product.start();
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    assert_eq!(product.pids(&id), pids);
+}
+
+/// R3: the server ended in the middle of a write in a seat's folder.
+#[test]
+fn a_write_that_was_cut_off_does_not_hold_a_tab() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    product.lose_the_host();
+    // Of a tab that goes on, and of one that was about to get its shell.
+    fs::write(product.seat(&id).join("lock.tmp.77"), b"half").unwrap();
+    let other = product.dir.join("pty-supervisor").join("a1b2c3d4");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("intent.tmp.77"), b"half").unwrap();
+    product.start();
+    assert!(!other.exists());
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+    let left = fs::read_dir(&product.dir).unwrap().flatten();
+    let left = left.filter(|e| e.file_name().to_string_lossy().contains("release"));
+    assert_eq!(left.count(), 0);
+}
+
+/// R2: a program that does not read what was typed keeps nobody waiting when
+/// the server comes back.
+#[cfg(unix)]
+#[test]
+fn a_program_that_does_not_read_holds_no_start_up() {
+    let mut product = Product::new(true);
+    let (id, other) = (product.open(), product.open());
+    product.type_line(&id, "stty raw -echo; echo r$((1 + 1)); sleep 600");
+    product.wait("no raw mode", || product.text(&id).contains("r2"));
+    let line = "x".repeat(4000);
+    for _ in 0..12 {
+        product.type_line(&id, &line);
+    }
+    thread::sleep(Duration::from_secs(1));
+    product.lose_the_host();
+    let since = Instant::now();
+    product.start();
+    assert!(since.elapsed() < Duration::from_secs(8), "{since:?}");
+    product.type_line(&other, "echo there-$((1 + 1))");
+    product.wait("the other tab", || product.text(&other).contains("there-2"));
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.wait("it did not go", || !product.seat(&id).exists());
 }

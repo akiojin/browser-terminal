@@ -943,6 +943,16 @@ impl History {
         History { buf: bytes, ..History::default() }
     }
 
+    /// A stored history that goes on, whose first byte is at `base` of the
+    /// session's stream: what comes next is of the same program, and may be
+    /// drawn on the screen that it had open. Reads `bytes`.
+    pub fn continued(bytes: &[u8], base: usize, cap: usize) -> Self {
+        let mut history = History { base, saved: base, marked: base, ..History::default() };
+        history.push(bytes, cap);
+        history.marked = base + bytes.len();
+        history
+    }
+
     /// A stored history with its marker after it, whose first byte is at
     /// `base` of the session's stream. `span_end`: the history begins
     /// with an alt-screen span that ends that many bytes in — its cut

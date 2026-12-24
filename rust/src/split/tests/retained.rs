@@ -339,6 +339,32 @@ fn a_first_save_leaves_no_record_or_one_that_verifies_at_every_step() {
     );
 }
 
+/// Nobody knows yet whether the PTY of a tab is still there: a disk that is
+/// short of space does not take away what its record needs.
+#[test]
+fn a_tab_that_waits_keeps_its_whole_history() {
+    for held in [true, false] {
+        let mut host = saved_once();
+        host.put_out(300_000);
+        host.saved();
+        let point = host.point();
+        host.writer = writer_at(&host.dir, &host.room);
+        host.memory = 1_000;
+        host.room.store(SHORT_BELOW - 1, Ordering::Relaxed);
+        let mut snapshot = host.snapshot();
+        snapshot.held.extend(held.then(|| ID.to_owned()));
+        let (store, records) = (host.dir.store(), records(&host.dir));
+        let kept = host.writer.save_retained(&snapshot, &store, &records, &[]);
+        kept.saved.unwrap();
+        let file = fs::metadata(host.dir.history("open-seat-7.log")).unwrap();
+        assert_eq!(file.len() > 300_000, held);
+        match held {
+            true => drop(host.verified(&[&point])),
+            false => assert!(host.restored().is_err()),
+        }
+    }
+}
+
 /// The disk becomes short of space: the file begins again with what memory
 /// keeps, which is less than the proof of the record.
 fn short(memory: usize) -> (Host, Option<Point>) {

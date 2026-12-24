@@ -49,7 +49,7 @@ mod handoff;
 mod held;
 pub use held::Over;
 pub(super) use handoff::Ownership;
-mod left;
+pub mod left;
 mod placement;
 pub mod query;
 mod reclaim;
@@ -102,6 +102,8 @@ struct Intent {
     seat: String,
     birth: String,
     host: ProcessId,
+    /// The start of the computer: after another one nothing of it is left.
+    boot: [u8; 16],
     slot: String,
     launcher: Option<String>,
     digest: String,
@@ -203,10 +205,13 @@ struct Reply {
     witness: Option<[u8; 32]>,
     /// Bytes that no history will hold.
     lost: u64,
+    /// The images of this PTY are numbered after it.
+    images: u64,
     payload: u32,
 }
 
 /// In the folder of a seat whose program could not be started: why.
+const CLOSING: &str = "the server is ending";
 const NOT_STARTED: &str = "not-started";
 /// The end of the program is confirmed, and of all that it had started.
 const FINISHED: &str = "finished";
@@ -249,9 +254,23 @@ impl<'a> Controller<'a> {
         spec: SpawnSpec,
         keep: Keep,
     ) -> io::Result<Status> {
+        self.start_while(|| true, seat, birth, spec, keep)
+    }
+    /// No program is started once `open` says no. A seat that was there before
+    /// it did has a holder that can be named.
+    pub fn start_while(
+        &self,
+        open: impl Fn() -> bool,
+        seat: &str,
+        birth: Uuid,
+        spec: SpawnSpec,
+        keep: Keep,
+    ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
+        require(open(), CLOSING)?;
         placement::launch(&self.install, &dir, self.area, seat, birth)?;
+        require(open(), CLOSING)?;
         let intent = load(&dir.join("intent"))?;
         self.request(&dir, &intent, Action::Start(spec, keep))
             .map_err(|e| self.not_started(&dir, &intent).unwrap_or(e))
@@ -288,6 +307,15 @@ impl<'a> Controller<'a> {
     /// check the record with. `None`: it cannot be continued from there.
     pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
+    }
+    /// Where the output of the seat began: its first recovery record.
+    pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
+        let reply = self.ask(seat, Action::Inspect)?;
+        require(
+            reply.status.birth == birth.to_string(),
+            "seat was replaced",
+        )?;
+        Ok(Point::origin(birth.into_bytes(), reply.images))
     }
     /// The output from there on: after the last chunk that this host has, a
     /// record it checked, or the beginning. `None`: the holder cannot prove
@@ -330,7 +358,7 @@ impl<'a> Controller<'a> {
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        if let Some(done) = placement::resume(&self.install, self.area, seat, birth)? {
+        if let Some(done) = placement::resume(&self.install, self.area, seat, Some(birth))? {
             return Ok(done);
         }
         let intent: Intent = load(&dir.join("intent"))?;
@@ -564,11 +592,13 @@ impl Seat {
             },
             Action::End | Action::Stop => self.end()?,
         }
+        let output = kept.output.lock().unwrap();
         let reply = Reply {
             status: self.status(birth),
             done,
             witness,
-            lost: kept.output.lock().unwrap().lost(),
+            lost: output.lost(),
+            images: output.origin().last_id,
             payload: payload.len() as u32,
         };
         Ok((reply, payload))
@@ -747,7 +777,7 @@ pub fn run() -> io::Result<()> {
                 // For a host that has to do without its holder.
                 save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
                 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
-                fixture::slow_start(&gate.intent.area);
+                fixture::slow(&gate.intent.area, "slow-start");
                 let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing).inspect_err(not_started)?;
                 let served = save(&gate.dir.join(left::SHELL), &Some(live.shell))
                     .and_then(|()| stream::serve(gate.clone(), output, live.kept.clone()));
@@ -762,6 +792,8 @@ pub fn run() -> io::Result<()> {
             let stop = matches!(request.action, Action::Stop);
             let (reply, payload) = {
                 let mut seat = seat.lock().unwrap();
+                // (Without a program there is nothing to stay for.)
+                finished = stop && seat.is_none();
                 let done = seat
                     .as_mut()
                     .ok_or_else(|| io::Error::other("no active PTY"))?
@@ -813,6 +845,7 @@ mod tests {
                 seat: "a1000001".into(),
                 birth: Uuid::new_v4().to_string(),
                 host: me,
+                boot: [0; 16],
                 slot: "a".into(),
                 launcher: None,
                 digest: "0".repeat(64),
