@@ -1988,7 +1988,10 @@ impl Core {
         if let Some(now) = kept {
             self.go_on(&mut session, now, new.restored.take());
         }
-        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty()) {
+        // (Of a history that is there and could not be read: memory has none
+        // of it, and what comes goes on behind it, not over it.)
+        let unread = |r: &Restored| r.on_disk.is_some_and(|d| !d.saved && d.start > 0);
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty() || unread(r)) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             session.adopt = restored.adopt.map(Arc::new);
@@ -3353,7 +3356,7 @@ impl Core {
             if self.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
-            let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
+            let on_disk = on_disk.get(at).copied();
             let left = kept.remove(&id).and_then(|now| if alive { Some(now) } else { now.over() });
             let mut binding = self.restored_bindings.remove(&id);
             if let Some(reason) = self.recovery.reason(&id).filter(|_| alive) {

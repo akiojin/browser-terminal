@@ -280,7 +280,9 @@ impl Core {
     ) {
         let (mut bytes, base, disk_from, saved) = match restored {
             Some(r) => {
-                let disk = r.on_disk.filter(|d| d.saved);
+                // (Also when the history could not be read: it is there, and
+                // what comes goes on behind where the index says it ends.)
+                let disk = r.on_disk;
                 let base = disk.map_or(0, |d| d.start as usize);
                 let from = disk.map_or(base, |d| d.from as usize);
                 (r.scrollback, base, from, disk.is_some())
