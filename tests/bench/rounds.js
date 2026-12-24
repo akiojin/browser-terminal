@@ -105,6 +105,7 @@ function holders(dir) {
   let seats = [];
   try { seats = fs.readdirSync(area); } catch (e) { return []; /* none */ }
   return seats.map((seat) => {
+    if (fs.existsSync(path.join(area, seat, "finished"))) return null;
     try { return JSON.parse(fs.readFileSync(path.join(area, seat, "result"), "utf8")).started.pid; } catch (e) { return null; }
   }).filter(Boolean);
 }
@@ -146,7 +147,7 @@ function watch(pids) {
   const lines = readline.createInterface({ input: shell.stdout })[Symbol.asyncIterator]();
   return { close() { shell.stdin.end(); }, async read() {
     shell.stdin.write("\n");
-    const { value, done } = await lines.next();
+    const { value, done } = await Promise.race([lines.next(), new Promise((_, no) => setTimeout(() => no(new Error("PowerShell does not answer")), 15000).unref())]);
     if (done) throw new Error("PowerShell ended");
     return sum(value.split(";").map((row) => {
       const [ticks, ws, own] = row.split(" ").map((n) => (n ? Number(n) : NaN));
@@ -271,6 +272,7 @@ async function round(opt) {
       const pids = [version.pid, ...holders(server.dir)];
       proc = watch(pids);
       const samples = await sample(proc, ws, opt.seconds);
+      if (said === "DONE") throw new Error(`${mode}: the load ended before the measurement`);
       proc.close();
       const windows = [];
       for (let i = 0; i < samples.length; i += WINDOW) windows.push(summary(samples.slice(i, i + WINDOW)));
@@ -283,7 +285,7 @@ async function round(opt) {
     return report;
   } finally {
     if (proc) proc.close();
-    if (id) await api(`/sessions/${id}`, "DELETE").catch((e) => console.error(`the session of this round is still open: ${e.message}`));
+    if (id) await api(`/sessions/${id}`, "DELETE").catch((e) => opt.live && console.error(`the session of this round is still open: ${e.message}`));
     if (ws) ws.close();
     await server.close();
   }
@@ -303,7 +305,7 @@ function table(report) {
 (async () => {
   const opt = options();
   if (opt.load) return load(opt.load, opt.seconds);
-  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { interrupted = true; });
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => { interrupted = true; });
   const report = await round(opt);
   if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(report, null, 1) + "\n");
   console.log(table(report));
