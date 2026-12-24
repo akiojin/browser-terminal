@@ -84,6 +84,10 @@ impl Ticket {
             let (keep, them) = if kept.len() == 1 { ("session keeps", "it") } else { ("sessions keep", "them") };
             format!("{} {keep} running, with everything in {them}. Pages are disconnected for a moment.", kept.len())
         });
+        let goes_on = goes_on.map(|goes_on| match self.persist {
+            true => goes_on,
+            false => format!("{goes_on} Names, groups, order and locks of tabs are not kept (saving sessions is off)."),
+        });
         if alive.is_empty() {
             return goes_on.into_iter().collect();
         }
@@ -439,6 +443,10 @@ mod tests {
         let kept = guard.ticket(true, two_alive().into_iter().map(keep).collect());
         assert!(kept.needs_confirmation());
         assert_eq!(kept.confirmation(), ["2 sessions keep running, with everything in them. Pages are disconnected for a moment."]);
+
+        let off = guard.ticket(false, two_alive().into_iter().map(keep).collect()).confirmation();
+        assert_eq!(off.len(), 1);
+        assert!(off[0].ends_with("Names, groups, order and locks of tabs are not kept (saving sessions is off)."), "{off:?}");
 
         let one = guard.ticket(true, vec![session("s1", "build", true, true), session("s0", "old", false, false)]).confirmation();
         assert_eq!(one, ["1 session will be ended, together with every process running in it.", "Names, working directories and history are restored afterwards."]);

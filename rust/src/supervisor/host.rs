@@ -27,6 +27,8 @@ const AGAIN: Duration = Duration::from_millis(500);
 const LATEST: Duration = Duration::from_secs(8);
 /// How long what a lost holder had started gets to end by itself.
 const LOST: Duration = Duration::from_secs(2);
+/// How long a handover waits for the end of what was closed just before.
+const GOING: Duration = Duration::from_secs(6);
 /// How long a new shell may wait for the end of the one before in its tab, on
 /// the caller's thread. Where that can take longer, the caller waits first
 /// (`await_gone`).
@@ -301,6 +303,13 @@ impl PtyBackend for Backend {
         let Some(host) = self.host.get() else {
             return Ok(());
         };
+        // One that is just ending would come back as a tab.
+        let mut going: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        going.retain(|seat| seat.released());
+        let until = Instant::now() + GOING;
+        for seat in going {
+            seat.gone_within(until.saturating_duration_since(Instant::now()));
+        }
         let seats = host.seats.lock().unwrap();
         let seats: Vec<_> = seats.values().map(|s| (s.id.clone(), s.birth)).collect();
         host.controller()?.leave(&seats)
@@ -538,7 +547,11 @@ impl Seat {
                 sink(PtyEvent::Exited);
                 return;
             }
-            if let Err(e) = ended {
+            // (No news once this host has let go itself.)
+            if let Some(e) = ended
+                .err()
+                .filter(|_| !handoff::has_left(&self.host.writer))
+            {
                 said.say(&self.id, format!("its output is interrupted: {e}"));
             }
             thread::sleep(AGAIN);

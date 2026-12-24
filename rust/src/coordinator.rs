@@ -367,6 +367,16 @@ pub enum ExecOutcome {
     Updating,
 }
 
+/// A tab as a handover to another version sees it.
+pub struct HandedTab {
+    pub id: String,
+    /// For a person.
+    pub name: String,
+    /// What was typed into a shell that goes on, and has not reached its
+    /// holder.
+    pub unwritten: Option<Arc<crate::pty::Unwritten>>,
+}
+
 /// How going on with a ticket ended (BT-004 FR-9 – FR-13).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandoverStep {
@@ -771,6 +781,8 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// The tabs, as a handover knows them.
+    UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -1250,6 +1262,8 @@ pub struct Core {
     waiting: Vec<created::Waiting>,
     /// Those that are open and not in the store.
     unsaved: Vec<String>,
+    /// The one of them whose save was asked for again, until the answer.
+    asked_again: Option<String>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1311,6 +1325,7 @@ impl Core {
             opening: None,
             waiting: Vec::new(),
             unsaved: Vec::new(),
+            asked_again: None,
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1450,6 +1465,16 @@ impl Core {
             }
             None => {}
         }
+    }
+
+    fn handed_tabs(&self) -> Vec<HandedTab> {
+        let tab = |session: &Session| HandedTab {
+            id: session.id.clone(),
+            // (A name that a person gave is not written down with saving off.)
+            name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
+            unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
+        };
+        self.sessions.iter().map(tab).collect()
     }
 
     /// Service goes on after all: the kept shells that ended are over now.
@@ -1683,9 +1708,10 @@ impl Core {
             && !self.saves_blocked
             && self.guard.accepts_work()
             && self.cfg.store.is_some()
-            && self.persist_due.is_none()
         {
-            self.persist_due = Some(Instant::now() + PERSIST_DELAY);
+            // (A later one can be due: `created::AGAIN`.)
+            let soon = Instant::now() + PERSIST_DELAY;
+            self.persist_due = Some(self.persist_due.map_or(soon, |due| due.min(soon)));
         }
     }
 
@@ -2496,11 +2522,13 @@ impl Core {
         }
         let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
         let note = format!("\r\n\x1b[33m[the shell could not be started: {why}]\x1b[0m\r\n");
+        let cap = self.cfg.scrollback_cap;
         let Some(session) = self.session_mut(id) else { return };
         session.alive = false;
         session.pty = None;
         session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
         session.scrollback.append(note.as_bytes());
+        session.transcript.feed(note.as_bytes(), cap.saturating_mul(4));
         session.broadcast(&Outbound::Binary(note.into_bytes()));
         let kept = session.kept.take();
         self.release(kept);
@@ -3443,7 +3471,7 @@ impl Core {
                 }
                 Err(()) => drop(reply.send(None)),
             },
-            Command::Opened { id, saved } => self.opened_saved(&id, saved),
+            Command::Opened { id, saved } => self.opened_answer(&id, saved),
             Command::Detach { session, client } => {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
@@ -3597,6 +3625,9 @@ impl Core {
                 self.update_resume();
                 let _ = reply.send(());
             }
+            Command::UpdateTabs { reply } => {
+                let _ = reply.send(self.handed_tabs());
+            }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
                     session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
@@ -3690,6 +3721,11 @@ impl Coordinator {
     /// connection (BT-002 FR-32).
     pub async fn update_disconnect(&self) {
         self.ask(|reply| Command::UpdateDisconnect { reply }).await;
+    }
+
+    /// See [`HandedTab`].
+    pub async fn update_tabs(&self) -> Vec<HandedTab> {
+        self.ask(|reply| Command::UpdateTabs { reply }).await.unwrap_or_default()
     }
 
     fn send(&self, cmd: Command) {

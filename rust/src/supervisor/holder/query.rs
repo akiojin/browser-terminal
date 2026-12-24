@@ -152,31 +152,47 @@ pub(super) fn ask(
     Ok((answer.raw, answer.more))
 }
 
+/// For all of them together.
+const LIMIT: Duration = Duration::from_secs(5);
 const BLOCKED: &str = "update blocked; keep the seats and restart with a compatible version";
 
 /// Whether this version can go on with everything that is kept there. Nothing
 /// is changed, and what the predecessor holds for good is no hindrance: only
 /// a holder that runs has to answer.
+///
+/// The error names every terminal that is the reason: the predecessor tells
+/// it to a person.
 pub fn check_left(area: &Path) -> Result<(), String> {
-    let area = area.to_owned();
-    within(move |deadline| {
-        let seats = match seats(&area) {
-            Ok(seats) => seats,
-            Err(e) => return vec![format!("the kept terminals cannot be told ({e})")],
+    let mut waiting =
+        seats(area).map_err(|e| format!("the kept terminals cannot be told ({e})"))?;
+    let deadline = Instant::now() + LIMIT;
+    let (tx, rx) = mpsc::channel();
+    // Side by side, so each has the whole time. (One that is stuck cannot be
+    // ended: it is left behind.)
+    for seat in waiting.clone() {
+        let (area, tx) = (area.to_owned(), tx.clone());
+        thread::spawn(move || {
+            let answer = check_seat(&area, &seat, deadline);
+            let _ = tx.send((seat, answer));
+        });
+    }
+    let mut failures = vec![];
+    while !waiting.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok((seat, answer)) = rx.recv_timeout(left) else {
+            break;
         };
-        // Side by side, so each has the whole time.
-        thread::scope(|scope| {
-            let asked: Vec<_> = seats
-                .iter()
-                .map(|seat| (seat, scope.spawn(|| check_seat(&area, seat, deadline))))
-                .collect();
-            let answers = asked.into_iter().map(|(seat, done)| {
-                let error = done.join().unwrap().err()?;
-                Some(format!("{seat}: {error}"))
-            });
-            answers.flatten().collect()
-        })
-    })
+        waiting.retain(|other| *other != seat);
+        if let Err(e) = answer {
+            failures.push(format!("terminal {seat}: {}", left::said(&e)));
+        }
+    }
+    let silent = waiting.iter();
+    failures.extend(silent.map(|seat| format!("terminal {seat}: {}", left::SILENT)));
+    match failures.is_empty() {
+        true => Ok(()),
+        false => Err(failures.join(", ")),
+    }
 }
 
 fn seats(area: &Path) -> io::Result<Vec<String>> {
@@ -275,7 +291,7 @@ pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), Stri
 /// A connection or a read that is stuck cannot be ended: it is left behind.
 fn within(work: impl FnOnce(Instant) -> Vec<String> + Send + 'static) -> Result<(), String> {
     let (tx, rx) = mpsc::channel();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + LIMIT;
     thread::Builder::new()
         .name("holder-query".into())
         .spawn(move || {
@@ -369,10 +385,7 @@ mod tests {
         let boot = super::super::super::identity::boot().unwrap();
         let refused = |why: &str| {
             let error = check_left(&area).unwrap_err();
-            assert!(
-                error.contains(why) && error.contains("update blocked"),
-                "{error}"
-            );
+            assert!(error.contains(why), "{error}");
         };
         intent(PROTOCOL + 1, boot);
         refused("incompatible holder record");

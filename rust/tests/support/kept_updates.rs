@@ -192,18 +192,158 @@ fn an_update_waits_for_a_holder_that_does_not_answer() {
     signal("-CONT");
     assert_eq!(world.wait_serving(OLD), host.child.id());
     assert_eq!(world.selection(), (Slot::A, None));
-    assert!(
-        host.output().contains("could be handed over"),
-        "{}",
-        host.output()
-    );
+    // It says which tab is the reason, and what is wrong with it.
+    let why = || world.get("/update/status").json().unwrap().to_string();
+    let named = format!(r#"tab \"{}\": the process that keeps"#, before[1].1);
+    assert!(why().contains(&named), "{}\n{}", why(), host.output());
     kept.goes_on(&before, &shells, "still there");
+    // So does the next version, where that is what refuses.
+    let strange = kept.state().join("strange");
+    fs::create_dir(&strange).unwrap();
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version again", Duration::from_secs(120), || {
+        host.output().matches("service resumed").count() == 2
+    });
+    assert!(
+        why().contains("something unknown is among them"),
+        "{}",
+        why()
+    );
+    fs::remove_dir(&strange).unwrap();
+    kept.goes_on(&before, &shells, "here too");
     // And then it goes.
     let (code, answer) = world.apply();
     assert_eq!(code, 202, "{answer}");
     world.wait_serving("0.5.1");
     kept.goes_on(&before, &shells, "handed over");
     kept.close();
+}
+
+/// The audit of #402, R2: a tab that is held is not used by the host, so
+/// nothing of it changes when an update fails. That is no reason against the
+/// next one.
+#[test]
+fn a_held_tab_stops_no_update_after_one_that_failed() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let fails = [KEEP, ("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")];
+    let (mut host, before) = world.host_with_two_tabs(&fails);
+    let shells = kept.shells();
+    // Both are saved, and one is not whole at the next start.
+    let history = |id: &str| world.config_dir.join(format!("history/open-{id}.log"));
+    wait_for("the save", Duration::from_secs(20), || {
+        before.iter().all(|(id, _, _)| {
+            fs::read_to_string(history(id)).is_ok_and(|text| text.contains("got: "))
+        })
+    });
+    host.child.kill().unwrap();
+    host.child.wait().unwrap();
+    fs::remove_file(history(&before[1].0)).unwrap();
+    let host = world.start_host(&fails);
+    world.wait_serving(OLD);
+    let held = || {
+        let tabs = world.get("/sessions").json().unwrap();
+        let held = tabs
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tab| tab["held"].is_string());
+        held.count()
+    };
+    assert_eq!(held(), 1);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    for n in 1..=2 {
+        let (code, answer) = world.apply();
+        assert_eq!(code, 202, "{answer}");
+        wait_for("the old version again", Duration::from_secs(90), || {
+            host.output().matches("service resumed").count() == n
+        });
+        // (That it got as far as the trial is what counts.)
+        let tried = host.output().matches("the candidate ended while").count();
+        assert_eq!(tried, n, "{}", host.output());
+    }
+    assert_eq!((held(), kept.shells()), (1, shells.clone()));
+    assert!(shells.iter().all(|pid| stub_runs(*pid)));
+    kept.close();
+}
+
+/// The audit of #402, recommendation 3: a tab that was closed just before is
+/// over, also if its program is slow to go.
+#[cfg(unix)]
+#[test]
+fn a_tab_closed_just_before_an_update_does_not_come_back() {
+    let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+    let world = &kept.0;
+    let _host = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    let (stays, goes) = (world.create_session("stays"), world.create_session("goes"));
+    let stubborn = "trap '' HUP; echo rea''dy; while :; do sleep 1; done";
+    assert_eq!(world.exec_line(&goes, stubborn).status, 200);
+    wait_for("the trap", Duration::from_secs(20), || {
+        world.transcript(&goes).contains("ready")
+    });
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let path = format!("/sessions/{goes}");
+    let _ = world.request("DELETE", &path, None);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    world.wait_serving("0.5.1");
+    assert_eq!(world.tab_order(), [stays], "{}", world.trial_log());
+    kept.close();
+}
+
+/// The audit of #402, R1: what was typed belongs to the terminal, also when
+/// its program reads it only after the update. So it does after one that was
+/// not applied.
+#[cfg(unix)]
+#[test]
+fn what_a_program_has_not_read_yet_is_there_after_an_update() {
+    for fails in [false, true] {
+        let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+        let world = &kept.0;
+        let die = ("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready");
+        let env = [KEEP, die];
+        let host = world.start_host(&env[..if fails { 2 } else { 1 }]);
+        world.wait_serving(OLD);
+        let id = world.create_session("busy");
+        let go = world.config_dir.join("go");
+        let reads = format!(
+            "stty raw -echo; perl -e '$|=1; print \"bu\", \"sy\"; select(undef,undef,undef,.05) until -e \"{}\"; \
+             while (length($d) < 200200) {{ sysread(STDIN, $d, 65536, length $d) or last }} \
+             $n = 0; for (split /[\\r\\n]/, $d) {{ last unless $_ eq sprintf(\"%04d\", $n) . \"x\" x 996; $n++ }} print \"<\", $n, \">\"'; stty sane",
+            go.display()
+        );
+        assert_eq!(world.exec_line(&id, &reads).status, 200);
+        wait_for("the program", Duration::from_secs(20), || {
+            world.transcript(&id).contains("busy")
+        });
+        for n in 0..200 {
+            let line = format!("{n:04}{}", "x".repeat(996));
+            assert_eq!(world.exec_line(&id, &line).status, 200);
+        }
+        world.releases.publish("0.5.1", Wrong::Nothing);
+        let (code, answer) = world.apply();
+        assert_eq!(code, 202, "{answer}");
+        if fails {
+            wait_for("the old version again", Duration::from_secs(90), || {
+                host.output().contains("service resumed")
+            });
+        } else {
+            world.wait_serving("0.5.1");
+        }
+        fs::write(&go, "").unwrap();
+        wait_for("the program to have read", Duration::from_secs(30), || {
+            let text = world.transcript(&id);
+            text.split('<').any(|t| {
+                t.split_once('>')
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+            })
+        });
+        let text = world.transcript(&id);
+        assert!(text.contains("<200>"), "{text}\n{}", host.output());
+        kept.close();
+    }
 }
 
 /// What a program prints while nobody serves is there afterwards, once and in
