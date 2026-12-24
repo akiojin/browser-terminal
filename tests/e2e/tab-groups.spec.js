@@ -460,10 +460,22 @@ test("a folded group says how many sessions it has and how many have ended; open
   await expect(chip(page, g)).toHaveAttribute("aria-label", "Group deep, 2 tabs, collapsed");
   await expect(tab(page, b), "folding goes nowhere").toHaveClass(/active/);
   // (A shell that has ended, as a server that keeps such a tab lists it.)
-  await page.evaluate((id) => { sessionList.find((s) => s.id === id).alive = false; renderTabs(); }, c);
+  // In the server's answer, not only in the page: the page asks for the
+  // list again every few seconds, and shows what it is answered.
+  const list = (url) => url.pathname === "/sessions";
+  await page.route(list, async (route) => {
+    try {
+      const response = await route.fetch();
+      const sessions = await response.json();
+      for (const s of sessions) if (s.id === c) s.alive = false;
+      await route.fulfill({ response, json: sessions });
+    } catch (e) { await route.abort().catch(() => {}); } // (the server or the page is gone)
+  });
+  await page.evaluate(() => refreshSessions());
   await expect(chip(page, g).locator(".tgexited")).toContainText("1");
   await expect(chip(page, g)).toHaveAttribute("aria-label", "Group deep, 2 tabs, 1 ended, collapsed");
   await page.screenshot({ path: test.info().outputPath("ended.png") });
+  await page.unroute(list);
 
   // What the groups remember is kept over a restart.
   await expect.poll(written).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
