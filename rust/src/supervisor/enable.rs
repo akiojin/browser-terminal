@@ -29,9 +29,14 @@ pub struct Rollout {
 impl Rollout {
     pub fn may_start(&self) -> Result<(), String> {
         let (root, own) = install::current_install().ok_or("it is not installed")?;
-        let selection = selection::read(&root)
-            .map_err(|e| format!("the versions installed cannot be told ({e})"))?;
         let _asking = self.asking.lock().unwrap();
+        let selection = selection::read(&root).map_err(|e| {
+            let why = format!("the versions installed cannot be told ({e})");
+            if self.found.lock().unwrap().take().is_some() {
+                crate::log_info!("terminals: new ones end with bt: {why}");
+            }
+            why
+        })?;
         if let Some((of, answer)) = &*self.found.lock().unwrap() {
             if *of == selection {
                 return answer.clone();

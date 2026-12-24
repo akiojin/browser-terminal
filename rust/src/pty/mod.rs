@@ -69,6 +69,9 @@ pub enum PtyEvent {
     /// In place of all of it: the program could not be started, and why.
     /// Only where the start took longer than the caller waited.
     NotStarted(String),
+    /// The same, and nothing but what was to keep it is the reason: no program
+    /// was started, and another attempt does without.
+    NotKept(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;

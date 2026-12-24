@@ -511,6 +511,49 @@ fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
     product.nothing_is_left();
 }
 
+/// The audit of #408, A: where no holder can be started a tab opens as it did
+/// before there were any, also after a restart. What is kept already goes on,
+/// and new ones are kept again as soon as that can be.
+#[test]
+fn a_tab_opens_also_where_nothing_can_keep_it() {
+    let mut product = Product::new(true);
+    let old = product.open();
+    let pids = product.pids(&old);
+    let holders = product.dir.join("install").join("holders");
+    let digest = fs::read_dir(&holders).unwrap().next().unwrap().unwrap();
+    let copy = digest.path();
+    let aside = product.dir.join("aside");
+    // (What runs already is not touched by it.)
+    fs::rename(&copy, &aside).unwrap();
+    fs::write(&copy, "in the way").unwrap();
+    let mut own = vec![];
+    for n in 0..2 {
+        let new = product.made();
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert!(!product.seat(&new).exists(), "{}", product.log());
+        own.push(new);
+        if n == 0 {
+            product.wait("no recovery record", || !product.recorded().is_empty());
+            product.lose_the_host();
+            product.start();
+        }
+    }
+    for id in &own {
+        assert!(product.session(id).unwrap()["alive"].as_bool().unwrap());
+    }
+    assert_eq!(product.pids(&old), pids);
+    assert!(product.log().contains("nothing can keep it"));
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&aside, &copy).unwrap();
+    let kept = product.open();
+    assert!(product.seat(&kept).exists());
+    for id in own.iter().chain([&old, &kept]) {
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+    }
+    product.nothing_is_left();
+}
+
 /// A tab whose opening was answered is there after a crash at that very
 /// moment (BT-003 AC-79).
 #[test]

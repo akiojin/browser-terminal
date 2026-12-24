@@ -44,13 +44,17 @@ pub fn check(dir: &Path) -> Result<(), String> {
 
 /// The acceptance on real machines (BT-008 FR-18 to FR-21), for each system on
 /// its own. `false`: not passed, and nothing is kept there. It becomes `true`
-/// only together with the record of the tests.
+/// only together with the record of the tests, and not before what Issue #407
+/// lists is done.
 const ACCEPTED: bool = if cfg!(windows) {
     false
+} else if cfg!(target_os = "macos") {
+    false
 } else {
-    // macOS.
     false
 };
+// Nowhere else is there anything that could keep them.
+const _: () = assert!(!ACCEPTED || cfg!(any(windows, target_os = "macos")));
 
 /// Whether this version has to do with terminals that a process of their own
 /// keeps (BT-001 FR-14): it goes on with those that are left. Whether new ones
@@ -233,11 +237,11 @@ pub mod replay;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
+pub mod enable;
+#[cfg(any(windows, target_os = "macos"))]
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
-#[cfg(any(windows, target_os = "macos"))]
-pub mod enable;
 pub mod identity;
 
 #[cfg(all(

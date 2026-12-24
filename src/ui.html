@@ -6148,7 +6148,7 @@ const KEEPS_TOLD_KEY = "bt.keepsTold";
 function noteKeeps() {
   if (document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
   storeSetting(KEEPS_TOLD_KEY, "1");
-  tabNote("Sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
+  tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
 }
 function closeSettings(refocus) {
   if (setPanel.hidden) return;

@@ -212,6 +212,21 @@ struct Reply {
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
 
+/// No holder could be had for a new terminal, and it is certain that no
+/// program was started.
+#[derive(Debug)]
+struct NoHolder(String);
+impl std::fmt::Display for NoHolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for NoHolder {}
+/// Whether [`Controller::start`] failed like that.
+pub fn no_holder(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<NoHolder>())
+}
+
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
     writer: &'a Writer,
@@ -252,10 +267,41 @@ impl<'a> Controller<'a> {
     ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        placement::launch(&self.install, &dir, self.area, seat, birth)?;
-        let intent = load(&dir.join("intent"))?;
-        self.request(&dir, &intent, Action::Start(spec, keep))
+        placement::free(&dir, self.area, seat)?;
+        let start = Action::Start(spec, keep);
+        // Up to where it is told what to start no program can come of it.
+        let asked = placement::launch(&self.install, &dir, self.area, seat, birth)
+            .and_then(|()| load::<Intent>(&dir.join("intent")))
+            .and_then(|intent| {
+                Ok((
+                    self.reach(&dir, &intent, intent.endpoint()?, start)?,
+                    intent,
+                ))
+            })
+            .map_err(|e| self.not_launched(&dir, seat, &e));
+        let ((mut link, holder, request), intent) = asked?;
+        send(&mut link, &request)
+            .and_then(|()| Self::answer(link, holder, &intent, |_, _| Ok(())))
+            .map(|reply| reply.status)
             .map_err(|e| self.not_started(&dir, &intent).unwrap_or(e))
+    }
+    /// Nothing of it stays, as far as that can be had: whatever comes late
+    /// finds neither its folder nor its order, and ends.
+    fn not_launched(&self, dir: &Path, seat: &str, why: &io::Error) -> io::Error {
+        let there = identity(dir).is_ok_and(|holder| !holder.kill());
+        let nobody = ProcessId { pid: 0, created: 0 };
+        let cleared = match load::<Intent>(&dir.join("intent")) {
+            _ if there => Err(io::Error::other("its holder does not end")),
+            Ok(intent) => placement::abandon(&self.install, dir, &intent, nobody, nobody),
+            Err(_) => match dir.try_exists() {
+                Ok(true) => self.judge(seat, &mut None).map(drop),
+                there => there.map(drop),
+            },
+        };
+        if let Err(e) = cleared {
+            crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
+        }
+        io::Error::other(NoHolder(why.to_string()))
     }
     /// Its holder ends by itself, and says why. The seat is free again after
     /// that; it stays taken when it is not certain that nothing runs in it.
@@ -387,7 +433,15 @@ impl<'a> Controller<'a> {
         action: Action,
         before_ack: impl FnOnce(&mut transport::Link, &Reply) -> io::Result<()>,
     ) -> io::Result<Reply> {
-        let (mut link, holder) = self.open(dir, intent, intent.endpoint()?, action)?;
+        let (link, holder) = self.open(dir, intent, intent.endpoint()?, action)?;
+        Self::answer(link, holder, intent, before_ack)
+    }
+    fn answer(
+        mut link: transport::Link,
+        holder: ProcessId,
+        intent: &Intent,
+        before_ack: impl FnOnce(&mut transport::Link, &Reply) -> io::Result<()>,
+    ) -> io::Result<Reply> {
         let reply: Reply = receive(&mut link)?;
         before_ack(&mut link, &reply)?;
         link.write_all(&[1])?;
@@ -405,10 +459,22 @@ impl<'a> Controller<'a> {
         endpoint: Endpoint,
         action: Action,
     ) -> io::Result<(transport::Link, ProcessId)> {
+        let (mut link, holder, request) = self.reach(dir, intent, endpoint, action)?;
+        send(&mut link, &request)?;
+        Ok((link, holder))
+    }
+    /// All of it but the sending.
+    fn reach(
+        &self,
+        dir: &Path,
+        intent: &Intent,
+        endpoint: Endpoint,
+        action: Action,
+    ) -> io::Result<(transport::Link, ProcessId, Request)> {
         intent.check(dir)?;
         let holder = identity(dir)?;
         let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
-        let mut link = loop {
+        let link = loop {
             require(holder.is_running(), "holder unavailable")?;
             match transport::connect(endpoint, holder.pid) {
                 Ok(link) => break link,
@@ -435,8 +501,7 @@ impl<'a> Controller<'a> {
             secret: load(&dir.join("secret"))?,
             action,
         };
-        send(&mut link, &req)?;
-        Ok((link, holder))
+        Ok((link, holder, req))
     }
 }
 /// Whether the program and all that it started are gone.
@@ -511,7 +576,7 @@ impl Seat {
                 sink_to.push(&data);
             }
             // (Only a host is told of these.)
-            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();

@@ -632,7 +632,7 @@ mod tests {
             let left = deadline.saturating_duration_since(Instant::now());
             match rx.recv_timeout(left) {
                 Ok(PtyEvent::Output(data)) => bytes.extend(data),
-                Ok(PtyEvent::Kept(_) | PtyEvent::NotStarted(_)) => unreachable!("its PTY is here"),
+                Ok(PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_)) => unreachable!("its PTY is here"),
                 Ok(PtyEvent::Exited) => {
                     // Nothing may follow Exited.
                     let after = rx.recv_timeout(Duration::from_millis(300)).is_ok() as usize;
