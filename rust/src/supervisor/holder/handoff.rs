@@ -84,7 +84,7 @@ impl<'a> Controller<'a> {
                 .collect();
             all.into_iter().try_for_each(|(seat, done)| {
                 let done = done.join().unwrap();
-                done.map_err(|e| io::Error::other(format!("terminal {seat}: {e}")))
+                done.map_err(|e| io::Error::other(format!("terminal {seat}: {}", left::said(&e))))
             })
         })
     }
@@ -100,6 +100,11 @@ impl<'a> Controller<'a> {
         }
         let holder = identity(&dir)?;
         if !holder.is_running() {
+            return Ok(());
+        }
+        // Nobody has it since an earlier handover: this host has not used it
+        // again (a tab that is held).
+        if let Ok(None) = load::<Option<Generation>>(&dir.join("generation")) {
             return Ok(());
         }
         match self.request(&dir, &intent, Action::Detach) {

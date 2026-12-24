@@ -56,7 +56,7 @@
 //! restored); "Quit" is Ctrl+C.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
-use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
+use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, HandedTab, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
@@ -79,6 +79,9 @@ use std::sync::Arc;
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/mod.rs"]
 mod comparison;
+
+/// How long a handover waits until what was typed has reached the terminals.
+const INPUT_GOES: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct Args {
     config: Option<PathBuf>,
@@ -148,7 +151,7 @@ fn end(message: &dyn std::fmt::Display, kept: &dyn std::fmt::Display) -> ! {
 /// address, the system's error.
 fn fail_on_trial(message: impl std::fmt::Display, kept: impl std::fmt::Display) -> ! {
     if let Some(install) = ON_TRIAL_IN.get() {
-        trial::log(install, &format!("cannot go on: {kept}"));
+        trial::log_the_end(install, &kept.to_string());
     }
     end(&message, &kept)
 }
@@ -1052,8 +1055,19 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         supervisor::holder::surrender_update().unwrap_or_else(|e| fail(e));
         // What is kept goes on, and is the next version's from here on.
+        // What a tab was sent goes first: this host's queue ends with it.
+        let tabs = coordinator.update_tabs().await;
+        let names = tabs.iter().map(|tab| (tab.id.clone(), tab.name.clone())).collect();
         let leaving = backend.clone();
-        let left = tokio::task::spawn_blocking(move || leaving.leave()).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        let left = tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + INPUT_GOES;
+            let unread = |tab: &&HandedTab| tab.unwritten.as_ref().is_some_and(|input| !input.none_by(until));
+            match tabs.iter().find(unread) {
+                Some(tab) => Err(std::io::Error::other(format!("terminal {}: its program has not read what was typed into it yet", tab.id))),
+                None => leaving.leave(),
+            }
+        })
+        .await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
         serving = Box::pin(std::future::pending());
         port_hold = None;
         let plan = handover::Plan {
@@ -1067,10 +1081,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             token: cfg.token.clone(),
             candidate_args: candidate_args.clone(),
             timing: browser_terminal::update::verdict::TIMING,
+            tabs: names,
         };
         let handed = tokio::task::spawn_blocking(move || {
-            left.map_err(|e| format!("not everything that runs could be handed over: {e}"))?;
             let mut journal = Journal::open(&plan.install, &stamp()).map_err(|e| format!("the update record cannot be read: {e}"))?;
+            left.map_err(|e| handover::refused(&plan, &mut journal, &format!("not everything that runs could be handed over: {e}")))?;
             handover::hand_over(&plan, &mut journal)
         })
         .await

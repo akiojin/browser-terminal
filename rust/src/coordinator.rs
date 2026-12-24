@@ -367,6 +367,16 @@ pub enum ExecOutcome {
     Updating,
 }
 
+/// A tab as a handover to another version sees it.
+pub struct HandedTab {
+    pub id: String,
+    /// For a person.
+    pub name: String,
+    /// What was typed into a shell that goes on, and has not reached its
+    /// holder.
+    pub unwritten: Option<Arc<crate::pty::Unwritten>>,
+}
+
 /// How going on with a ticket ended (BT-004 FR-9 – FR-13).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandoverStep {
@@ -771,6 +781,8 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// The tabs, as a handover knows them.
+    UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -1453,6 +1465,16 @@ impl Core {
             }
             None => {}
         }
+    }
+
+    fn handed_tabs(&self) -> Vec<HandedTab> {
+        let tab = |session: &Session| HandedTab {
+            id: session.id.clone(),
+            // (A name that a person gave is not written down with saving off.)
+            name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
+            unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
+        };
+        self.sessions.iter().map(tab).collect()
     }
 
     /// Service goes on after all: the kept shells that ended are over now.
@@ -3603,6 +3625,9 @@ impl Core {
                 self.update_resume();
                 let _ = reply.send(());
             }
+            Command::UpdateTabs { reply } => {
+                let _ = reply.send(self.handed_tabs());
+            }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
                     session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
@@ -3696,6 +3721,11 @@ impl Coordinator {
     /// connection (BT-002 FR-32).
     pub async fn update_disconnect(&self) {
         self.ask(|reply| Command::UpdateDisconnect { reply }).await;
+    }
+
+    /// See [`HandedTab`].
+    pub async fn update_tabs(&self) -> Vec<HandedTab> {
+        self.ask(|reply| Command::UpdateTabs { reply }).await.unwrap_or_default()
     }
 
     fn send(&self, cmd: Command) {

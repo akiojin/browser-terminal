@@ -39,6 +39,8 @@ pub struct Plan {
     /// The arguments the candidate gets after `--trial <order>`.
     pub candidate_args: Vec<String>,
     pub timing: Timing,
+    /// The tabs, by id and name: for the reason why there was no update.
+    pub tabs: Vec<(String, String)>,
 }
 
 /// The predecessor may leave: the permit is on disk.
@@ -69,12 +71,31 @@ pub fn hand_over(plan: &Plan, journal: &mut Journal) -> Result<HandedOver, Strin
         }
         permit::withdraw(&plan.install);
         let _ = std::fs::remove_file(trial::order_path(&plan.install));
-        let _ = journal.update(&plan.run_id, now_ms(), |run| {
-            run.update_outcome = UpdateOutcome::Failed;
-            run.detail = Some(why.clone());
-        });
+        return Err(refused(plan, journal, why));
     }
     result
+}
+
+/// Why this version stays, as it is recorded and told: with the names of the
+/// tabs in place of what they are called among processes.
+pub fn refused(plan: &Plan, journal: &mut Journal, why: &str) -> String {
+    let why = with_names(why, &plan.tabs);
+    let _ = journal.update(&plan.run_id, now_ms(), |run| {
+        run.update_outcome = UpdateOutcome::Failed;
+        run.detail = Some(why.clone());
+    });
+    why
+}
+
+fn with_names(why: &str, tabs: &[(String, String)]) -> String {
+    let mut told = why.to_owned();
+    for (id, name) in tabs {
+        told = told.replace(&format!("terminal {id}:"), &format!("tab \"{name}\":"));
+    }
+    if told != why {
+        told.push_str(". Try again later, or close that tab first");
+    }
+    told
 }
 
 fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>) -> Result<HandedOver, String> {
@@ -125,7 +146,8 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
     while trial.stage() != Stage::Stable {
         std::thread::sleep(Duration::from_millis(100));
         if !process.is_running() {
-            return Err(format!("the candidate ended while it was on trial (at {:?})", trial.stage()));
+            let why = trial::last_words(&plan.install, process.pid).map(|why| format!(": {why}")).unwrap_or_default();
+            return Err(format!("the candidate ended while it was on trial (at {:?}){why}", trial.stage()));
         }
         let report = ask(plan);
         if let Some(report) = &report {
@@ -275,6 +297,17 @@ mod tests {
         run.candidate_slot = Some(slot.to_string());
         run.phase = phase;
         journal.record(run).unwrap();
+    }
+
+    /// BT-004 FR-28: which tab, not which process.
+    #[test]
+    fn a_reason_names_the_tab() {
+        let tabs = [("a1000001".to_string(), "work".to_string()), ("a1000002".to_string(), "logs".to_string())];
+        let why = "not everything: terminal a1000002: it is silent";
+        assert_eq!(with_names(why, &tabs), "not everything: tab \"logs\": it is silent. Try again later, or close that tab first");
+        for other in ["the port is taken", "terminal b0000001: not known here"] {
+            assert_eq!(with_names(other, &tabs), other);
+        }
     }
 
     /// NFR-3, AC-5: the update died half-way; the selection still names
