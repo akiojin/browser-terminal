@@ -48,12 +48,12 @@ impl Controller<'_> {
             Err(e) => return Err(e),
             Ok(there) => require(there.is_dir(), "the place of the terminals is no directory")?,
         }
+        placement::forget_visitors(&state);
         let mut seats = vec![];
         for entry in fs::read_dir(&state)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            // (The second one is the Finder's.)
-            if name == super::super::RECORDS || name == ".DS_Store" {
+            if name == super::super::RECORDS {
                 continue;
             }
             let known = seat_dir(self.area, &name).is_ok() && entry.file_type()?.is_dir();
@@ -123,6 +123,7 @@ impl Controller<'_> {
 
     fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
         let dir = seat_dir(self.area, seat)?;
+        placement::forget_visitors(&dir);
         let half = placement::cut_off(&dir)?;
         if fs::read_dir(&dir)?.count() == half.len() {
             // It could not even be said what was about to start.
@@ -130,8 +131,16 @@ impl Controller<'_> {
             fs::remove_dir(&dir)?;
             return Ok(Now::Gone);
         }
-        let intent: Intent = load(&dir.join("intent"))?;
-        intent.check(&dir)?;
+        let intent = load::<Intent>(&dir.join("intent"));
+        let intent = intent.and_then(|intent| intent.check(&dir).map(|()| intent));
+        // (Nothing else says since when it is there.)
+        let intent = intent.map_err(|e| {
+            io::Error::other(format!(
+                "{}; if that is still so after a restart of the computer, delete the folder {}",
+                said(&e),
+                dir.display()
+            ))
+        })?;
         *birth = Some(Uuid::parse_str(&intent.birth).map_err(io::Error::other)?);
         let gone = |holder, shell| {
             placement::abandon(&self.install, &dir, &intent, holder, shell)?;
@@ -195,7 +204,11 @@ impl Controller<'_> {
 
 /// For a person: what the system calls an error says little.
 fn said(e: &io::Error) -> String {
-    match e.raw_os_error().is_some() || e.kind() == io::ErrorKind::InvalidData {
+    let kind = matches!(
+        e.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+    );
+    match e.raw_os_error().is_some() || kind {
         true => format!("what was noted down about its terminal cannot be read ({e})"),
         false => e.to_string(),
     }

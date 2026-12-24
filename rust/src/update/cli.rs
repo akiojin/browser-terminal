@@ -147,7 +147,11 @@ fn report(verb: &Verb, status: u16, answer: &Value, own_session: Option<&str>) -
             }];
             if !busy.is_empty() {
                 let (n, sessions) = (busy.len(), if busy.len() == 1 { "session" } else { "sessions" });
-                lines.push(format!("Something runs in {n} {sessions}; it ends with the update. Every open tab comes back as an open tab, with a fresh shell:"));
+                let then = match answer.get("ends") {
+                    Some(Value::Bool(false)) => "it runs on over the update. The pages connect again by themselves:",
+                    _ => "it ends with the update. Every open tab comes back as an open tab, with a fresh shell:",
+                };
+                lines.push(format!("Something runs in {n} {sessions}; {then}"));
                 lines.extend(busy.iter().map(|session| format!("  {}  {}", text(session, "id"), text(session, "name"))));
             }
             lines.push("To stop it:        browser-terminal update cancel".to_string());
@@ -406,6 +410,10 @@ mod tests {
         assert!(all.contains("aaaa1111  build") && all.contains("bbbb2222  agent"), "{all}");
         assert!(all.contains("browser-terminal update cancel") && all.contains("browser-terminal update apply --now"), "{all}");
         assert!(!all.contains("--end-sessions") && !all.contains("ticket"), "{all}");
+        // BT-004 FR-28.
+        let kept = json!({ "state": "announced", "version": "0.5.2", "seconds": 30, "ends": false, "busy": [{ "id": "aaaa1111", "name": "build" }] });
+        let kept = report(&Verb::Apply, 200, &kept, None).0.join("\n");
+        assert!(kept.contains("runs on over the update") && !kept.contains("fresh shell"), "{kept}");
         let again = report(&Verb::Apply, 200, &json!({ "state": "announced", "version": "0.5.2", "seconds": 12, "busy": [], "already": true }), None).0;
         assert_eq!(again[0], "v0.5.2 is announced already: it is applied in 12 seconds.");
 

@@ -72,8 +72,8 @@ fn find(area: &Path, only: Option<&str>) -> io::Result<Option<Vec<Found>>> {
                 let name = entry?.file_name();
                 // Beside the seats: the recovery records, and the requests
                 // to end all of them.
-                // (The last one is the Finder's.)
-                if name != super::super::RECORDS && name != shutdown::DIR && name != ".DS_Store" {
+                let visitor = placement::visitor(&name.to_string_lossy());
+                if name != super::super::RECORDS && name != shutdown::DIR && !visitor {
                     names.push(name);
                 }
             }
@@ -150,7 +150,7 @@ fn question(dir: &Path, intent: &Intent, holder: ProcessId, deadline: Instant) -
             Err(_) => State::Lost,
         };
     }
-    match query::ask(dir, intent, holder, deadline) {
+    match query::ask(&intent.area, dir, intent, holder, deadline) {
         Ok((raw, more)) => State::Held { raw, more },
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
         Err(_) if !holder.is_running() => State::Lost,
@@ -310,8 +310,7 @@ fn settle(area: &Path) -> bool {
         let _ = shutdown::clear(area, &request);
     }
     let _ = forget_all(area);
-    // (The Finder's; it would keep the folder there.)
-    let _ = fs::remove_file(area.join(super::super::STATE).join(shutdown::DIR).join(".DS_Store"));
+    placement::forget_visitors(&area.join(super::super::STATE).join(shutdown::DIR));
     let _ = shutdown::sweep(area);
     !unsettled(area)
 }
@@ -331,7 +330,8 @@ fn forget_all(area: &Path) -> io::Result<()> {
     let records = state.join(super::super::RECORDS);
     for entry in fs::read_dir(&state)? {
         let name = entry?.file_name();
-        if name != super::super::RECORDS && name != shutdown::DIR {
+        let visitor = placement::visitor(&name.to_string_lossy());
+        if name != super::super::RECORDS && name != shutdown::DIR && !visitor {
             return Ok(());
         }
     }

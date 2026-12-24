@@ -3390,7 +3390,7 @@ function sessionTabTitle(s) {
 // not on hold. What it had may still run (BT-003 FR-86): it is not over.
 function sessionHeld(s) { return s && !s.alive && typeof s.held === "string" ? s.held : ""; }
 function heldNote(why) {
-  return "On hold: " + why + ". What it ran may still be running. Restart the server to check it again, or close the tab to end it.";
+  return "On hold: " + why + ". What it ran may still be running. Restart the server to check it again, or close the tab to end it. If it cannot be closed, restart the computer first.";
 }
 function sessionTabParts(s) {
   // Parts of the tab label (Issue #108):
@@ -6124,6 +6124,24 @@ async function programCopies(screen, text) {
   } catch (e) { /* (said below) */ }
   progNote(done ? osc52Said(Array.from(text).length) : "A program tried to copy to the clipboard, but the browser did not let this page write to it (the page must be the one in front).", done ? 4000 : 9000);
 }
+// --- experiments (BT-006 FR-35) ----------------------------------------------
+// Which are on is the server's to say: in its hello, and when it changes.
+// What belongs to one is made while it is on, and is not in the page while
+// it is off.
+var experiments = [];
+function experimentOn(id) { return experiments.includes(id); }
+function noteExperiments(on) {
+  experiments = Array.isArray(on) ? on : []; // (a server without experiments says nothing)
+  const sample = document.getElementById("expsample");
+  if (sample && !experimentOn("sample")) sample.remove();
+  else if (!sample && experimentOn("sample")) {
+    const row = document.createElement("div");
+    row.id = "expsample";
+    row.className = "setrow";
+    row.textContent = "Sample experiment";
+    document.getElementById("setkeys").before(row);
+  }
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7031,22 +7049,24 @@ document.getElementById("errdismiss").onclick = () => applyErrorBar("");
 // counted here.
 const updbar = document.getElementById("updbar");
 const updtext = document.getElementById("updtext");
-let updateNotice = null; // { version, until } while an update is announced
+let updateNotice = null; // { version, until, ends } while an update is announced
 let updateNoticeTimer = null;
-function updateNoticeText(version, seconds) {
-  return "Updating to v" + version + " in " + seconds + " s. Running programs end; every open tab comes back with a fresh shell.";
+function updateNoticeText(version, seconds, ends) {
+  return "Updating to v" + version + " in " + seconds + " s. " + (ends ?
+    "Running programs end; every open tab comes back with a fresh shell." :
+    "Running programs keep running; this page connects again by itself.");
 }
 function showUpdateNotice() {
   const left = updateNotice ? Math.max(0, Math.ceil((updateNotice.until - performance.now()) / 1000)) : 0;
   updbar.classList.toggle("show", !!updateNotice);
-  if (updateNotice) updtext.textContent = updateNoticeText(updateNotice.version, left);
+  if (updateNotice) updtext.textContent = updateNoticeText(updateNotice.version, left, updateNotice.ends);
 }
 function noteUpdateNotice(msg) {
   // `msg`: the server's notice, or null when it is over (cancelled, or
   // the update is being applied now).
   if (updateNoticeTimer) { clearInterval(updateNoticeTimer); updateNoticeTimer = null; }
   const seconds = msg ? Number(msg.seconds) : NaN;
-  updateNotice = msg && Number.isFinite(seconds) ? { version: String(msg.version || ""), until: performance.now() + seconds * 1000 } : null;
+  updateNotice = msg && Number.isFinite(seconds) ? { version: String(msg.version || ""), until: performance.now() + seconds * 1000, ends: msg.ends !== false } : null;
   if (updateNotice) updateNoticeTimer = setInterval(showUpdateNotice, 1000);
   showUpdateNotice();
 }
@@ -7654,6 +7674,7 @@ function connect() {
           // server that does not say has nothing older to give.
           helloHistory = historyPositions(msg);
           noteHistoryHello(msg);
+          noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
           if (sessionHeld(msg)) tabNote(heldNote(msg.held));
           // The hello says how much history follows (replay_bytes): the
@@ -7712,6 +7733,8 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "profiles_changed") {
           loadProfiles();
+        } else if (msg.type === "experiments") {
+          noteExperiments(msg.experiments);
         } else if (msg.type === "input-rejected" && msg.code === "assignment_mismatch") {
           tabNote("Input refused. Check the target profiles before typing again.");
           castIds.clear();
@@ -7723,6 +7746,9 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
+        } else if (msg.type === "not_saved") {
+          // The new tab works, and the store does not have it yet (BT-003 FR-91).
+          tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
         } else if (msg.type === "history_lost") {
           noteHistoryLost(msg);
         } else if (msg.type === "update-notice") {

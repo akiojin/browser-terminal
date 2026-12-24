@@ -700,7 +700,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // A trial must refuse an incompatible handover. An owner can instead
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
-    let deferred = if on_trial { None } else { left_behind(&area).err() };
+    let deferred = if on_trial { None } else { supervisor::left_behind(&area).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
     // predecessor was gone. We own the lock but not the seats: hold
@@ -739,6 +739,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
 
     let disk = DiskQueue::start();
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
+    let backend = terminals(&writer, cfg.persist_sessions);
     let coordinator = Coordinator::start(
         CoreConfig {
             profiles_path: Some(area.join("profiles.json")),
@@ -750,8 +751,21 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             audit: Some(audit.clone()),
             profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
         },
-        terminals(&writer, cfg.persist_sessions),
+        backend.clone(),
     );
+
+    // Which experiments are on (BT-006 FR-35): known before the first page
+    // is here, and told to the pages whenever it changes.
+    let mut experiments = resident.tray.experiments();
+    coordinator.set_experiments(experiments.borrow_and_update().clone());
+    let experiments_task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        async move {
+            while experiments.changed().await.is_ok() {
+                coordinator.set_experiments(experiments.borrow_and_update().clone());
+            }
+        }
+    });
 
     stages::startup_at("bound");
     log_info!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
@@ -859,7 +873,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     applog::start(&display_dir, &token);
                     applog::set_debug(developer);
                     build::die_at("candidate:before-restore");
-                    let deferred = supervisor::check(&data_dir).err();
+                    let deferred = supervisor::left_behind(&data_dir).err();
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
                     if deferred.is_none() {
                         let adopted = supervisor::holder::committed_update()
@@ -1094,8 +1108,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         supervisor::holder::surrender_update().unwrap_or_else(|e| fail(e));
+        // What is kept goes on, and is the next version's from here on.
+        let leaving = backend.clone();
+        let left = tokio::task::spawn_blocking(move || leaving.leave()).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
         serving = Box::pin(std::future::pending());
         port_hold = None;
+        let left = left.map(drop).map_err(|e| format!("not everything that runs could be handed over: {e}"));
         // The run on record, for an update.
         let (attempt, run_id) = match request {
             Handover::Update(request) => {
@@ -1112,6 +1130,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     timing: browser_terminal::update::verdict::TIMING,
                 };
                 let attempt = tokio::task::spawn_blocking(move || {
+                    left?;
                     let mut journal = Journal::open(&plan.install, &stamp()).map_err(|e| format!("the update record cannot be read: {e}"))?;
                     handover::hand_over(&plan, &mut journal).map(drop)
                 });
@@ -1119,7 +1138,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             Handover::Restart => {
                 let (install, slot, args) = (installed.dir.clone(), installed.slot, candidate_args.clone());
-                (tokio::task::spawn_blocking(move || restart::hand_over(&install, slot, &args)), None)
+                (tokio::task::spawn_blocking(move || left.and_then(|()| restart::hand_over(&install, slot, &args))), None)
             }
         };
         let handed = attempt.await.unwrap_or_else(|e| Err(e.to_string()));
@@ -1141,7 +1160,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
                 writer.acquire(&area).unwrap_or_else(|why| fail(why));
-                let deferred = left_behind(&area).err();
+                let deferred = supervisor::left_behind(&area).err();
                 if let Some(reason) = &deferred {
                     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
                     pending.record(reason, reading.as_ref());
@@ -1156,6 +1175,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 port_hold = Some(hold);
                 serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
                 if deferred.is_none() {
+                    backend.retake();
                     coordinator.update_resume().await;
                     log_info!("{what}: service resumed as v{version}");
                 }
@@ -1199,6 +1219,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     );
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
+    experiments_task.abort();
     measure_task.abort();
 
     // Stop the shells before the process goes, on every path: a session
@@ -1268,7 +1289,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // confirmed version is started and waited for.
                 // Never send an unverified data directory back to an
                 // older binary which might not recognize retention.
-                if let Err(why) = supervisor::check(&area) {
+                if let Err(why) = supervisor::left_behind(&area) {
                     trial::log(&installed.dir, &format!("return deferred: {why}"));
                     return Served::Exit(1);
                 }
@@ -1284,29 +1305,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
 }
 
-/// Whether this process has its tabs' terminals kept by a process of their
-/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
-/// other has that choice before its conditions are met (BT-001 FR-16).
-fn keeps_terminals() -> bool {
-    let lab = cfg!(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")));
-    lab && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1")
-}
-
-/// Terminals that an earlier server left behind: whoever keeps its own can
-/// look at them seat by seat (BT-003 FR-86), and nobody else may start
-/// anything beside them.
-fn left_behind(area: &std::path::Path) -> Result<(), String> {
-    if keeps_terminals() {
-        return Ok(());
-    }
-    supervisor::check(area)
-}
-
 /// Where the tabs' shells run: on terminals of this process, or on kept
 /// ones.
 fn terminals(writer: &Arc<supervisor::Writer>, persist: bool) -> Arc<dyn pty::PtyBackend> {
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    if keeps_terminals() {
+    if supervisor::keeps() {
         use supervisor::output::Keep;
         let keep = if persist { Keep::Disk } else { Keep::Memory };
         return Arc::new(supervisor::host::Backend::new(writer.clone(), keep));

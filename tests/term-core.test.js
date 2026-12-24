@@ -4113,5 +4113,26 @@ else {
   }
 }
 
+// Experiments (BT-006 FR-35; Issue #225): what belongs to one is in the page only while it is on.
+{
+  const from = html.indexOf("// --- experiments (BT-006 FR-35)"), to = html.indexOf("function closeSettings(");
+  ok(from >= 0 && to > from, "experiments: the code is there");
+  const panel = []; // the rows in front of the keys
+  const document = {
+    getElementById: (id) => id === "setkeys" ? { before: (row) => panel.push(row) } : panel.find((row) => row.id === id) || null,
+    createElement: () => { const row = { remove: () => panel.splice(panel.indexOf(row), 1) }; return row; },
+  };
+  const h = new Function("document", html.slice(from, to) + "\nreturn { experimentOn, noteExperiments };")(document);
+  const now = () => h.experimentOn("sample") + ":" + panel.map((row) => row.textContent).join("|");
+  const after = (on) => { h.noteExperiments(on); return now(); };
+  eq(now(), "false:", "experiments: off until the server says otherwise");
+  eq(after(undefined), "false:", "experiments: a server that says nothing has none on");
+  eq(after(["another"]), "false:", "experiments: one the page does not know shows nothing");
+  eq(after(["another", "sample"]), "true:Sample experiment", "experiments: on, and its row is there");
+  eq(after(["sample"]), "true:Sample experiment", "experiments: said again, there is still one row");
+  eq(after([]), "false:", "experiments: off, and the row is gone");
+  eq(after(["sample"]) + " " + after(undefined), "true:Sample experiment false:", "experiments: a hello that names none turns it off");
+}
+
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");
 process.exit(failures === 0 ? 0 : 1);

@@ -17,6 +17,8 @@ pub(super) struct Holder {
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
+    /// Its program is not there yet.
+    starting: std::sync::atomic::AtomicBool,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -32,6 +34,7 @@ impl Holder {
             awaited: Mutex::default(),
             gone: Mutex::default(),
             lock: Mutex::default(),
+            starting: Default::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -81,7 +84,7 @@ impl Retained for Holder {
         &self.id
     }
     fn pid(&self) -> Option<u32> {
-        Some(4242)
+        (!self.starting.load(Ordering::Relaxed)).then_some(4242)
     }
     fn identity(&self) -> Identity {
         Identity {
@@ -620,7 +623,17 @@ fn a_lock_that_the_record_does_not_know_opens_to_no_key() {
         ExecOutcome::Sent { .. }
     ));
     p.disk.flush();
+    // The store and the holder agree: a record from before does not count…
+    std::fs::write(&record, &before).unwrap();
+    let mut rig = after(&p, rig, here);
+    assert!(matches!(
+        rig.core.exec(&id, &id, "shell-1", "ls", Some(&key)),
+        ExecOutcome::Sent { .. }
+    ));
+    p.disk.flush();
+    // …but where the holder has none it does.
     std::fs::write(&record, before).unwrap();
+    *holder(&rig, 0).lock.lock().unwrap() = None;
     let mut rig = after(&p, rig, here);
     for key in [Some(&*key), None] {
         assert!(matches!(
@@ -667,9 +680,10 @@ fn a_tab_whose_directory_is_gone_gets_its_shell_at_home() {
     assert_eq!(rig.core.sessions[0].generation, who);
 }
 
-/// R3: the final save of an update is under way.
+/// R3: the final save of an update is under way. What ends then is the next
+/// version's to find (BT-003 FR-86), or this one's, if it goes on.
 #[test]
-fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
+fn a_shell_that_ends_during_the_final_save_is_not_released_with_it() {
     for fails in [false, true] {
         let p = Persisted::new();
         let mut rig = started(&p);
@@ -692,17 +706,19 @@ fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
         p.disk.flush();
         let saved: &[&str] = if fails { &[] } else { &["saved 13 13"] };
         assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), 2);
         while let Ok(command) = rig.rx.try_recv() {
             rig.core.handle(command);
         }
         p.disk.flush();
+        assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), if fails { 1 } else { 2 });
         if fails {
             // Service goes on, and so does the holder until the next save.
-            assert!(seat.heard().is_empty());
             std::fs::remove_dir_all(&new).unwrap();
             save(&mut rig, &p);
+            assert_eq!(seat.heard().last().unwrap(), "release");
         }
-        assert_eq!(seat.heard().last().unwrap(), "release");
     }
 }
 
@@ -712,7 +728,7 @@ fn refused(rig: &mut Rig, p: &Persisted, step: usize, many: usize) -> usize {
     let target = rig.core.cfg.store.clone().unwrap();
     let release = p.hold_writes();
     rig.core.persist_now();
-    let mut waiting = target.pending.lock().unwrap().take().unwrap();
+    let (_, mut waiting) = target.pending.lock().unwrap().take().unwrap();
     drop(release);
     p.disk.flush();
     fault::at(step, fault::Stop::Full(many), || target.write(&mut waiting)).1
@@ -882,7 +898,7 @@ fn a_history_that_was_left_out_holds_back_only_its_own_tab() {
     rig.emit(0, PtyEvent::Exited);
     // The save that was asked for is written by hand, with something of the
     // other tab missing, and a PTY that was before in it.
-    let mut waiting = target.pending.lock().unwrap().take().unwrap();
+    let (_, mut waiting) = target.pending.lock().unwrap().take().unwrap();
     waiting.open[0].from += 100;
     waiting.over.push(split::Link(stays.clone()));
     drop(release);
@@ -1144,6 +1160,44 @@ fn a_held_tab_opens_to_no_key_that_may_be_an_old_one() {
     }
 }
 
+/// The second audit of #396: whoever takes over a tab on hold has its key,
+/// also when it goes on later.
+#[test]
+fn a_key_given_while_a_tab_is_held_stays_good() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"text");
+    rig.core.sessions[0].lock = Some(Lock::issue("line".into()).0);
+    rig.core.sessions[0].keep_lock();
+    save(&mut rig, &p);
+    let seat = holder(&rig, 0);
+    let record = seat.records().join(format!("{}.json", seat.birth));
+    let good = std::fs::read(&record).unwrap();
+    std::fs::write(&record, b"{}").unwrap();
+    seat.locked(None);
+    let mut rig = after(&p, rig, here);
+    let tab = rig.list().remove(0);
+    assert!(tab.held.is_some());
+    let takeover = Action::Takeover {
+        owner: "me".into(),
+        reason: "mine".into(),
+        revision: tab.lock.unwrap().revision,
+    };
+    let Ok(Outcome::Key(key, _)) = rig.core.act(&id, None, takeover) else {
+        panic!("takeover")
+    };
+    p.disk.flush();
+    std::fs::write(&record, good).unwrap();
+    let mut rig = after(&p, rig, here);
+    assert!(rig.list()[0].alive);
+    let mut locked = |key| {
+        let sent = rig.core.exec(&id, &id, "shell-1", "ls", key);
+        matches!(sent, ExecOutcome::Locked)
+    };
+    assert!(locked(None) && !locked(Some(&key)));
+}
+
 /// Output that was lost while there was no host is said to the first page.
 #[test]
 fn what_was_lost_while_no_page_was_there_is_said_later() {
@@ -1161,4 +1215,364 @@ fn what_was_lost_while_no_page_was_there_is_said_later() {
         sent.iter().filter(|m| lost(m)).count()
     };
     assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
+}
+
+/// BT-003 FR-91, AC-79: a new tab, by each of the ways there are.
+#[test]
+fn a_new_tab_is_answered_when_it_is_in_the_store() {
+    let ask = |rig: &mut Rig, way: &str, past: &str| {
+        let (client, mut sent) = client_channel();
+        let (page, made, again) = (oneshot::channel(), oneshot::channel(), oneshot::channel());
+        rig.core.handle(match way {
+            "page" => Command::Attach {
+                target: AttachTarget::New {
+                    name: None,
+                    profile: None,
+                    cwd_of: None,
+                    group: None,
+                },
+                client,
+                reply: page.0,
+            },
+            "api" => Command::Create {
+                name: None,
+                subtitle: None,
+                profile: None,
+                cwd_of: None,
+                group: None,
+                reply: made.0,
+            },
+            _ => Command::Act {
+                id: past.into(),
+                key: None,
+                action: Action::Reopen { api: true },
+                reply: again.0,
+            },
+        });
+        let (mut page, mut made, mut again) = (page.1, made.1, again.1);
+        // The answer, if there is one: the tab, and whether it is saved.
+        move || -> Option<(String, bool)> {
+            let info = |info: SessionInfo| (info.id, info.saved.is_none());
+            if let Ok(done) = made.try_recv() {
+                return done.ok().map(info);
+            }
+            if let Ok(Ok(Outcome::Info(done))) = again.try_recv() {
+                return Some(info(done));
+            }
+            let mut said = vec![];
+            while let Some(message) = sent.try_recv() {
+                said.push(message);
+            }
+            let Ok(done) = page.try_recv() else {
+                assert!(said.is_empty(), "{said:?}");
+                return None;
+            };
+            let not = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("not_saved"));
+            Some((done.unwrap().session, !said.iter().any(not)))
+        }
+    };
+    let events = |rig: &mut Rig| {
+        while let Ok(command) = rig.rx.try_recv() {
+            rig.core.handle(command);
+        }
+    };
+    for way in ["page", "api", "reopen"] {
+        for fails in [false, true] {
+            let p = Persisted::new();
+            let mut rig = started(&p);
+            let past = rig.attach_new().session();
+            writes(&mut rig, 0, b"before");
+            rig.emit(0, PtyEvent::Exited);
+            save(&mut rig, &p);
+            let saves = rig.core.save_count;
+            let mut new = p.index().into_os_string();
+            new.push(".tmp");
+            let new = PathBuf::from(new);
+            if fails {
+                std::fs::create_dir_all(new.join("taken")).unwrap();
+            }
+            let release = p.hold_writes();
+            let mut answer = ask(&mut rig, way, &past);
+            events(&mut rig);
+            assert_eq!(answer(), None, "{way}");
+            // The others go on meanwhile.
+            assert_eq!(rig.list().len(), 1);
+            drop(release);
+            p.disk.flush();
+            // Killed right here, the tab comes back.
+            let stored = store::read_store(&p.store()).plan.sessions.len();
+            events(&mut rig);
+            let (id, saved) = answer().unwrap();
+            assert_eq!((saved, stored), (!fails, usize::from(!fails)), "{way}");
+            assert_eq!(rig.core.save_count, saves + 1, "{way}");
+            assert_eq!(rig.list()[0].id, id);
+            assert!(rig.core.persist_due().is_some() || !fails);
+        }
+    }
+}
+
+/// FR-91: a store that does not answer does not keep the tab from anybody.
+#[test]
+fn a_new_tab_does_not_wait_for_ever_or_after_its_end() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let new = |rig: &mut Rig| {
+        let (client, sent) = client_channel();
+        let (reply, answer) = oneshot::channel();
+        let target = AttachTarget::New {
+            name: None,
+            profile: None,
+            cwd_of: None,
+            group: None,
+        };
+        rig.core.handle(Command::Attach {
+            target,
+            client,
+            reply,
+        });
+        (sent, answer)
+    };
+    let text = |sent: &mut ClientRx| {
+        let mut all = String::new();
+        while let Some(message) = sent.try_recv() {
+            all += &format!("{message:?}\n");
+        }
+        all
+    };
+    let held = p.hold_writes();
+    let (mut sent, mut answer) = new(&mut rig);
+    rig.core.opened_overdue();
+    assert!(answer.try_recv().is_err());
+    let due = rig.core.opened_due().unwrap();
+    assert!(due > Instant::now() && due < Instant::now() + Duration::from_secs(6));
+    rig.core.waiting[0].overdue();
+    rig.core.opened_overdue();
+    assert!(answer.try_recv().unwrap().is_some());
+    assert!(text(&mut sent).contains("not_saved"));
+    assert_eq!(rig.core.opened_due(), None);
+    // Its program ends at once: the page still sees what it said.
+    let (mut sent, mut answer) = new(&mut rig);
+    writes(&mut rig, 1, b"only this");
+    rig.emit(1, PtyEvent::Exited);
+    assert!(answer.try_recv().unwrap().is_some());
+    let said = text(&mut sent);
+    assert!(said.contains("replay_bytes") && said.contains("closed"));
+    // bt stops.
+    let (mut sent, mut answer) = new(&mut rig);
+    drop(held);
+    rig.core.shutdown();
+    assert!(answer.try_recv().unwrap().is_some());
+    assert!(text(&mut sent).contains("replay_bytes"));
+    assert_eq!(rig.core.opened_due(), None);
+}
+
+/// The audit of #399: "the server goes on trying" is what it does.
+#[test]
+fn a_new_tab_that_is_not_saved_is_tried_until_it_is() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut new = p.index().into_os_string();
+    new.push(".tmp");
+    let new = PathBuf::from(new);
+    std::fs::create_dir_all(new.join("taken")).unwrap();
+    let answers: Vec<_> = (0..2)
+        .map(|_| {
+            let (reply, answer) = oneshot::channel();
+            rig.core.handle(Command::Create {
+                name: None,
+                subtitle: None,
+                profile: None,
+                cwd_of: None,
+                group: None,
+                reply,
+            });
+            answer
+        })
+        .collect();
+    let written = |rig: &mut Rig| {
+        p.disk.flush();
+        while let Ok(command) = rig.rx.try_recv() {
+            rig.core.handle(command);
+        }
+    };
+    written(&mut rig);
+    for mut answer in answers {
+        assert_eq!(answer.try_recv().unwrap().unwrap().saved, Some(false));
+    }
+    for _ in 0..3 {
+        assert!(rig.core.persist_due().is_some());
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+    }
+    std::fs::remove_dir_all(&new).unwrap();
+    for _ in 0..2 {
+        assert!(rig.core.persist_due().is_some());
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+    }
+    assert_eq!(p.saved().len(), 2);
+    assert!(rig.core.unsaved.is_empty() && rig.core.persist_due().is_none());
+}
+
+/// The audit of #399, R1: a save that waits, then a new tab, then the end of
+/// another one. Its last words are not lost to the older save.
+#[test]
+fn opening_a_tab_puts_no_older_save_over_a_newer_one() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"first ");
+    save(&mut rig, &p);
+    let hold = p.hold_writes();
+    writes(&mut rig, 0, b"second ");
+    rig.core.persist_now();
+    let (reply, _answer) = oneshot::channel();
+    rig.core.handle(Command::Create {
+        name: None,
+        subtitle: None,
+        profile: None,
+        cwd_of: None,
+        group: None,
+        reply,
+    });
+    writes(&mut rig, 0, b"third");
+    rig.emit(0, PtyEvent::Exited);
+    drop(hold);
+    p.disk.flush();
+    let read = store::read_store(&p.store());
+    assert!(read.plan.sessions.iter().all(|s| s.id != id));
+    let last = read.plan.past[0].history().unwrap();
+    assert!(last.starts_with(b"first second third"));
+    assert!(holder(&rig, 0).released());
+}
+
+/// Without a holder nothing is waited for: as ever.
+#[test]
+fn a_new_tab_without_a_holder_is_answered_at_once() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    let _held = p.hold_writes();
+    let (reply, mut answer) = oneshot::channel();
+    rig.core.handle(Command::Create {
+        name: None,
+        subtitle: None,
+        profile: None,
+        cwd_of: None,
+        group: None,
+        reply,
+    });
+    assert_eq!(answer.try_recv().unwrap().unwrap().saved, None);
+    assert_eq!(rig.core.save_count, 1);
+}
+
+/// Goes on with an update as far as the final save. Tabs 0 and 1.
+fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
+    let ticket = rig.core.ticket();
+    assert!(ticket.needs_confirmation() && ticket.sessions.iter().all(|s| s.kept));
+    let said = ticket.confirmation().concat();
+    assert!(!said.contains("ended") && said.contains("2 sessions keep running"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    assert!(answer.try_recv().is_err());
+    p.disk.flush();
+    rig.pump();
+    answer
+}
+
+/// BT-004 FR-28, BT-002 FR-47: an update ends nothing that a holder has, and
+/// the next version goes on with it.
+#[test]
+fn an_update_leaves_the_kept_shells_to_the_next_version() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    writes(&mut rig, 0, b"before");
+    let mut answer = updating(&p, &mut rig);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+    assert!(rig.ops(0, 0).is_empty() && rig.ops(1, 0).is_empty());
+    // This host has it, but it is not saved any more: the holder keeps it.
+    writes(&mut rig, 0, b" between");
+    // One ends just now. It is no tab without a shell yet, and no past one.
+    writes(&mut rig, 1, b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert!(rig.list().iter().all(|s| s.alive));
+    rig.backend.leave().unwrap();
+    rig.core.shutdown();
+    let seats = [holder(&rig, 0), holder(&rig, 1)];
+    for seat in &seats {
+        assert!(!seat.released() && !seat.heard().iter().any(|t| t == "end"));
+    }
+    seats[0].output.lock().unwrap().push(b" after");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(new_shells(&rig), 0);
+    assert_eq!(shown(&mut rig, &ids[0]), b"before between after");
+    assert_eq!(shown(&mut rig, &ids[1]), b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert_eq!(rig.list().len(), 1);
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+}
+
+/// The next version does not come: this one goes on as if nothing had been.
+#[test]
+fn an_update_that_did_not_happen_leaves_the_kept_shells_as_they_were() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    let _answer = updating(&p, &mut rig);
+    rig.backend.leave().unwrap();
+    writes(&mut rig, 0, b"meanwhile");
+    rig.emit(1, PtyEvent::Exited);
+    rig.backend.retake();
+    rig.core.update_resume();
+    // (Those that were there.)
+    assert_eq!(new_shells(&rig), 2);
+    let tabs = rig.list();
+    assert_eq!((tabs.len(), tabs[0].alive), (1, true));
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+    assert_eq!(shown(&mut rig, &ids[0]), b"meanwhile");
+    rig.core.input(&ids[0], b"x".to_vec(), true);
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"x".to_vec())]);
+    assert!(!holder(&rig, 0).released());
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"meanwhile");
+    p.disk.flush();
+    assert!(holder(&rig, 1).released());
+}
+
+/// bt is asked to stop before the next version is started: an ordinary stop.
+#[test]
+fn a_stop_before_the_handover_ends_the_kept_shells() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let (_a, _b) = (rig.attach_new(), rig.attach_new());
+    let _answer = updating(&p, &mut rig);
+    writes(&mut rig, 0, b"unsaved");
+    rig.core.shutdown();
+    p.disk.flush();
+    assert_eq!(p.saved()[0].scrollback, b"unsaved");
+    for n in 0..2 {
+        assert_eq!(rig.ops(n, 1), [PtyOp::Kill]);
+        assert!(holder(&rig, n).heard().iter().any(|t| t == "end"));
+    }
+}
+
+/// A shell that is still being started cannot be handed over.
+#[test]
+fn an_update_ends_a_kept_shell_that_is_only_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    let ticket = rig.core.ticket();
+    assert!(ticket.confirmation()[0].contains("will be ended"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    p.disk.flush();
+    rig.pump();
+    assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+    assert!(answer.try_recv().is_err());
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
 }
