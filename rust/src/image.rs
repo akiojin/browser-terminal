@@ -33,6 +33,8 @@ const PREFIX: &[u8] = b"\x1b]1337;File=";
 /// that goes on longer is taken to be over (a string that never ends
 /// must not keep every later image from being shown).
 pub(crate) const STRING_MAX: usize = 16 * 1024 * 1024;
+/// One that is no longer than this is given on as a whole.
+const STRING_WHOLE: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -106,11 +108,26 @@ pub struct Images {
     kept_bytes: usize,
 }
 
+/// See [`Images::lift_to`]: so much was read, so much came out of it, and
+/// the images up to that number were in it.
+#[derive(Clone, Copy)]
+pub(crate) struct Cut {
+    pub read: usize,
+    pub out: usize,
+    pub last_id: u64,
+}
+
 impl Images {
     /// Restarting a decoder here cannot reinterpret a partial OSC as
     /// text. This says nothing about terminal or UTF-8 decoder state.
+    /// (`lift_to` names other places too: inside a string that it passes on
+    /// in parts. Whoever begins there has to know that it is one.)
     pub(crate) fn boundary(&self) -> Option<u64> {
         (self.state == State::Ground && self.matched == 0).then_some(self.last_id)
+    }
+
+    pub(crate) fn last_id(&self) -> u64 {
+        self.last_id
     }
 
     /// A session's images, numbered from `after` + 1. (The numbers of
@@ -141,8 +158,15 @@ impl Images {
     /// its reference. A sequence that has begun is held back until it
     /// ends (or turns out to be none).
     pub fn lift(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.lift_to(bytes).0
+    }
+
+    /// [`Images::lift`], and the last place in `bytes` at which nothing was
+    /// waited for: all the output up to there is in what is given.
+    pub(crate) fn lift_to(&mut self, bytes: &[u8]) -> (Vec<u8>, Option<Cut>) {
         let mut out = Vec::with_capacity(bytes.len());
         let mut at = 0;
+        let mut cut = None;
         while at < bytes.len() {
             // (Outside a sequence, up to the next ESC: as it is.)
             if self.state == State::Ground && self.matched == 0 {
@@ -165,11 +189,26 @@ impl Images {
                     break;
                 }
             }
+            if self.holds_nothing() {
+                cut = Some(Cut { read: at, out: out.len(), last_id: self.last_id });
+            }
             let byte = bytes[at];
             at += 1;
             self.take(byte, &mut out);
         }
-        out
+        if self.holds_nothing() {
+            cut = Some(Cut { read: at, out: out.len(), last_id: self.last_id });
+        }
+        (out, cut)
+    }
+
+    /// (Another string goes through as it comes, but is one thing: a part of
+    /// it is of no use. Unless it is so long that waiting for its end costs
+    /// more. Not right after an ESC in it: what is put there for a loss would
+    /// not end it.)
+    fn holds_nothing(&self) -> bool {
+        let long = self.state == State::Str && self.string_len > STRING_WHOLE;
+        self.matched == 0 && (self.state == State::Ground || long)
     }
 
     fn take(&mut self, byte: u8, out: &mut Vec<u8>) {

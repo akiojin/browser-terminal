@@ -75,12 +75,14 @@ pub struct Typing {
 }
 impl Typing {
     pub(super) fn open(host: &Controller<'_>, seat: &str) -> io::Result<Self> {
-        let _owner = host.active()?;
+        let owner = host.active()?;
         let dir = seat_dir(host.area, seat)?;
         let intent: Intent = load(&dir.join("intent"))?;
         let birth = Uuid::parse_str(&intent.birth).map_err(io::Error::other)?;
         let (mut link, _) = host.open(&dir, &intent, Endpoint::Typing(birth), Action::Type)?;
-        // The program may not have read what the host before this one typed.
+        // The program may not have read what the host before this one typed:
+        // a handoff does not wait for it. (The holder checks the writer.)
+        drop(owner);
         let ready = transport::first_byte(&mut link, None)?;
         require(ready == Some(DONE), "not admitted")?;
         Ok(Self { link })

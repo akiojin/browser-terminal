@@ -32,6 +32,14 @@ struct Product {
 }
 impl Product {
     fn new(kept: bool) -> Self {
+        let shell = if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "/bin/sh"
+        };
+        Self::with_shell(kept, shell)
+    }
+    fn with_shell(kept: bool, shell: &str) -> Self {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -47,11 +55,6 @@ impl Product {
             .local_addr()
             .unwrap()
             .port();
-        let shell = if cfg!(windows) {
-            "powershell.exe"
-        } else {
-            "/bin/sh"
-        };
         fs::write(
             dir.join("config.toml"),
             format!(
@@ -154,6 +157,11 @@ impl Product {
             .iter()
             .find(|s| s["id"] == id)
             .cloned()
+    }
+    fn nothing_is_left(&self) {
+        self.wait("something was left of the terminals", || {
+            !self.dir.join("pty-supervisor").exists()
+        });
     }
     fn seat(&self, id: &str) -> PathBuf {
         self.dir.join("pty-supervisor").join(id)
@@ -281,9 +289,7 @@ fn lines(product: &Product) {
     assert_eq!(status / 100, 2);
     product.type_line(&id, "exit");
     product.wait("the tab is still open", || product.session(&id).is_none());
-    product.wait("something was left of the terminals", || {
-        !product.dir.join("pty-supervisor").exists()
-    });
+    product.nothing_is_left();
     let past = product.json("GET", "/past-sessions", "").to_string();
     assert!(past.contains(&id));
 }
@@ -325,4 +331,125 @@ fn a_tab_is_the_same_with_its_terminal_kept() {
 #[test]
 fn a_tab_without_a_holder_leaves_no_trace_of_one() {
     lines(&Product::new(false));
+}
+
+/// A program that cannot be started: the same answer, and the tab's place is
+/// free again.
+#[test]
+fn a_program_that_is_not_there_leaves_nothing() {
+    let said = [false, true].map(|kept| {
+        let product = Product::with_shell(kept, "bt-no-such-program");
+        let (status, body) = product.call("POST", "/api/sessions", "{}").unwrap();
+        assert_eq!(status, 500);
+        product.nothing_is_left();
+        let holders = product.dir.join("install/holders");
+        assert!(fs::read_dir(holders).map_or(0, |d| d.count()) == 0);
+        let dir = product.dir.file_name().unwrap().to_str().unwrap();
+        String::from_utf8(body).unwrap().replace(dir, "here")
+    });
+    assert_eq!(said[0], said[1]);
+}
+
+/// A shell is started again in its tab.
+#[test]
+fn a_restarted_shell_leaves_no_record_of_the_one_before() {
+    let product = Product::new(true);
+    let id = product.open();
+    let mut body = serde_json::json!({"session": id, "profile_id": null, "preview": true});
+    let preview = product.json("POST", "/profiles/restart", &body.to_string());
+    body["preview"] = false.into();
+    body["confirmed"] = preview;
+    let before = fs::read(product.seat(&id).join("intent")).unwrap();
+    product.json("POST", "/profiles/restart", &body.to_string());
+    let after = fs::read(product.seat(&id).join("intent")).unwrap();
+    assert_ne!(before, after);
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+    let line = "echo again";
+    product.type_line(&id, line);
+    product.wait("no shell", || {
+        product.text(&id).matches("again").count() >= 2
+    });
+    product.wait("no recovery record", || {
+        fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| d.count() == 1)
+    });
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+}
+
+/// The longest silence of a tab that prints all the time, while `act` runs.
+#[cfg(unix)]
+fn silence(product: &Product, act: impl FnOnce()) -> Duration {
+    let id = product.open();
+    let page = Page::open(product, &id);
+    product.type_line(&id, "while :; do echo tick; sleep 0.05; done");
+    product.wait("no ticks", || page.shown().matches("tick").count() > 5);
+    let over = std::sync::atomic::AtomicBool::new(false);
+    thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let (mut last, mut longest) = (Instant::now(), Duration::ZERO);
+            let mut length = 0;
+            while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                let now = page.shown.lock().unwrap().len();
+                if now != length {
+                    (length, last) = (now, Instant::now());
+                }
+                longest = longest.max(last.elapsed());
+                thread::sleep(Duration::from_millis(10));
+            }
+            longest
+        });
+        act();
+        over.store(true, std::sync::atomic::Ordering::Relaxed);
+        watch.join().unwrap()
+    })
+}
+
+/// BT-003 FR-90: the end of one tab holds no other up, however long it takes.
+#[cfg(unix)]
+#[test]
+fn a_tab_that_ends_slowly_holds_no_other_up() {
+    let product = Product::new(true);
+    let stubborn = [product.open(), product.open()];
+    for id in &stubborn {
+        product.type_line(
+            id,
+            "trap '' HUP TERM; echo s$((1 + 1)); while :; do sleep 0.2; done",
+        );
+        product.wait("no trap", || product.text(id).contains("s2"));
+    }
+    let longest = silence(&product, || {
+        for id in &stubborn {
+            product.call("DELETE", &format!("/sessions/{id}"), "");
+        }
+        product.wait("they did not go", || {
+            stubborn.iter().all(|id| !product.seat(id).exists())
+        });
+    });
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// The holder of a closed tab does not answer for a while: it goes as soon
+/// as it does, and nobody waits for it.
+#[cfg(unix)]
+#[test]
+fn a_holder_that_does_not_answer_is_let_go_later() {
+    let product = Product::new(true);
+    let id = product.open();
+    let result = fs::read(product.seat(&id).join("result")).unwrap();
+    let result: serde_json::Value = serde_json::from_slice(&result).unwrap();
+    let holder = result["started"]["pid"].to_string();
+    let signal = |what: &str| {
+        let done = Command::new("kill").args([what, &holder]).status();
+        assert!(done.unwrap().success());
+    };
+    let longest = silence(&product, || {
+        signal("-STOP");
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+        // Longer than a request waits for its answer.
+        thread::sleep(Duration::from_secs(12));
+        assert!(product.seat(&id).exists());
+        signal("-CONT");
+        product.wait("it is still there", || !product.seat(&id).exists());
+    });
+    assert!(longest < Duration::from_secs(1), "{longest:?}");
 }

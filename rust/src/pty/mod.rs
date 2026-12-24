@@ -11,6 +11,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::image::Image;
 use crate::supervisor::output::Chunk;
@@ -124,6 +125,11 @@ pub trait Retained: Send + Sync {
     /// The program has ended or is to end, and what it wrote is saved or
     /// nobody wants it: the PTY and whatever it left go. Does not block.
     fn release(&self);
+    /// That was asked for: nothing is saved of it any more.
+    fn released(&self) -> bool;
+    /// `tell` hears once whether it is gone: as soon as it is, or after
+    /// `limit`. Releases nothing. Does not block.
+    fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>);
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
@@ -146,6 +152,9 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// The store is not to be written in this run (BT-003 FR-35), and neither
+    /// is any output. Said before the first shell starts.
+    fn pause_saving(&self) {}
 }
 
 /// The backend for this platform.
