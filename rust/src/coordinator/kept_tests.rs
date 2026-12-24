@@ -1133,7 +1133,7 @@ fn the_time_without_a_bt_is_told_once() {
         let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
         let shown = client.drain();
         let hello = shown.iter().find_map(|o| match o {
-            Outbound::Text(t) if t.contains("replay_bytes") => serde_json::from_str::<Json>(t).ok(),
+            Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
             _ => None,
         });
         let absence = &hello.unwrap()["absence"];
