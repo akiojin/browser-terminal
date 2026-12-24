@@ -16,7 +16,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -29,6 +32,18 @@ struct Product {
     port: u16,
     child: Option<Child>,
     kept: bool,
+}
+/// One that nobody has. Not from the system: what it gives out it may give to
+/// another product, or to a connection of one, before this one has taken it.
+fn port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + (next % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 impl Product {
     fn new(kept: bool) -> Self {
@@ -50,11 +65,7 @@ impl Product {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_browser-terminal"), &exe).unwrap();
         selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = port();
         fs::write(
             dir.join("config.toml"),
             format!(
@@ -738,6 +749,28 @@ fn a_tab_with_a_damaged_record_is_held_and_can_be_closed() {
     // Another tab is as ever.
     let other = product.open();
     assert_eq!(product.session(&other).unwrap()["alive"], true);
+    // This host was there, also for the tab that it only holds: it is not
+    // taken for a time without one (BT-005 FR-19).
+    product.wait("no recovery record", || {
+        product.recorded().iter().any(|f| fs::read(f).unwrap() != b"{}")
+    });
+    thread::sleep(Duration::from_secs(3));
+    let lost = chrono::Utc::now().timestamp_millis();
+    product.lose_the_host();
+    product.start();
+    let page = Page::open(&product, &other);
+    product.wait("no hello", || page.shown().contains("\"replay_bytes\""));
+    let shown = page.shown();
+    let from = shown.split("\"absence\":{\"from\":").nth(1).unwrap();
+    let from: i64 = from.split(',').next().unwrap().parse().unwrap();
+    assert!(from >= lost - 1000, "{from} {lost}");
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap();
+    let told = audit.lines().filter(|l| l.contains("bt was not there from"));
+    let last = told.last().unwrap();
+    assert!(last.contains(&other) && !last.contains(&id), "{last}");
+    drop(page);
+    assert!(product.session(&id).unwrap()["held"].is_string());
+    assert_eq!(product.pids(&id), pids);
     let (status, _) = product
         .call("DELETE", &format!("/sessions/{id}"), "")
         .unwrap();

@@ -128,6 +128,8 @@ fn a_shell_does_not_inherit_no_color() {
             .args(["--exact", "a_shell_does_not_inherit_no_color", "--test-threads=1"])
             .env(INNER, "1")
             .env("NO_COLOR", "1")
+            // (Neither what the launcher tells the product.)
+            .env("BT_LAUNCHER_VERSION", "1")
             .output()
             .unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
@@ -136,7 +138,7 @@ fn a_shell_does_not_inherit_no_color() {
     }
     assert_eq!(std::env::var("NO_COLOR").as_deref(), Ok("1"), "the precondition of this test");
     let (sink, rx) = collecting_sink();
-    let _pty = UnixPtyBackend.spawn(&sh_spec("echo \"marker-$BT_PTY_TEST-[${NO_COLOR-unset}]\""), sink).unwrap();
+    let _pty = UnixPtyBackend.spawn(&sh_spec("echo \"marker-$BT_PTY_TEST-[${NO_COLOR-unset}${BT_LAUNCHER_VERSION-}]\""), sink).unwrap();
     let (bytes, _) = read_to_exit(&rx, LONG);
     assert_eq!(text(&bytes), "marker-from-env-[unset]\r\n");
 }

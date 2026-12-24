@@ -609,9 +609,38 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
-    /// Since when no host has followed the output. A host always does,
-    /// until it has read the end.
-    alone: Mutex<Option<SystemTime>>,
+    alone: Mutex<Alone>,
+}
+
+/// Since when no host was there, as far as the next one is told (BT-005 FR-19).
+#[derive(Default)]
+struct Alone {
+    /// The host that follows the output, and which of its streams that is.
+    follower: Option<(u64, ProcessId)>,
+    streams: u64,
+    since: Option<SystemTime>,
+}
+impl Alone {
+    fn follows(&mut self, host: ProcessId) -> u64 {
+        self.streams += 1;
+        self.follower = Some((self.streams, host));
+        self.since = None;
+        self.streams
+    }
+    /// (That may be noticed when the next host is there already.)
+    fn leaves(&mut self, stream: u64) {
+        if self.follower.take_if(|(of, _)| *of == stream).is_some() {
+            self.since = Some(SystemTime::now());
+        }
+    }
+    /// Told once: a host that knows of it and does not follow, as with a tab on
+    /// hold, was there all the same.
+    fn tell(&mut self, host: ProcessId) -> Option<SystemTime> {
+        match self.follower.take_if(|(_, of)| *of != host) {
+            Some(_) => Some(SystemTime::now()),
+            None => self.since.take(),
+        }
+    }
 }
 
 struct Seat {
@@ -646,7 +675,10 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
-            alone: Mutex::new(Some(SystemTime::now())),
+            alone: Mutex::new(Alone {
+                since: Some(SystemTime::now()),
+                ..Default::default()
+            }),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -727,12 +759,18 @@ impl Seat {
             crate::log_warn!("what still runs is not on record: {e}");
         }
     }
-    fn act(&mut self, action: Action, birth: &str) -> io::Result<(Reply, Vec<u8>)> {
+    fn act(
+        &mut self,
+        action: Action,
+        birth: &str,
+        host: ProcessId,
+    ) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
         let mut done = true;
         let mut witness = None;
         let mut payload = vec![];
         let mut why = None;
+        let asks = matches!(action, Action::Inspect);
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) | Action::Type => {
@@ -755,7 +793,9 @@ impl Seat {
         }
         let status = self.status(birth); // (It looks at the output too.)
         let output = kept.output.lock().unwrap();
-        let alone = *kept.alone.lock().unwrap();
+        let alone = asks
+            .then(|| kept.alone.lock().unwrap().tell(host))
+            .flatten();
         let reply = Reply {
             away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
             status,
@@ -980,7 +1020,7 @@ pub fn run() -> io::Result<()> {
                 let done = seat
                     .as_mut()
                     .ok_or_else(|| io::Error::other("no active PTY"))?
-                    .act(request.action, &gate.intent.birth)?;
+                    .act(request.action, &gate.intent.birth, request.generation.host)?;
                 // (Where something of it still runs it is asked again.)
                 if stop && done.0.done {
                     // Nothing is left to be asked for after this: the process
@@ -1019,6 +1059,34 @@ pub fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
+    /// BT-005 FR-19: a host is told once, and whoever was there does not count
+    /// as away, whether it followed or not.
+    #[test]
+    fn only_the_time_without_any_host_is_told() {
+        let host = |pid| ProcessId { pid, created: 1 };
+        let mut alone = Alone {
+            since: Some(SystemTime::now()),
+            ..Default::default()
+        };
+        assert!(alone.tell(host(1)).is_some());
+        assert!(alone.tell(host(1)).is_none());
+        let first = alone.follows(host(1));
+        assert!(alone.tell(host(1)).is_none());
+        // Another connection of the same host.
+        let second = alone.follows(host(1));
+        alone.leaves(first);
+        assert!(alone.since.is_none());
+        alone.leaves(second);
+        // It only holds the tab, and is lost too.
+        assert!(alone.tell(host(2)).is_some());
+        assert!(alone.tell(host(3)).is_none());
+        // The next one is there before it is noticed that the last has gone.
+        let last = alone.follows(host(3));
+        assert!(alone.tell(host(4)).is_some());
+        alone.leaves(last);
+        assert!(alone.tell(host(5)).is_none());
+    }
+
     /// It ends when it is asked for the second time, but for two of another
     /// user.
     fn stubborn() -> (PathBuf, mpsc::Sender<()>, Seat) {
@@ -1038,7 +1106,7 @@ mod tests {
                 output: Mutex::new(Output::new([0; 16], 0, LIMITS, Keep::Memory)),
                 grown: Condvar::new(),
                 files: files::Files::new(&dir),
-                alone: Mutex::new(None),
+                alone: Mutex::default(),
             }),
             exit,
             exited: false,
@@ -1052,7 +1120,7 @@ mod tests {
     #[test]
     fn a_seat_whose_program_does_not_end_says_so() {
         let (dir, tx, mut seat) = stubborn();
-        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
         assert!(!reply.done && !reply.status.exited);
         let said = ended("a1000001", &reply).unwrap_err();
         assert!(said.to_string().ends_with(&format!("PID {}", std::process::id())), "{said}");
@@ -1061,9 +1129,9 @@ mod tests {
         assert_eq!(running, [ProcessId::current()]);
         tx.send(()).unwrap();
         // (Of a tab that is closed: End, and then Stop.)
-        let (reply, _) = seat.act(Action::End, "birth").unwrap();
+        let (reply, _) = seat.act(Action::End, "birth", ProcessId::current()).unwrap();
         assert!(reply.done && reply.why.is_some());
-        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
         assert!(reply.done && reply.status.exited);
         let said = reply.why.as_deref().unwrap();
         assert!(said.starts_with("PID 8, 9 of another user"), "{said}");

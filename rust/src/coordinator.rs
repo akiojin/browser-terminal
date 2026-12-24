@@ -379,6 +379,21 @@ pub struct HandedTab {
     /// What was typed into a shell that goes on, and has not reached its
     /// holder.
     pub unwritten: Option<Arc<crate::pty::Unwritten>>,
+    /// What was typed for a shell that never started, and that the next one
+    /// is to get (BT-001 FR-16).
+    pub early: bool,
+}
+impl HandedTab {
+    /// Why the tab cannot be left to the next version yet, `until` when it may
+    /// still change.
+    pub fn keeps_back(&self, until: Instant) -> Option<String> {
+        let why = match &self.unwritten {
+            _ if self.early => "what was typed into it before its shell had started has not reached one yet",
+            Some(input) if !input.none_by(until) => "its program has not read what was typed into it yet",
+            _ => return None,
+        };
+        Some(format!("terminal {}: {why}", self.id))
+    }
 }
 
 /// How going on with a ticket ended (BT-004 FR-9 – FR-13).
@@ -1007,6 +1022,15 @@ impl Session {
         pty.send(PtyOp::Write(data));
     }
 
+    /// What was typed for the shell before it, which never started.
+    fn pass_on(&mut self, early: Option<Vec<u8>>, cap: usize) {
+        match early {
+            Some(early) if early.is_empty() => {}
+            Some(early) => self.write(early),
+            None => self.note(EARLY_LOST, cap),
+        }
+    }
+
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
     fn kept_save(&self) -> Option<split::KeptSave> {
@@ -1552,6 +1576,7 @@ impl Core {
             // (A name that a person gave is not written down with saving off.)
             name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
             unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
+            early: session.stopped_by_product && session.early.as_ref().is_none_or(|held| !held.is_empty()),
         };
         self.sessions.iter().map(tab).collect()
     }
@@ -1600,7 +1625,9 @@ impl Core {
                 continue;
             }
             let mut generation = uuid::Uuid::new_v4();
+            let mut there = true;
             let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| {
+                there = false;
                 generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
                 self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref())
             });
@@ -1611,6 +1638,7 @@ impl Core {
                 Ok(worker) => {
                     session.generation = generation;
                     session.apply_launch(launch.as_ref());
+                    let early = session.early.take().filter(|held| there || held.is_empty());
                     session.started(worker);
                     session.alive = true;
                     // What follows is a new shell's output: say so, in the
@@ -1633,6 +1661,7 @@ impl Core {
                     // its replay is sealed before the new console draws.
                     session.restored_pending_seal = true;
                     session.broadcast(&Outbound::Binary(suffix));
+                    session.pass_on(early, cap);
                 }
                 Err(e) => {
                     if session.binding.managed_id().is_some() {
@@ -1649,6 +1678,10 @@ impl Core {
                             session.restored_replay = true;
                             session.broadcast(&Outbound::Binary(note));
                         }
+                    }
+                    // (No later update waits for a shell that may never come.)
+                    if session.early.replace(Vec::new()).is_none_or(|held| !held.is_empty()) {
+                        session.note(EARLY_LOST, cap);
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
                     crate::log_warn!("{line}");
@@ -2063,7 +2096,7 @@ impl Core {
             alive: pty.is_some(),
             pty: None,
             kept: None,
-            early: None,
+            early: Some(Vec::new()),
             held: None,
             lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
@@ -2587,6 +2620,9 @@ impl Core {
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
+        if kept.as_ref().is_none_or(|kept| kept.link.0.pid().is_some()) {
+            session.early = Some(Vec::new()); // (that one had it)
+        }
         // A shell that ends while a handover is under way was going to be
         // ended by it: its tab stays a tab, whoever was first.
         if session.stopped_by_product || !self.guard.accepts_work() {
@@ -2618,6 +2654,7 @@ impl Core {
         let Some(session) = self.session_mut(id) else { return };
         session.alive = false;
         session.pty = None;
+        session.early = Some(Vec::new()); // (the tab says that no shell came)
         session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
         session.note(&note, cap);
         let kept = session.kept.take();
@@ -2661,11 +2698,7 @@ impl Core {
                 // (A command meant for another directory is not typed here.)
                 let early = session.early.take().filter(|held| there || held.is_empty());
                 session.started(worker);
-                match early {
-                    Some(early) if early.is_empty() => {}
-                    Some(early) => session.write(early),
-                    None => session.note(EARLY_LOST, cap),
-                }
+                session.pass_on(early, cap);
                 self.release(kept);
                 self.persist_now();
             }
