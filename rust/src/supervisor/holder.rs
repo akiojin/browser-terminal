@@ -48,6 +48,7 @@ mod files;
 mod fixture;
 mod handoff;
 pub(super) use handoff::Ownership;
+mod left;
 mod placement;
 pub mod query;
 mod stream;
@@ -262,10 +263,11 @@ impl<'a> Controller<'a> {
             }
             thread::sleep(Duration::from_millis(5));
         }
+        // (Otherwise it was lost, and `clear` looks after it.)
         let why: String = load(&dir.join(NOT_STARTED)).ok()?;
         let nobody = ProcessId { pid: 0, created: 0 };
         if let Err(e) = placement::abandon(&self.install, dir, intent, holder, nobody) {
-            eprintln!("terminal {}: clearing it away failed: {e}", intent.seat);
+            crate::log_warn!("terminal {}: clearing it away failed: {e}", intent.seat);
         }
         Some(io::Error::other(why))
     }
@@ -503,7 +505,7 @@ impl Seat {
                 sink_to.push(&data);
             }
             // (Only a host is told of these.)
-            PtyEvent::Kept(_) => {}
+            PtyEvent::Kept(_) | PtyEvent::NotStarted(_) => {}
             PtyEvent::Exited => {
                 sink_to.output.lock().unwrap().finish();
                 sink_to.grown.notify_all();
@@ -745,8 +747,11 @@ pub fn run() -> io::Result<()> {
                 let (output, typing) = channels
                     .take()
                     .ok_or_else(|| io::Error::other("no channels"))?;
+                // For a host that has to do without its holder.
+                save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
                 let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
                     .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
+                save(&gate.dir.join(left::SHELL), &Some(live.shell))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;
