@@ -1,0 +1,52 @@
+name: Page E2E check (#225)
+
+# On this branch only: the page's browser tests, which CI does not run, for
+# the experiments (#225), with the steadier tests of #367. Not to be merged.
+on:
+  push:
+    branches: [ci/225-page-e2e]
+
+permissions:
+  contents: read
+
+jobs:
+  all:
+    name: all ${{ matrix.shard }}/3
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --locked
+        working-directory: rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright test --shard=${{ matrix.shard }}/3
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-${{ matrix.shard }}
+          path: test-results/
+          if-no-files-found: ignore
+  windows:
+    name: the experiments on Windows
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo build --locked
+        working-directory: rust
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npx playwright test tests/e2e/experiments.spec.js --repeat-each=5
