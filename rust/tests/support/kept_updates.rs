@@ -206,13 +206,61 @@ fn an_update_waits_for_a_holder_that_does_not_answer() {
         host.output().matches("service resumed").count() == 2
     });
     assert!(
-        why().contains("something unknown is among them"),
+        why().contains(r#"among them: \"strange\" in pty-supervisor"#),
         "{}",
         why()
     );
     fs::remove_dir(&strange).unwrap();
     kept.goes_on(&before, &shells, "here too");
     // And then it goes.
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    world.wait_serving("0.5.1");
+    kept.goes_on(&before, &shells, "handed over");
+    kept.close();
+}
+
+/// The second audit of #402, N1: an update that is refused before anything was
+/// let go leaves every tab as it was, also those that nothing is wrong with.
+#[cfg(unix)]
+#[test]
+fn a_refused_update_leaves_every_tab_as_it_was() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (host, before) = world.host_with_two_tabs(&[KEEP]);
+    let shells = kept.shells();
+    let result = fs::read(kept.state().join(&before[1].0).join("result")).unwrap();
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    let holder = result["started"]["pid"].to_string();
+    let signal = |what: &str| {
+        let done = Command::new("kill").args([what, &holder]).status();
+        assert!(done.unwrap().success());
+    };
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    signal("-STOP");
+    let line = world.exec_line(&before[1].0, "not taken yet");
+    assert_eq!(line.status, 200);
+    for n in 1..=2 {
+        let (code, answer) = world.apply();
+        assert_eq!(code, 202, "{answer}");
+        wait_for("the old version again", Duration::from_secs(60), || {
+            host.output().matches("service resumed").count() == n
+        });
+        let why = world.get("/update/status").json().unwrap().to_string();
+        assert!(why.contains("has not read"), "{why}\n{}", host.output());
+        // The other tab does not wait for this one.
+        let word = format!("refused {n}");
+        world.type_line(&before[0].0, &word);
+        wait_for("the other tab", Duration::from_secs(5), || {
+            world
+                .transcript(&before[0].0)
+                .contains(&format!("got: {word}"))
+        });
+    }
+    signal("-CONT");
+    kept.goes_on(&before, &shells, "both again");
+    let text = world.transcript(&before[1].0);
+    assert_eq!(text.matches("got: not taken yet").count(), 1, "{text}");
     let (code, answer) = world.apply();
     assert_eq!(code, 202, "{answer}");
     world.wait_serving("0.5.1");
@@ -505,7 +553,7 @@ fn a_restart_does_not_leave_a_terminal_that_nobody_would_have() {
     assert_eq!(world.exec_line(&before[1].0, "meanwhile").status, 200);
     let (said, code) = restart(world);
     signal("-CONT");
-    let named = format!(r#"tab "{}": what was typed into it has not been taken yet"#, before[1].1);
+    let named = format!(r#"tab "{}": its program has not read what was typed into it yet"#, before[1].1);
     assert!(code == 1 && said.contains(&named) && said.contains("goes on as before"), "{said}");
     kept.goes_on(&before, &shells, "as before");
     assert!(world.transcript(&before[1].0).contains("got: meanwhile"));

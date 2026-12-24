@@ -93,7 +93,12 @@ pub fn with_names(why: &str, tabs: &[(String, String)]) -> String {
         told = told.replace(&format!("terminal {id}:"), &format!("tab \"{name}\":"));
     }
     if told != why {
-        told.push_str(". Try again later, or close that tab first");
+        told.push_str(". Try again later");
+        // (Where its files cannot be used it cannot be closed either.)
+        let closes = ["does not answer", "has not read"];
+        if closes.iter().any(|why| told.contains(why)) {
+            told.push_str(", or close that tab first");
+        }
     }
     told
 }
@@ -303,8 +308,10 @@ mod tests {
     #[test]
     fn a_reason_names_the_tab() {
         let tabs = [("a1000001".to_string(), "work".to_string()), ("a1000002".to_string(), "logs".to_string())];
-        let why = "not everything: terminal a1000002: it is silent";
-        assert_eq!(with_names(why, &tabs), "not everything: tab \"logs\": it is silent. Try again later, or close that tab first");
+        let why = "not everything: terminal a1000002: it does not answer";
+        assert_eq!(with_names(why, &tabs), "not everything: tab \"logs\": it does not answer. Try again later, or close that tab first");
+        let why = "terminal a1000001: what was noted down about it cannot be read";
+        assert_eq!(with_names(why, &tabs), "tab \"work\": what was noted down about it cannot be read. Try again later");
         for other in ["the port is taken", "terminal b0000001: not known here"] {
             assert_eq!(with_names(other, &tabs), other);
         }

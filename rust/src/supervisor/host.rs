@@ -316,12 +316,11 @@ impl PtyBackend for Backend {
     }
 
     fn retake(&self) {
-        // Where nothing was given up, the holders still take what this host
-        // has open, and only that.
-        if !self.has_left() {
+        // (Refused before anything was let go: every connection is good. And
+        // whoever still asks a holder that is silent is not waited for.)
+        if !self.has_left() || !handoff::retake(&self.writer) {
             return;
         }
-        handoff::retake(&self.writer);
         if let Some(host) = self.host.get() {
             host.turn.fetch_add(1, Ordering::Release);
         }
@@ -392,6 +391,10 @@ impl Seat {
         self.who.get().is_some_and(|who| who.holder.is_running())
     }
 
+    fn was_lost(&self) -> bool {
+        self.who.get().is_some() && !self.runs()
+    }
+
     /// Starts the shell, however long that takes. The seat is known by then:
     /// whatever comes of it is let go with the seat.
     fn begin(self: &Arc<Self>, spec: SpawnSpec, keep: Keep, sink: EventSink) {
@@ -420,14 +423,18 @@ impl Seat {
     }
 
     fn serve(&self, ops: &mpsc::Receiver<Op>) {
-        // The last place that was saved, until the holder has been told.
+        // The last place that was saved, until the holder has been told; and
+        // what else was asked for and is not done. (While the seats are let go
+        // for an update nothing is: it may not be applied.)
         let mut saved = None;
+        let mut locked = None;
+        let mut ending = false;
         let mut leaving = false;
         let mut pause = AGAIN;
         let mut said = Said::default();
         let mut lost: Option<Instant> = None;
         loop {
-            let op = if saved.is_some() || leaving {
+            let op = if saved.is_some() || locked.is_some() || ending || leaving {
                 match ops.recv_timeout(pause) {
                     Ok(op) => Some(op),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
@@ -446,18 +453,12 @@ impl Seat {
                     saved = Some((raw, out));
                 }
                 Some(Op::Lock(lock)) => {
-                    let kept = self
-                        .host
-                        .controller()
-                        .and_then(|c| c.keep_lock(&self.id, self.birth, &lock));
-                    if let Err(e) = kept {
-                        said.say(&self.id, format!("its lock was not kept: {e}"));
-                    }
-                    continue;
+                    pause = AGAIN;
+                    locked = Some(lock);
                 }
                 Some(Op::End) => {
-                    let _ = self.host.controller().and_then(|c| c.end(&self.id));
-                    continue;
+                    pause = AGAIN;
+                    ending = true;
                 }
                 Some(Op::Release) => {
                     pause = AGAIN;
@@ -471,14 +472,29 @@ impl Seat {
                     Err(e) => said.say(&self.id, format!("it is not gone yet: {e}")),
                 }
                 // (What had its terminal may take a moment to end.)
-                if self.who.get().is_some()
-                    && !self.runs()
-                    && lost.get_or_insert_with(Instant::now).elapsed() > LOST
-                {
+                if self.was_lost() && lost.get_or_insert_with(Instant::now).elapsed() > LOST {
                     self.state.lock().unwrap().lost = true;
                     self.changed.notify_all();
                 }
-            } else if let Some((raw, out)) = saved {
+                continue;
+            }
+            if let Some(lock) = &locked {
+                let kept = self
+                    .host
+                    .controller()
+                    .and_then(|c| c.keep_lock(&self.id, self.birth, lock));
+                match kept {
+                    Err(e) if !self.was_lost() => {
+                        said.say(&self.id, format!("its lock was not kept: {e}"));
+                    }
+                    _ => locked = None,
+                }
+            }
+            if ending {
+                let ended = self.host.controller().and_then(|c| c.end(&self.id));
+                ending = ended.is_err() && !self.was_lost();
+            }
+            if let Some((raw, out)) = saved {
                 // (An answer of `false` is one too: it is behind already.)
                 let told = self
                     .host
@@ -632,11 +648,11 @@ impl Kept {
     /// What is typed before the shell is there waits for it.
     fn typing(&mut self, act: impl FnOnce(&mut Typing) -> io::Result<()>) -> io::Result<()> {
         let turn = self.seat.host.turn.load(Ordering::Acquire);
-        // One from before is closed first: a holder serves one at a time.
-        let open = self.typing.take().filter(|(opened, _)| *opened == turn);
-        let mut typing = match open {
-            Some((_, typing)) => typing,
-            None => {
+        let mut typing = match self.typing.take() {
+            Some((opened, typing)) if opened == turn => typing,
+            old => {
+                // (The holder serves one at a time.)
+                drop(old);
                 let state = self.seat.state.lock().unwrap();
                 let waits = |state: &mut State| state.begun.is_none();
                 drop(self.seat.changed.wait_while(state, waits).unwrap());

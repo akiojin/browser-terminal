@@ -1121,7 +1121,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             let until = std::time::Instant::now() + INPUT_GOES;
             let unread = |tab: &&HandedTab| tab.unwritten.as_ref().is_some_and(|input| !input.none_by(until));
             match tabs.iter().find(unread) {
-                Some(tab) => Err(std::io::Error::other(format!("terminal {}: what was typed into it has not been taken yet", tab.id))),
+                Some(tab) => Err(std::io::Error::other(format!("terminal {}: its program has not read what was typed into it yet", tab.id))),
                 None => leaving.leave(),
             }
         })
