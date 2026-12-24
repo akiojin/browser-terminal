@@ -313,6 +313,7 @@ fn a_start_on_a_large_split_store_reads_what_it_needs_and_a_save_brings_what_is_
         let all = lines(&product.dir);
         let save = of_kind(&all, "bt-save")[before];
         assert_eq!((save["rewritten"].as_u64(), save["rewritten_bytes"].as_u64()), (Some(0), Some(0)), "{save}");
+        assert!(save["brought_bytes"].as_u64().is_some_and(|n| n < 64 * 1024), "the rename brought more than what is new: {save}");
         let brought = (save["brought_bytes"].as_u64(), save["appended"].as_u64());
         saves.push(brought);
         if brought == (Some(0), Some(0)) {

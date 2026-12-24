@@ -4,7 +4,7 @@
 // moving; a long press lifts a tab, which is then dragged, or let go for
 // its menu; a swipe on the tabs is still the row's scroll.
 //
-// Not in CI (as the other browser tests): run with
+// In CI by the workflow Page E2E (as the other browser tests); by hand,
 //   npx playwright test tests/e2e/touch.spec.js
 // after `cargo build` in rust/.
 const { test, expect } = require("@playwright/test");

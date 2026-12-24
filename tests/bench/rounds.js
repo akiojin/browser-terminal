@@ -17,7 +17,8 @@
 //   tests  `node tests/term-core.test.js` again and again, 25 ms per line:
 //          stands for a tool at work
 //   heavy  40 rows of 120 columns drawn anew every 1/30 s
-// Each is sampled once a second for 30 s, in windows of 10 s.
+// Each is sampled once a second for 30 s, in windows of 10 s. (R1 gave up on
+// a sample that was late; here it counts over the time it really took.)
 //
 // `cpu` is the process's user + kernel time over the elapsed time and the
 // number of logical processors: a share of the whole machine, in percent.
@@ -27,6 +28,9 @@
 // condition and 5 % in its worst window, ws 300 MiB. A machine with fewer
 // processors shows a larger share for the same work: compare `core`, the
 // share of one processor.
+//
+// Where a session is held by a process of its own (BT-001 FR-14), those
+// processes are counted with the server: `processes` says how many.
 
 "use strict";
 const { spawn, spawnSync, execFileSync } = require("child_process");
@@ -40,7 +44,18 @@ const readline = require("readline");
 const WINDOW = 10;
 const LIMITS = { cpu: 1, window: 5, ws: 300 };
 const MIB = 1024 * 1024;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+// Ctrl+C: the round ends at its next step, by the same way out as an error,
+// so that its session is closed and its server gone.
+let interrupted = false;
+async function sleep(ms) {
+  for (const end = performance.now() + ms; ;) {
+    if (interrupted) throw new Error("interrupted");
+    const left = end - performance.now();
+    if (left <= 0) return;
+    await pause(Math.min(left, 200));
+  }
+}
 
 function options() {
   const out = { seconds: 30 };
@@ -67,57 +82,85 @@ async function load(mode, seconds) {
       for (const line of stdout.split("\n")) {
         if (Date.now() >= end) break;
         process.stdout.write(line + "\r\n");
-        await sleep(25);
+        await pause(25);
       }
     }
   } else {
+    const start = performance.now();
     for (let frame = 0; Date.now() < end; frame++) {
       const row = String(frame).padStart(8, "0") + " " + String.fromCharCode(65 + frame % 26).repeat(110);
       process.stdout.write("\x1b[H" + Array(40).fill(row).join("\r\n"));
-      await sleep(1000 / 30);
+      // (By the clock: a timer of Windows is up to 16 ms late each time.)
+      await pause(Math.max(0, start + (frame + 1) * 1000 / 30 - performance.now()));
     }
   }
   process.stdout.write("\r\nLOAD-" + "DONE\r\n");
 }
 
-// --- the process ------------------------------------------------------------
-// `read()` → { cpu: s of processor time so far, ws, private: bytes }.
-function watch(pid) {
+// --- the processes ----------------------------------------------------------
+// The holders of the sessions, where there are any: each session's directory
+// says which process was started for it.
+function holders(dir) {
+  const area = path.join(dir, "pty-supervisor");
+  let seats = [];
+  try { seats = fs.readdirSync(area); } catch (e) { return []; /* none */ }
+  return seats.map((seat) => {
+    try { return JSON.parse(fs.readFileSync(path.join(area, seat, "result"), "utf8")).started.pid; } catch (e) { return null; }
+  }).filter(Boolean);
+}
+
+// `read()` → { cpu: s of processor time so far, ws, private: bytes }, the sum
+// over `pids`.
+function watch(pids) {
+  const sum = (rows) => {
+    if (rows.length !== pids.length || rows.some((r) => !(r.cpu >= 0 && r.ws > 0))) throw new Error("the processes cannot be read (gone, or another user's)");
+    return rows.reduce((a, r) => ({ cpu: a.cpu + r.cpu, ws: a.ws + r.ws, private: r.private === null ? null : a.private + r.private }));
+  };
   if (process.platform === "linux") {
     const tick = Number(execFileSync("getconf", ["CLK_TCK"], { encoding: "utf8" }));
     const page = Number(execFileSync("getconf", ["PAGESIZE"], { encoding: "utf8" }));
     return { close() {}, async read() {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      return { cpu: (Number(f[11]) + Number(f[12])) / tick, ws: Number(f[21]) * page, private: null };
+      return sum(pids.map((pid) => {
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        const f = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+        return { cpu: (Number(f[11]) + Number(f[12])) / tick, ws: Number(f[21]) * page, private: null };
+      }));
     } };
   }
   if (process.platform === "darwin") {
     return { close() {}, async read() {
-      const [time, rss] = execFileSync("ps", ["-o", "time=,rss=", "-p", String(pid)], { encoding: "utf8" }).trim().split(/\s+/);
-      return { cpu: time.split(":").reduce((s, part) => s * 60 + Number(part), 0), ws: Number(rss) * 1024, private: null };
+      const lines = execFileSync("ps", ["-o", "time=,rss=", "-p", pids.join(",")], { encoding: "utf8" }).trim().split("\n");
+      return sum(lines.map((line) => {
+        const [time, rss] = line.trim().split(/\s+/);
+        return { cpu: time.split(":").reduce((s, part) => s * 60 + Number(part), 0), ws: Number(rss) * 1024, private: null };
+      }));
     } };
   }
-  // Windows: one PowerShell for the whole round; it answers line by line.
+  // Windows: one PowerShell for the whole condition; it answers line by line.
   const shell = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-    `$p = Get-Process -Id ${pid}; while ($null -ne [Console]::In.ReadLine()) { $p.Refresh(); if ($p.HasExited) { exit 1 }; ` +
-    "[Console]::Out.WriteLine(('{0} {1} {2}' -f $p.TotalProcessorTime.Ticks, $p.WorkingSet64, $p.PrivateMemorySize64)) }"],
+    `$all = @(Get-Process -Id ${pids.join(",")}); while ($null -ne [Console]::In.ReadLine()) { ` +
+    "[Console]::Out.WriteLine((@($all | ForEach-Object { $_.Refresh(); if (-not $_.HasExited) { '{0} {1} {2}' -f $_.TotalProcessorTime.Ticks, $_.WorkingSet64, $_.PrivateMemorySize64 } }) -join ';')) }"],
   { stdio: ["pipe", "pipe", "inherit"] });
+  shell.on("error", () => {}); // (said by the read: no line comes)
+  shell.stdin.on("error", () => {});
   const lines = readline.createInterface({ input: shell.stdout })[Symbol.asyncIterator]();
   return { close() { shell.stdin.end(); }, async read() {
     shell.stdin.write("\n");
     const { value, done } = await lines.next();
-    if (done) throw new Error("the server is gone");
-    const [ticks, ws, own] = value.split(" ").map(Number);
-    return { cpu: ticks / 1e7, ws, private: own };
+    if (done) throw new Error("PowerShell ended");
+    return sum(value.split(";").map((row) => {
+      const [ticks, ws, own] = row.split(" ").map((n) => (n ? Number(n) : NaN));
+      return { cpu: ticks / 1e7, ws, private: own };
+    }));
   } };
 }
 
 async function sample(process_, ws, seconds) {
   const cores = os.cpus().length;
   const out = [];
-  const start = performance.now();
-  let at = start, was = await process_.read();
+  await process_.read(); // (the first answer waits for the sampler to be up)
+  let was = await process_.read(), at = performance.now();
+  const start = at;
   for (let i = 1; i <= seconds; i++) {
     const got = ws.received;
     await sleep(Math.max(0, start + i * 1000 - performance.now()));
@@ -150,11 +193,12 @@ async function ownServer(binary) {
   const config = path.join(dir, "config.toml"), token = crypto.randomBytes(24).toString("hex");
   fs.writeFileSync(config, `port = ${port}\ntoken = "${token}"\nbind = "127.0.0.1"\npersist_sessions = true\n`);
   const child = spawn(path.resolve(binary), ["--config", config], { cwd: dir, env: { ...process.env, BT_NO_TRAY: "1" }, stdio: "ignore" });
-  const gone = new Promise((r) => child.once("exit", r));
-  return { port, token, async close() {
+  let failed = null;
+  const gone = new Promise((r) => { child.once("exit", r); child.once("error", (e) => { failed = e; r(); }); });
+  return { port, token, dir, failed: () => failed, async close() {
     child.kill();
     await gone;
-    await sleep(500);
+    await pause(500);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* a shell may still hold it */ }
   } };
 }
@@ -163,10 +207,11 @@ function installed(file) {
   const base = process.platform === "win32" ? process.env.APPDATA
     : process.platform === "darwin" ? path.join(os.homedir(), "Library", "Application Support")
     : process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config");
-  const text = fs.readFileSync(file || path.join(base, "browser-terminal", "config.toml"), "utf8");
+  const config = path.resolve(file || path.join(base, "browser-terminal", "config.toml"));
+  const text = fs.readFileSync(config, "utf8");
   const value = (key) => (text.match(new RegExp(`^\\s*${key}\\s*=\\s*["']?([^"'#\\s]+)`, "m")) || [])[1];
-  if (!value("port") || !value("token")) throw new Error("the config names no port or no token");
-  return { port: Number(value("port")), token: value("token"), async close() {} };
+  if (!value("token")) throw new Error("the config names no token");
+  return { port: Number(value("port") || 17337), token: value("token"), dir: path.dirname(config), failed: () => null, async close() {} };
 }
 
 async function round(opt) {
@@ -181,14 +226,14 @@ async function round(opt) {
   try {
     let version = null;
     for (const until = Date.now() + 30000; !version;) {
-      try { version = await api("/version"); } catch (e) { if (opt.live || Date.now() > until) throw e; await sleep(200); }
+      try { version = await api("/version"); } catch (e) { if (server.failed()) throw server.failed(); if (opt.live || Date.now() > until) throw e; await sleep(200); }
     }
     const report = { version: version.version, live: !!opt.live, at: new Date().toISOString(), platform: `${process.platform} ${os.release()}`,
       processor: os.cpus()[0].model.trim(), cores: os.cpus().length, limits: LIMITS, conditions: {} };
-    proc = watch(version.pid);
-    ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${server.token}&session=new`);
+    ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws?token=${encodeURIComponent(server.token)}&session=new`);
     ws.binaryType = "arraybuffer";
     ws.received = 0;
+    let heard = performance.now(); // when the last output came
     let tail = "", said = null; // the last of the load's marks: "STARTED" or "DONE"
     ws.onmessage = ({ data }) => {
       if (typeof data === "string") {
@@ -197,6 +242,7 @@ async function round(opt) {
         return;
       }
       ws.received += data.byteLength;
+      heard = performance.now();
       tail += Buffer.from(data).toString("latin1");
       const marks = tail.match(/LOAD-(STARTED|DONE)/g);
       if (marks) said = marks[marks.length - 1].slice(5);
@@ -212,7 +258,8 @@ async function round(opt) {
     };
     await until("the session", () => id, 15);
     ws.send(JSON.stringify({ type: "resize", cols: 120, rows: 40 }));
-    await sleep(5000); // the shell is up, and quiet
+    await sleep(5000);
+    await until("a quiet shell", () => performance.now() - heard > 3000, 60);
     for (const mode of ["idle", "tests", "heavy"]) {
       if (mode !== "idle") {
         said = null;
@@ -221,12 +268,15 @@ async function round(opt) {
         await sleep(2000);
       }
       const others = (await api("/sessions")).length - 1;
+      const pids = [version.pid, ...holders(server.dir)];
+      proc = watch(pids);
       const samples = await sample(proc, ws, opt.seconds);
+      proc.close();
       const windows = [];
       for (let i = 0; i < samples.length; i += WINDOW) windows.push(summary(samples.slice(i, i + WINDOW)));
       if (lost || windows.some((w) => (w.received > 0) !== (mode !== "idle"))) throw new Error(`${mode}: the output was not what it should be`);
       const all = summary(samples), worst = Math.max(...windows.map((w) => w.cpu.mean));
-      report.conditions[mode] = { others, ...all, worst_window: worst, windows,
+      report.conditions[mode] = { others, processes: pids.length, ...all, worst_window: worst, windows,
         within: all.cpu.mean <= LIMITS.cpu && worst <= LIMITS.window && all.ws.peak <= LIMITS.ws };
       if (mode !== "idle") { await until("the end of the load", () => said === "DONE", 30); await sleep(1000); }
     }
@@ -242,10 +292,10 @@ async function round(opt) {
 function table(report) {
   const n = (x, d = 3) => (x === undefined ? "-" : x.toFixed(d));
   const lines = [`v${report.version}, ${report.live ? "live" : "a server of its own"}, ${report.processor}, ${report.cores} logical processors, ${report.at}`, "",
-    "| condition | cpu % mean / worst window | one processor % | ws MiB mean / peak | private MiB peak | received | others | within the limits |",
-    "|---|---|---:|---|---:|---:|---:|---|"];
+    "| condition | cpu % mean / worst window | one processor % | ws MiB mean / peak | private MiB peak | received | processes | others | within the limits |",
+    "|---|---|---:|---|---:|---:|---:|---:|---|"];
   for (const [name, c] of Object.entries(report.conditions)) {
-    lines.push(`| ${name} | ${n(c.cpu.mean)} / ${n(c.worst_window)} | ${n(c.core.mean, 2)} | ${n(c.ws.mean, 1)} / ${n(c.ws.peak, 1)} | ${n(c.private && c.private.peak, 1)} | ${c.received} | ${c.others} | ${c.within ? "yes" : "NO"} |`);
+    lines.push(`| ${name} | ${n(c.cpu.mean)} / ${n(c.worst_window)} | ${n(c.core.mean, 2)} | ${n(c.ws.mean, 1)} / ${n(c.ws.peak, 1)} | ${n(c.private && c.private.peak, 1)} | ${c.received} | ${c.processes} | ${c.others} | ${c.within ? "yes" : "NO"} |`);
   }
   return lines.join("\n");
 }
@@ -253,6 +303,7 @@ function table(report) {
 (async () => {
   const opt = options();
   if (opt.load) return load(opt.load, opt.seconds);
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => { interrupted = true; });
   const report = await round(opt);
   if (opt.out) fs.writeFileSync(opt.out, JSON.stringify(report, null, 1) + "\n");
   console.log(table(report));

@@ -3,7 +3,7 @@
 // (#said, a log that is not seen). The "shell" is a Node script that echoes
 // what is typed and answers a few commands, so the output is known.
 //
-// Not in CI (as the other browser tests): run with
+// In CI by the workflow Page E2E (as the other browser tests); by hand,
 //   npx playwright test tests/e2e/announce.spec.js
 // after `cargo build` in rust/.
 const { test, expect } = require("@playwright/test");
