@@ -611,6 +611,47 @@ fn a_record_that_is_not_one_is_refused() {
 }
 
 #[test]
+fn a_state_file_that_was_damaged_anywhere_is_refused() {
+    let dir = std::env::temp_dir().join(format!("bt-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let key = file::Key { birth: [7; 16], raw: 40, out: 38 };
+    let mut f = Follower::new(10, 3);
+    f.feed(b"ab\x1b[31mc");
+    let steps = vec![file::Step { at: 3, what: file::What::Size(10, 3) }];
+    let about = file::About { first: (9, 3), size: (10, 3), steps, title: "name".into() };
+    let mut terminal = file::Terminal { state: Ok(f.state().unwrap()), about };
+    let path = dir.join(format!("{}.40-38.state", uuid::Uuid::from_bytes(key.birth)));
+    for reason in [None, Some(Reason::ImageSize)] {
+        if let Some(reason) = reason {
+            terminal.state = Err(reason);
+        }
+        file::write(&dir, key, &terminal).unwrap();
+        assert_eq!(file::read(&dir, key).as_ref(), Ok(&terminal));
+        let good = std::fs::read(&path).unwrap();
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let read = file::read(&dir, key);
+            assert!(read.is_err(), "{i}: {}", String::from_utf8_lossy(&bad));
+        }
+        for cut in [0, 1, good.len() / 2, good.len() - 1] {
+            std::fs::write(&path, &good[..cut]).unwrap();
+            assert_eq!(file::read(&dir, key), Err(Reason::Damaged));
+        }
+    }
+    // Sealed, but not to be used: a page would run out of memory.
+    terminal.about.first = (65535, 65535);
+    file::write(&dir, key, &terminal).unwrap();
+    assert_eq!(file::read(&dir, key), Err(Reason::Damaged));
+    // (What a list shows has no control characters.)
+    (terminal.about.first, terminal.about.title) = ((9, 3), "na\u{1b}me\u{7}".into());
+    file::write(&dir, key, &terminal).unwrap();
+    assert_eq!(file::read(&dir, key).unwrap().about.title, "name");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_comparison_names_the_first_difference() {
     let state = |s: &str| {
         let mut f = Follower::new(20, 6);

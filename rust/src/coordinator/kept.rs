@@ -29,6 +29,9 @@ pub(super) struct GoOn {
     end: Option<u64>,
     /// What was recorded of its terminal at that place (BT-009 FR-51).
     terminal: Result<Recorded, Reason>,
+    /// How far (`raw`) a page of the host before may have seen its output,
+    /// and answered what it asks.
+    seen: u64,
     /// The store, its record and the holder do not name the same lock
     /// (BT-010 FR-18).
     lock_unsure: bool,
@@ -143,8 +146,10 @@ impl KeptNow {
         if !found.launch_agrees {
             return Err("it is not certain which profile it runs with".into());
         }
+        let seen = link.reaches();
         Ok(GoOn {
             link: link.clone(),
+            seen: seen.map_err(|e| format!("its terminal does not answer ({e})"))?,
             from: found.point(proof).map_err(|e| e.to_string())?,
             start: found.seat.history_start,
             end: Some(found.history_end),
@@ -160,6 +165,7 @@ impl KeptNow {
         }
         Ok(GoOn {
             link: link.clone(),
+            seen: link.reaches().map_err(no)?,
             from: link.origin().map_err(no)?,
             start: 0,
             end: None,
@@ -318,7 +324,7 @@ impl Core {
                         // What follows was saved without its record, and
                         // comes from the holder again.
                         bytes.truncate(n);
-                        recorded = Some((on.terminal, on.start));
+                        recorded = Some((on.terminal, on.start, (on.from.raw < on.seen).then_some(on.seen)));
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
@@ -353,7 +359,7 @@ impl Core {
             session.cwd_tracked = true;
         }
         session.title = session.titles.feed(&bytes).unwrap_or_default();
-        if let Some((terminal, start)) = recorded {
+        if let Some((terminal, start, behind)) = recorded {
             let end = (base + bytes.len()) as u64;
             // What was printed before this program began says nothing of its
             // title; what it set may be further back than what is kept here.
@@ -365,12 +371,14 @@ impl Core {
                     title.unwrap_or_default()
                 }
             };
+            let recent = &bytes[bytes.len().saturating_sub(follow::RECENT)..];
             let tail = |at: u64| Some(bytes.get((at as usize).checked_sub(base)?..)?.to_vec());
-            let mut terminal = follow::Terminal::resumed(terminal, session.size, end, tail);
+            let mut terminal = follow::Terminal::resumed(terminal, session.size, end, recent, tail);
             let (cols, rows) = terminal.size();
             session.size = (cols, rows);
             session.sizes = vec![(end, (cols, rows))];
             terminal.watch(&session.id, &self.events);
+            terminal.behind = behind;
             session.terminal = Some(terminal);
         }
         session.commands.feed(&bytes);

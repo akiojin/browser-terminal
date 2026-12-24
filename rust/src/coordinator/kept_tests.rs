@@ -121,6 +121,9 @@ impl Retained for Holder {
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
     }
+    fn reaches(&self) -> std::io::Result<u64> {
+        Ok(self.output.lock().unwrap().reaches())
+    }
     fn witness(&self, raw: u64, out: u64) -> std::io::Result<Option<[u8; 32]>> {
         Ok(self.output.lock().unwrap().witness(raw, out))
     }
@@ -141,6 +144,15 @@ pub(super) fn started(p: &Persisted) -> Rig {
 /// The host is killed, and another one starts: it finds the holders, or
 /// whatever `left` says of them.
 pub(super) fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    let mut rig = begins(p, killed, left);
+    let found = rig.backend.holders.lock().unwrap().len();
+    for n in 0..found {
+        comes(&mut rig, n);
+    }
+    rig
+}
+/// The same, and nothing has come from the holders yet.
+pub(super) fn begins(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
     p.disk.flush();
     let holders = std::mem::take(&mut *killed.backend.holders.lock().unwrap());
     drop(killed);
@@ -170,10 +182,6 @@ pub(super) fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> Le
     *rig.backend.holders.lock().unwrap() = holders;
     let reading = store::read_store(&p.store());
     rig.core.execute_startup_restore(Some(reading));
-    let found = rig.backend.holders.lock().unwrap().len();
-    for n in 0..found {
-        comes(&mut rig, n);
-    }
     rig
 }
 pub(super) fn here(holder: Arc<Holder>) -> LeftNow {
@@ -223,7 +231,7 @@ pub(super) fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
     comes(rig, n);
 }
 /// What the holder has for its host.
-fn comes(rig: &mut Rig, n: usize) {
+pub(super) fn comes(rig: &mut Rig, n: usize) {
     let holder = holder(rig, n);
     loop {
         let next = holder.output.lock().unwrap().next(usize::MAX);
@@ -709,6 +717,7 @@ fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
         new.push(".tmp");
         let new = PathBuf::from(new);
         if fails {
+            p.disk.flush(); // (its file has that name for a moment)
             std::fs::create_dir_all(new.join("taken")).unwrap();
         }
         let release = p.hold_writes();

@@ -456,6 +456,12 @@ impl Output {
         self.finished && self.marks.back().is_none_or(|m| m.raw <= self.cursor.raw)
     }
 
+    /// How far (`raw`) chunks go with what there is by now.
+    pub fn reaches(&self) -> u64 {
+        let last = self.marks.back().map_or(0, |m| m.raw);
+        last.max(self.cursor.raw)
+    }
+
     fn mark(&mut self, mark: Mark) {
         let n = self.marks.len();
         if self.marks.back().is_some_and(|m| m.at == mark.at)

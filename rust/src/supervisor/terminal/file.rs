@@ -12,8 +12,11 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 const FILE_VERSION: u32 = 1;
-/// The first line: everything but the state.
+/// The second line: everything but the state.
 const HEAD_MAX: usize = 64 * 1024;
+const SEAL_MAX: usize = 1024;
+/// No window has so many cells: a page would run out of memory.
+const CELLS_MAX: usize = 16 * 1024 * 1024;
 
 /// The place of a recovery record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,16 +65,26 @@ pub struct About {
     pub title: String,
 }
 
+/// The first line. `sha256`: of all that follows it.
+#[derive(Serialize, Deserialize)]
+struct Seal {
+    version: u32,
+    #[serde(default)]
+    sha256: String,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Head {
-    version: u32,
     key: Key,
     about: About,
     at: u64,
-    /// Of the state that follows. None follows: why.
-    sha256: Option<String>,
+    /// Why no state follows.
     unknown: Option<String>,
+}
+/// A line, and what follows it.
+fn line(bytes: &[u8], most: usize) -> Option<(&[u8], &[u8])> {
+    let end = bytes.iter().take(most).position(|&b| b == b'\n')?;
+    Some((&bytes[..end], &bytes[end + 1..]))
 }
 
 fn sha256(bytes: &[u8]) -> String {
@@ -94,18 +107,23 @@ pub fn write(dir: &Path, key: Key, terminal: &Terminal) -> io::Result<()> {
         Err(reason) => Err(super::Unknown { reason: *reason }),
     };
     let head = Head {
-        version: FILE_VERSION,
         key,
         about: terminal.about.clone(),
         at: state.as_ref().map_or(0, |s| s.0),
-        sha256: state.as_ref().ok().map(|s| sha256(&s.1)),
         unknown: state.as_ref().err().map(|e| e.reason.id().to_owned()),
     };
-    let mut bytes = serde_json::to_vec(&head)?;
-    bytes.push(b'\n');
+    let mut sealed = serde_json::to_vec(&head)?;
+    sealed.push(b'\n');
     if let Ok((_, state)) = state {
-        bytes.extend(state);
+        sealed.extend(state);
     }
+    let seal = Seal {
+        version: FILE_VERSION,
+        sha256: sha256(&sealed),
+    };
+    let mut bytes = serde_json::to_vec(&seal)?;
+    bytes.push(b'\n');
+    bytes.extend(sealed);
     let path = path(dir, key);
     let tmp = path.with_extension("state.tmp");
     let _ = fs::remove_file(&tmp);
@@ -141,34 +159,36 @@ pub fn read(dir: &Path, key: Key) -> Result<Terminal, Reason> {
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|f| {
-            f.take((HEAD_MAX + STATE_MAX + 2) as u64)
+            f.take((SEAL_MAX + HEAD_MAX + STATE_MAX) as u64)
                 .read_to_end(&mut bytes)
         })
         .map_err(|_| NO)?;
-    let end = bytes.iter().take(HEAD_MAX).position(|&b| b == b'\n');
-    let (head, state) = bytes.split_at(end.ok_or(NO)?);
-    let state = &state[1..];
-    #[derive(Deserialize)]
-    struct Version {
-        version: u32,
-    }
-    let version: Version = serde_json::from_slice(head).map_err(|_| NO)?;
-    if version.version != FILE_VERSION {
+    let (seal, sealed) = line(&bytes, SEAL_MAX).ok_or(NO)?;
+    let seal: Seal = serde_json::from_slice(seal).map_err(|_| NO)?;
+    if seal.version != FILE_VERSION {
         return Err(Reason::UnknownVersion);
     }
-    let head: Head = serde_json::from_slice(head).map_err(|_| NO)?;
-    let state = match (head.sha256, head.unknown) {
-        (Some(digest), None) if digest == sha256(state) => {
-            State::decode(state).map(|state| (head.at, state)).map_err(|e| e.reason)
-        }
-        (None, Some(why)) if state.is_empty() => Err(Reason::named(&why).unwrap_or(NO)),
-        _ => Err(NO),
+    if seal.sha256 != sha256(sealed) {
+        return Err(NO);
+    }
+    let (head, state) = line(sealed, HEAD_MAX).ok_or(NO)?;
+    let mut head: Head = serde_json::from_slice(head).map_err(|_| NO)?;
+    let state = match head.unknown {
+        None => State::decode(state).map(|state| (head.at, state)).map_err(|e| e.reason),
+        Some(why) if state.is_empty() => Err(Reason::named(&why).unwrap_or(NO)),
+        Some(_) => Err(NO),
     };
-    let sizes = [head.about.first, head.about.size];
+    let about = &mut head.about;
+    about.title = crate::title::clean(about.title.as_bytes());
+    let steps = about.steps.iter().filter_map(|step| match step.what {
+        What::Size(cols, rows) => Some((cols, rows)),
+        What::Below | What::Reset => None,
+    });
+    let mut sizes = steps.chain([about.first, about.size]);
     let sound = head.key == key
-        && head.about.steps.len() <= STEPS_MAX
-        && head.about.steps.is_sorted_by_key(|s| s.at)
-        && sizes.iter().all(|s| s.0 > 0 && s.1 > 0);
+        && about.steps.len() <= STEPS_MAX
+        && about.steps.is_sorted_by_key(|s| s.at)
+        && sizes.all(|s| s.0 > 0 && s.1 > 0 && usize::from(s.0) * usize::from(s.1) <= CELLS_MAX);
     if !sound {
         return Err(NO);
     }

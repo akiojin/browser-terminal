@@ -18,6 +18,11 @@ type Events = tokio::sync::mpsc::UnboundedSender<Command>;
 /// How long a save waits for the states of its tabs, all together.
 const SAVE_WAITS: Duration = Duration::from_secs(1);
 
+/// So much is looked at for a sequence that is open where nothing is known.
+pub(super) const RECENT: usize = 64 * 1024;
+/// How long a page waits for what the tab's holder still has.
+const BEHIND_WAITS: Duration = Duration::from_secs(20);
+
 /// The terminal at one place of the tab's stream.
 #[derive(Clone, Debug)]
 pub struct Now {
@@ -289,6 +294,10 @@ pub(super) struct Terminal {
     recorded: Option<Key>,
     /// See [`Terminal::watch`].
     known: Option<Tell>,
+    /// Output up to here (`raw`) is still to come from its holder, but a page
+    /// of an earlier host may have had it, and answered what it asks. Pages
+    /// wait until it is history: what is in that is not answered again.
+    pub(super) behind: Option<u64>,
 }
 /// No two questions of this process have the same number.
 fn number() -> u64 {
@@ -309,6 +318,7 @@ impl Terminal {
             changed: Arc::new(AtomicBool::new(true)),
             recorded: None,
             known: None,
+            behind: None,
         }
     }
 
@@ -323,11 +333,13 @@ impl Terminal {
     }
 
     /// Of a tab that an earlier host had: what it recorded at the end of the
-    /// history, `end`. `tail`: the history from a place on.
+    /// history, `end`. `recent`: the last of that ([`RECENT`]); `tail`: the
+    /// history from a place on.
     pub(super) fn resumed(
         found: Result<file::Terminal, Reason>,
         size: (u16, u16),
         end: u64,
+        recent: &[u8],
         tail: impl FnOnce(u64) -> Option<Vec<u8>>,
     ) -> Self {
         let (state, about) = match found {
@@ -349,7 +361,12 @@ impl Terminal {
         });
         let why = known.as_ref().err().copied();
         let (cols, rows) = about.size;
-        let reader = known.unwrap_or_else(|why| Reader::new(Follower::unknown(cols, rows, end, why)));
+        let reader = known.unwrap_or_else(|why| {
+            let mut reader = Reader::new(Follower::unknown_after(cols, rows, recent, end, why));
+            let open = reader.since_safe().min(recent.len());
+            reader.last = recent[recent.len() - open..].to_vec();
+            reader
+        });
         Self::new(reader, about, why, true)
     }
 
@@ -439,6 +456,7 @@ impl Terminal {
         }
         self.hold = Hold::none();
         self.reset = None;
+        self.behind = None;
     }
     /// Nobody is left to show that a reset was done.
     fn settle_reset(&mut self) {
@@ -469,10 +487,13 @@ impl Terminal {
     /// Whether `message` waits until the page has the state.
     pub(super) fn keeps(&mut self, client: u64, message: &Outbound) -> bool {
         let page = self.pages.iter_mut().find(|p| p.client == client);
-        let Some(Showing::Waits { after, .. }) = page.map(|p| &mut p.step) else {
+        let Some(Showing::Waits { after, attaches, .. }) = page.map(|p| &mut p.step) else {
             return false;
         };
-        after.push(message.clone());
+        // (It is asked for later still, and the history has this then.)
+        if self.behind.is_none() || !*attaches || !is_output(message) {
+            after.push(message.clone());
+        }
         true
     }
 }
@@ -796,8 +817,67 @@ impl Core {
             before: Vec::new(),
             after: Vec::new(),
         };
-        self.ask_state(&id, vec![client]);
+        if terminal.behind.is_none() {
+            self.ask_state(&id, vec![client]);
+            return true;
+        }
+        let events = self.events.clone();
+        let too_long = move || {
+            std::thread::sleep(BEHIND_WAITS);
+            let _ = events.send(Command::TerminalBehind { session: id });
+        };
+        let waits = std::thread::Builder::new().name("terminal-behind".into());
+        if waits.spawn(too_long).is_err() {
+            let id = self.sessions[index].id.clone();
+            self.ask_state(&id, vec![client]);
+        }
         true
+    }
+
+    /// The output has come up to `raw`.
+    pub(super) fn terminal_comes_to(&mut self, id: &str, raw: u64) {
+        let Some(terminal) = self.session_mut(id).and_then(|s| s.terminal.as_mut()) else {
+            return;
+        };
+        if terminal.behind.take_if(|to| *to <= raw).is_none() {
+            return;
+        }
+        let clients = self.show_state(id, |p| matches!(p.step, Showing::Waits { .. }));
+        if !clients.is_empty() {
+            self.ask_state(id, clients);
+        }
+    }
+
+    /// The program has ended: nobody waits for its terminal any more. They
+    /// are shown the history.
+    pub(super) fn terminal_ends(&mut self, index: usize) {
+        let session = &mut self.sessions[index];
+        let Some(terminal) = &mut session.terminal else {
+            return;
+        };
+        let mut left = Vec::new();
+        for page in &mut terminal.pages {
+            if matches!(page.step, Showing::Waits { .. }) {
+                left.push((page.client, std::mem::replace(&mut page.step, Showing::It)));
+            }
+        }
+        for (client, step) in left {
+            let Showing::Waits { attaches, before, after, .. } = step else {
+                continue;
+            };
+            let clients = &self.sessions[index].clients;
+            let Some((_, tx)) = clients.iter().find(|(c, _)| *c == client).cloned() else {
+                continue;
+            };
+            if attaches {
+                self.greet(index, &tx, None);
+            }
+            for message in before.into_iter().chain(after) {
+                if !attaches || !is_output(&message) {
+                    let _ = tx.send(message);
+                }
+            }
+        }
     }
 
     fn ask_state(&mut self, id: &str, clients: Vec<u64>) {
@@ -878,6 +958,7 @@ impl Core {
             let lost = matches!(p.step, Showing::Asked { .. }) || p.barred.is_some();
             p.client == client && lost && !matches!(p.step, Showing::Waits { .. })
         };
+        // (While it is behind, all of them wait.)
         let clients = self.show_state(id, asked);
         if !clients.is_empty() {
             self.ask_state(id, clients);
@@ -983,6 +1064,9 @@ impl Core {
     /// theirs is the same.
     pub(super) fn terminal_known(&mut self, id: &str) {
         let terminal = self.session_mut(id).and_then(|s| s.terminal.as_ref());
+        if terminal.is_some_and(|t| t.behind.is_some()) {
+            return; // (they are asked as soon as it is not)
+        }
         let held = terminal.is_some_and(|t| t.held().is_some());
         let clients = self.show_state(id, |p| held || p.barred.is_some());
         if !clients.is_empty() {

@@ -206,6 +206,16 @@ impl Follower {
         new
     }
 
+    /// The same after `recent`, the last of the output up to `end`: a sequence
+    /// that is open there is one for whoever goes on.
+    pub fn unknown_after(cols: u16, rows: u16, recent: &[u8], end: u64, why: Reason) -> Self {
+        let mut new = Self::unknown(cols, rows, end - recent.len() as u64, why);
+        new.feed(recent);
+        // (A reset in there says too little: the sizes since are not known.)
+        new.doubt_all(why);
+        new
+    }
+
     fn over(screen: Screen, at: u64) -> Self {
         Self {
             screen,

@@ -784,6 +784,8 @@ pub enum Command {
     TerminalNow { session: String, clients: Vec<u64>, turn: u64, now: Option<Box<follow::Now>> },
     /// It came too late for the save that wanted it.
     TerminalLate { session: String },
+    /// What its holder still has did not come in time.
+    TerminalBehind { session: String },
     /// The program made it known again.
     TerminalKnown { session: String },
     /// What the page has made of the state it was sent (BT-009 FR-52).
@@ -2452,11 +2454,12 @@ impl Core {
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
         // (A holder has done so already.)
-        let (mut lost, mut follows) = (0, None);
+        let (mut lost, mut follows, mut to) = (0, None, 0);
         let data = match kept {
             None => session.images.lift(&data),
             Some((end, loss, waiting)) => {
                 follows = Some(waiting);
+                to = end.raw;
                 let from = (session.scrollback.base() + session.scrollback.len()) as u64;
                 if let Some(kept) = &mut session.kept {
                     kept.place = Some((kept.starts_at(from), end));
@@ -2474,10 +2477,11 @@ impl Core {
             self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
             self.terminal_lost(id);
         }
-        let Some(session) = self.session_mut(id) else { return };
         if data.is_empty() {
+            self.terminal_comes_to(id, to);
             return; // (all of it is an image that has not ended yet)
         }
+        let Some(session) = self.session_mut(id) else { return };
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
             if cwd != session.cwd {
@@ -2514,6 +2518,7 @@ impl Core {
         if news {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
+        self.terminal_comes_to(id, to);
         self.schedule_persist();
     }
 
@@ -2551,6 +2556,7 @@ impl Core {
         }
         self.guard.process_exited();
         self.release(kept);
+        self.terminal_ends(index);
         let session = &mut self.sessions[index];
         session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
@@ -3656,6 +3662,7 @@ impl Core {
                     self.schedule_persist();
                 }
             }
+            Command::TerminalBehind { session } => self.terminal_comes_to(&session, u64::MAX),
             Command::TerminalKnown { session } => self.terminal_known(&session),
             Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
             Command::TerminalReset { session, client, key } => self.terminal_reset(&session, client, key),

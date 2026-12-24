@@ -474,7 +474,12 @@ impl Run {
         old.backend.holders.lock().unwrap().retain(|h| h.stays(&id));
         assert_eq!(old.backend.holders.lock().unwrap().len(), 1);
         self.spawn = 0;
-        self.rig = after(&self.p, old, here);
+        self.rig = begins(&self.p, old, here);
+        // (Pages that come before the rest of the output.)
+        for _ in 0..self.rng.n(3) {
+            self.attaches();
+        }
+        comes(&mut self.rig, 0);
         let (of, vis, at, known) = self.saved.clone().unwrap();
         self.truth = Term::new(of);
         self.vis = vis;

@@ -1,6 +1,6 @@
 // The terminal's state beside a kept PTY, and the pages it is shown to
 // (BT-003 FR-86/87, BT-009 FR-51/52).
-use super::kept_tests::{after, here, holder, save, served, started, writes};
+use super::kept_tests::{after, begins, comes, here, holder, save, served, started, writes};
 use super::*;
 use crate::pty::Retained as _;
 use crate::supervisor::output::{Keep, Output, LIMITS};
@@ -1051,4 +1051,86 @@ fn a_program_that_resets_during_a_reset_is_asked_about() {
     assert_eq!(held(&mut rig, &id), None);
     assert!(page.types(&mut rig, &id));
     assert_eq!(page.screen(), "new");
+}
+
+/// The audit of #403 by another one, 1: what an earlier page may have answered
+/// is history when the next one sees it.
+#[test]
+fn what_was_answered_before_the_host_was_lost_is_not_asked_again() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    // (This was never saved.)
+    writes(&mut rig, 0, b"\x1b[6nasked");
+    for _ in 0..50 {
+        writes(&mut rig, 0, b"\x1b[2;2Hmore ");
+    }
+    let mut rig = begins(&p, rig, here);
+    let mut page = Page::attaches(&mut rig, &id);
+    std::thread::sleep(Duration::from_millis(50));
+    rig.pump();
+    assert!(page.client.as_mut().unwrap().drain().is_empty(), "it waits");
+    // The rest comes, and more than that.
+    comes(&mut rig, 0);
+    writes(&mut rig, 0, b"\x1b[c");
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    let state = page.all.iter().position(|m| m["type"] == "terminal_state").unwrap();
+    let said = |of: &[Json]| of.iter().filter_map(Json::as_str).collect::<String>();
+    let (history, news) = (said(&page.all[..state]), said(&page.all[state..]));
+    assert!(history.contains("\x1b[6nasked") && !news.contains("\x1b[6n"), "{news:?}");
+    assert_eq!(news, "\x1b[c");
+    assert!(page.types(&mut rig, &id));
+}
+
+/// Its holder has nothing more to say, or the program has ended: nobody waits
+/// for ever.
+#[test]
+fn a_page_that_waits_for_the_rest_is_shown_the_tab_in_any_case() {
+    for ends in [false, true] {
+        let p = Persisted::new();
+        let (mut rig, id) = at_work(&p);
+        save(&mut rig, &p);
+        writes(&mut rig, 0, b"rest");
+        let mut rig = begins(&p, rig, here);
+        let mut page = Page::attaches(&mut rig, &id);
+        if ends {
+            rig.emit(0, PtyEvent::Exited);
+            let sent = page.client.as_mut().unwrap().drain();
+            let hello = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains(r#""type":"session""#));
+            assert!(sent.iter().any(hello), "{sent:?}");
+            continue;
+        }
+        let session = id.clone();
+        rig.core.handle(Command::TerminalBehind { session });
+        page.is_asked(&mut rig, &id);
+        page.answers(&mut rig, &id);
+        comes(&mut rig, 0);
+        page.reads(&mut rig, &id);
+        assert!(page.printed.ends_with(b"filerest"));
+        assert!(page.types(&mut rig, &id));
+    }
+}
+
+/// The fifth audit, 1: another host takes the tab over inside a sequence, and
+/// knows nothing of the terminal. A reset is not possible before its rest.
+#[test]
+fn a_reset_waits_for_the_rest_of_a_sequence_from_before_the_host() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    writes(&mut rig, 0, b"\x1b[?10");
+    save(&mut rig, &p);
+    for file in states(&rig, 0) {
+        std::fs::remove_file(file).unwrap();
+    }
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    page.resets(&mut rig, &id, None);
+    assert_eq!(held(&mut rig, &id), Some("restart-needed"));
+    writes(&mut rig, 0, b"49hrest");
+    page.resets(&mut rig, &id, None);
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    assert_eq!(page.screen().trim(), "");
 }

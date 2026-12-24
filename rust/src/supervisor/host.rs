@@ -573,6 +573,9 @@ impl Retained for Seat {
         }
         self.host.controller()?.origin(&self.id, self.birth)
     }
+    fn reaches(&self) -> io::Result<u64> {
+        self.host.controller()?.reaches(&self.id)
+    }
     fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         self.host.controller()?.witness(&self.id, raw, out)
     }
