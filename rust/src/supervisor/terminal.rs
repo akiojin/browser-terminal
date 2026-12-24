@@ -209,10 +209,12 @@ impl Follower {
     /// The same after `recent`, the last of the output up to `end`: a sequence
     /// that is open there is one for whoever goes on.
     pub fn unknown_after(cols: u16, rows: u16, recent: &[u8], end: u64, why: Reason) -> Self {
-        let mut new = Self::unknown(cols, rows, end - recent.len() as u64, why);
+        // (Only its sequences count: the smallest screen costs least. A reset
+        // in there says too little, as the sizes since are not known.)
+        let mut new = Self::unknown(2, 1, end - recent.len() as u64, why);
         new.feed(recent);
-        // (A reset in there says too little: the sizes since are not known.)
-        new.doubt_all(why);
+        let screen = Self::unknown(cols, rows, end, why);
+        (new.screen, new.away, new.credit) = (screen.screen, screen.away, screen.credit);
         new
     }
 

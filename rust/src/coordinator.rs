@@ -2749,6 +2749,7 @@ impl Core {
         self.persist_now();
         // A tab left open on a destroyed session would sit silent forever;
         // closing lets the client's recovery path take over.
+        session.terminal = None; // (nobody waits for it any more)
         session.broadcast(&Outbound::Close);
         if let Some(pty) = session.pty.take() {
             pty.kill();
@@ -2855,6 +2856,7 @@ impl Core {
         };
         // The page is told why its socket closes, so it moves to another
         // tab instead of trying to get this session back.
+        session.terminal = None; // (also one that waits for it)
         session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
         session.broadcast(&Outbound::Close);
         if by == ClosedBy::Exit {

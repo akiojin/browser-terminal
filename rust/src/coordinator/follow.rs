@@ -821,15 +821,14 @@ impl Core {
             self.ask_state(&id, vec![client]);
             return true;
         }
-        let events = self.events.clone();
+        let (events, session) = (self.events.clone(), id.clone());
         let too_long = move || {
             std::thread::sleep(BEHIND_WAITS);
-            let _ = events.send(Command::TerminalBehind { session: id });
+            let _ = events.send(Command::TerminalBehind { session });
         };
         let waits = std::thread::Builder::new().name("terminal-behind".into());
         if waits.spawn(too_long).is_err() {
-            let id = self.sessions[index].id.clone();
-            self.ask_state(&id, vec![client]);
+            let _ = self.events.send(Command::TerminalBehind { session: id });
         }
         true
     }
@@ -1149,6 +1148,9 @@ impl Core {
         };
         if session.takes_input_of(client) || session.restarting || !session.alive {
             return; // (nothing is held)
+        }
+        if session.terminal.as_ref().is_some_and(|t| t.behind.is_some()) {
+            return; // (no page shows anything yet)
         }
         if !self.allow_input(session, key.as_deref(), "ws") {
             let _ = tx.send(Outbound::Text(

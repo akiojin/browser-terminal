@@ -1134,3 +1134,93 @@ fn a_reset_waits_for_the_rest_of_a_sequence_from_before_the_host() {
     assert!(page.types(&mut rig, &id));
     assert_eq!(page.screen().trim(), "");
 }
+
+/// The seventh audit: pages leave, lose their connection and come while the
+/// rest of the output is on its way, in pieces; one even asks for a reset.
+#[test]
+fn pages_come_and_go_while_the_rest_is_on_its_way() {
+    let piece = |rig: &mut Rig| {
+        let next = holder(rig, 0).output.lock().unwrap().next(17_000);
+        let crate::supervisor::output::Next::Chunk(chunk) = next else {
+            panic!("no piece")
+        };
+        rig.emit(0, PtyEvent::Kept(Box::new(chunk)));
+    };
+    for (unknown, loss) in [(false, false), (false, true), (true, false), (true, true)] {
+        let p = Persisted::new();
+        let (mut rig, id) = at_work(&p);
+        save(&mut rig, &p);
+        for file in states(&rig, 0).into_iter().filter(|_| unknown) {
+            std::fs::remove_file(file).unwrap();
+        }
+        for i in 0..100 {
+            let line = format!("word{i:03} {}\r\n\x1b[6n", "x".repeat(400));
+            writes(&mut rig, 0, line.as_bytes());
+        }
+        writes(&mut rig, 0, b"\x1bcEND");
+        let mut rig = begins(&p, rig, here);
+        let mut first = Page::attaches(&mut rig, &id);
+        let gone = Page::attaches(&mut rig, &id);
+        piece(&mut rig);
+        let (session, client) = (id.clone(), gone.number());
+        rig.core.handle(Command::Detach { session, client });
+        let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+        for viewing in [false, true] {
+            let (session, client) = (id.clone(), first.number());
+            rig.core.handle(Command::Viewing { session, client, viewing });
+            let (session, client) = (id.clone(), first.number());
+            rig.core.handle(Command::TerminalReset { session, client, key: None });
+            if viewing && loss {
+                rig.core.terminal_lost(&id);
+            }
+        }
+        piece(&mut rig);
+        drop(stuck);
+        let mut second = Page::attaches(&mut rig, &id);
+        std::thread::sleep(Duration::from_millis(20));
+        rig.pump();
+        for page in [&mut first, &mut second] {
+            assert!(page.client.as_mut().unwrap().drain().is_empty());
+        }
+        comes(&mut rig, 0);
+        writes(&mut rig, 0, b"\x1b[c");
+        for page in [&mut first, &mut second] {
+            page.is_asked(&mut rig, &id);
+            let state = page.all.iter().position(|m| m["type"] == "terminal_state").unwrap();
+            let said = |of: &[Json]| of.iter().filter_map(Json::as_str).collect::<String>();
+            assert!(!said(&page.all[state..]).contains("\x1b[6n"));
+            let all = said(&page.all);
+            assert_eq!(all.matches("\x1b[c").count(), 1);
+            for i in 0..100 {
+                assert_eq!(all.matches(&format!("word{i:03}")).count(), 1);
+            }
+            page.answers(&mut rig, &id);
+            assert!(page.types(&mut rig, &id));
+            assert_eq!(page.screen(), "END");
+        }
+    }
+}
+
+/// The tab is closed, or its shell started again, before the rest has come.
+#[test]
+fn a_page_that_waits_hears_what_becomes_of_the_tab() {
+    let waits = || {
+        let p = Persisted::new();
+        let (mut rig, id) = at_work(&p);
+        save(&mut rig, &p);
+        writes(&mut rig, 0, b"rest");
+        let mut rig = begins(&p, rig, here);
+        let page = Page::attaches(&mut rig, &id);
+        (p, rig, id, page)
+    };
+    let (_p, mut rig, _, mut page) = waits();
+    rig.core.close_tab(0, ClosedBy::Tab);
+    let sent = page.client.as_mut().unwrap().drain();
+    assert!(matches!(&sent[..], [Outbound::Text(t), Outbound::Close] if t.contains("closed")), "{sent:?}");
+
+    let (_p, mut rig, id, mut page) = waits();
+    rig.core.session_mut(&id).unwrap().follow_program();
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+}
