@@ -1,4 +1,4 @@
-use super::{require, Endpoint};
+use super::{require, Endpoint, HOLDER_WAITS, HOST_WAITS};
 use std::os::{
     fd::AsRawFd,
     unix::{
@@ -6,8 +6,8 @@ use std::os::{
         net::{UnixListener, UnixStream},
     },
 };
+use std::path::PathBuf;
 use std::{fs, io};
-use std::{path::PathBuf, time::Duration};
 
 pub type Link = UnixStream;
 
@@ -40,9 +40,9 @@ fn peer(link: &Link) -> io::Result<u32> {
 pub fn connect(endpoint: Endpoint, pid: u32) -> io::Result<Link> {
     let link = UnixStream::connect(folder(endpoint).join("socket"))?;
     require(peer(&link)? == pid, "unexpected holder")?;
-    if matches!(endpoint, Endpoint::Seat(_)) {
-        link.set_read_timeout(Some(Duration::from_secs(10)))?;
-        link.set_write_timeout(Some(Duration::from_secs(10)))?;
+    if endpoint.limited() {
+        link.set_read_timeout(Some(HOST_WAITS))?;
+        link.set_write_timeout(Some(HOST_WAITS))?;
     }
     Ok(link)
 }
@@ -58,10 +58,8 @@ pub fn serve(
         let mut link = link?;
         // A candidate can exit immediately after connecting. A closed
         // peer must not end the listener or its retained PTY.
-        if link.set_read_timeout(Some(Duration::from_secs(3))).is_err()
-            || link
-                .set_write_timeout(Some(Duration::from_secs(3)))
-                .is_err()
+        if link.set_read_timeout(Some(HOLDER_WAITS)).is_err()
+            || link.set_write_timeout(Some(HOLDER_WAITS)).is_err()
         {
             continue;
         }
