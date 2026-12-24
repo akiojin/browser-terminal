@@ -11,6 +11,16 @@
 //! Right under it is the item that applies an offered update at once,
 //! without the notice (Issue #129) — always there, to be picked only
 //! while an update is offered.
+//!
+//! One submenu stands apart (BT-005 FR-23; Issue #222): what is there for
+//! developers. It is made once, with a fixed set of items of its own
+//! ([`DEVELOPER`]), and is in the menu — right under "Developer mode" —
+//! while that is on. While it is off the submenu is not in the menu at
+//! all. The items above are the same, in the same order, either way.
+//! Its first items are to be read, not picked: what the product measures
+//! about itself (FR-25; Issue #223).
+
+use crate::diagnostics::Diagnostics;
 
 /// The items, by what they do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -24,7 +34,34 @@ pub enum ItemId {
     Autostart,
     Channel,
     Quit,
+    /// In the submenu for developers: what is measured (FR-25).
+    Uptime,
+    Sessions,
+    Store,
+    Memory,
+    Clients,
+    /// In the submenu for developers: the log, and the folder it is in.
+    OpenLog,
+    OpenLogFolder,
+    /// The same: write the diagnostics file (FR-26).
+    ExportDiagnostics,
 }
+
+/// The items of the submenu for developers, top to bottom.
+pub const DEVELOPER: &[ItemId] = &[
+    ItemId::Uptime,
+    ItemId::Sessions,
+    ItemId::Store,
+    ItemId::Memory,
+    ItemId::Clients,
+    ItemId::OpenLog,
+    ItemId::OpenLogFolder,
+    ItemId::ExportDiagnostics,
+];
+
+/// The submenu's own id and title.
+pub const DEVELOPER_ID: &str = "developer";
+pub const DEVELOPER_TITLE: &str = "Developer";
 
 /// The five groups, top to bottom, with a separator between two groups
 /// (Issue #34): the update first — it is what the icon's badge points at
@@ -38,6 +75,7 @@ pub const GROUPS: [&[ItemId]; 5] = [
 ];
 
 impl ItemId {
+    /// The items of the menu itself. (Those of the submenu: [`DEVELOPER`].)
     pub const ALL: [ItemId; 9] = [
         ItemId::Update,
         ItemId::UpdateNow,
@@ -62,11 +100,25 @@ impl ItemId {
             ItemId::Autostart => "autostart",
             ItemId::Channel => "channel",
             ItemId::Quit => "quit",
+            ItemId::Uptime => "uptime",
+            ItemId::Sessions => "sessions",
+            ItemId::Store => "store",
+            ItemId::Memory => "memory",
+            ItemId::Clients => "clients",
+            ItemId::OpenLog => "open-log",
+            ItemId::OpenLogFolder => "open-log-folder",
+            ItemId::ExportDiagnostics => "export-diagnostics",
         }
     }
 
     pub fn from_name(name: &str) -> Option<ItemId> {
-        ItemId::ALL.into_iter().find(|id| id.name() == name)
+        ItemId::ALL.into_iter().chain(DEVELOPER.iter().copied()).find(|id| id.name() == name)
+    }
+
+    /// Whether the item is in the submenu for developers: a pick of it
+    /// counts only while Developer mode is on.
+    pub fn for_developers(self) -> bool {
+        DEVELOPER.contains(&self)
     }
 
     /// Whether the item carries a check mark (the two settings).
@@ -122,6 +174,9 @@ pub struct State {
     /// channel when it is a release candidate (`0.5.1-rc.1`).
     pub version: String,
     pub update: Update,
+    /// What was measured last. `None`: nothing was, and in particular
+    /// while Developer mode is off.
+    pub diagnostics: Option<Diagnostics>,
 }
 
 /// Who asked the channel.
@@ -253,10 +308,51 @@ pub fn items(state: &State) -> Vec<Item> {
                 ItemId::Autostart => ("Start at login".to_string(), state.autostart_available, Some(state.autostart)),
                 ItemId::Channel => ("Developer mode".to_string(), state.has_config, Some(state.rc)),
                 ItemId::Quit => ("Quit".to_string(), true, None),
+                _ => unreachable!("not in the menu itself"),
             };
             Item { id, title, enabled, checked }
         })
         .collect()
+}
+
+/// The submenu for developers: every item of it, always, in its order.
+/// Whether it is in the menu is [`shows_developer`]'s to say.
+pub fn developer_items(state: &State) -> Vec<Item> {
+    let unknown = Diagnostics::default();
+    let measured = state.diagnostics.as_ref().unwrap_or(&unknown);
+    DEVELOPER
+        .iter()
+        .map(|&id| {
+            let (title, enabled, checked) = match id {
+                ItemId::Uptime => (format!("Uptime: {}", measured.uptime_text()), false, None),
+                ItemId::Sessions => (format!("Sessions: {}", measured.sessions_text()), false, None),
+                ItemId::Store => (format!("Store: {}", measured.store_text()), false, None),
+                ItemId::Memory => (format!("Memory: {}", measured.memory_text()), false, None),
+                ItemId::Clients => (format!("Connected clients: {}", measured.clients_text()), false, None),
+                ItemId::OpenLog => ("Open log".to_string(), true, None),
+                ItemId::OpenLogFolder => ("Open log folder".to_string(), true, None),
+                ItemId::ExportDiagnostics => ("Export diagnostics".to_string(), true, None),
+                _ => unreachable!("not in the submenu"),
+            };
+            Item { id, title, enabled, checked }
+        })
+        .collect()
+}
+
+/// Whether the submenu for developers is in the menu.
+pub fn shows_developer(state: &State) -> bool {
+    state.rc
+}
+
+/// The ids of what is in the menu, top to bottom: every item, and the
+/// submenu for developers under "Developer mode" while it is there.
+pub fn order(state: &State) -> Vec<String> {
+    let mut ids: Vec<String> = ItemId::ALL.iter().map(|id| id.name().to_string()).collect();
+    if shows_developer(state) {
+        let above = ItemId::ALL.iter().position(|id| *id == ItemId::Channel).expect("it is an item");
+        ids.insert(above + 1, DEVELOPER_ID.to_string());
+    }
+    ids
 }
 
 /// The icon carries the update badge (FR-7): a newer version is offered.
@@ -283,6 +379,7 @@ mod tests {
             rc: false,
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            diagnostics: None,
         }
     }
 
@@ -304,6 +401,54 @@ mod tests {
             assert_eq!(ItemId::from_name(id.name()), Some(id));
         }
         assert_eq!(ItemId::from_name("status"), None);
+    }
+
+    /// FR-23 (Issue #222): what is there for developers is a submenu of
+    /// its own, there while Developer mode is on, and none of its items is
+    /// one of the menu's.
+    #[test]
+    fn the_submenu_for_developers_is_there_only_in_developer_mode() {
+        let mut state = state();
+        assert!(!shows_developer(&state));
+        let without = items(&state);
+        state.rc = true;
+        assert!(shows_developer(&state));
+        // The menu itself: only the check mark differs.
+        let changed = changes(&without, &items(&state));
+        assert_eq!(changed.iter().map(|item| item.id).collect::<Vec<_>>(), [ItemId::Channel]);
+        assert_eq!(developer_items(&state).iter().map(|item| item.id).collect::<Vec<_>>(), DEVELOPER);
+        for &id in DEVELOPER {
+            assert!(id.for_developers() && !ItemId::ALL.contains(&id));
+            assert_eq!(ItemId::from_name(id.name()), Some(id));
+        }
+        assert!(ItemId::ALL.iter().all(|id| !id.for_developers()));
+    }
+
+    /// FR-25 (Issue #223): what is measured is on top of the submenu, to be
+    /// read and not picked, and a new value changes a title and no more.
+    #[test]
+    fn what_is_measured_is_on_top_of_the_submenu() {
+        use crate::diagnostics::{Memory, Serving, Sessions, StoreSize};
+        let mut state = state();
+        state.rc = true;
+        let said = |state: &State| developer_items(state).into_iter().take(5).map(|item| item.title).collect::<Vec<_>>();
+        assert_eq!(said(&state), ["Uptime: unknown", "Sessions: unknown", "Store: unknown", "Memory: unknown", "Connected clients: unknown"]);
+        let before = developer_items(&state);
+        assert!(before.iter().take(5).all(|item| !item.enabled && item.checked.is_none()));
+        assert!(before.iter().skip(5).all(|item| item.enabled));
+        let memory = Memory { resident: 50 << 20, private: None };
+        state.diagnostics = Some(Diagnostics {
+            uptime: Some(std::time::Duration::from_secs(11520)),
+            memory: Some(memory),
+            serving: Serving::Now { sessions: Some(Sessions { open: 5, running: 4 }), clients: 2, store: StoreSize::Bytes(3 << 20) },
+        });
+        let now = said(&state);
+        assert_eq!(now[..3], ["Uptime: 3 h 12 min", "Sessions: 5 open (4 running)", "Store: 3.0 MiB"]);
+        assert!(now[3].starts_with("Memory: 50.0 MiB "), "{}", now[3]);
+        assert_eq!(now[4], "Connected clients: 2");
+        assert_eq!(changes(&before, &developer_items(&state)).len(), 5);
+        // The menu itself has nothing of it.
+        assert!(items(&state).iter().all(|item| !item.title.contains("MiB")));
     }
 
     /// FR-6, AC-1: whatever the state, the same items in the same order.
@@ -329,6 +474,7 @@ mod tests {
                     rc: bits & 16 != 0,
                     version: "0.5.1".into(),
                     update: update.clone(),
+                    diagnostics: None,
                 };
                 let menu = items(&state);
                 // The version that runs is in the update item, always.

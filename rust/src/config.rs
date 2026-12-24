@@ -82,6 +82,15 @@ fn parse_profiles(value: Option<&toml::Value>) -> Vec<ProfileConfig> {
     profiles
 }
 
+impl Config {
+    /// "Developer mode" of the tray: the release-candidate channel is on
+    /// (BT-005 FR-23). Everything that is there for developers only asks
+    /// this and nothing else.
+    pub fn developer_mode(&self) -> bool {
+        self.update_channel.as_deref() == Some("rc")
+    }
+}
+
 #[derive(Debug)]
 pub struct Loaded {
     pub cfg: Config,
@@ -163,6 +172,19 @@ pub fn parse_config(text: &str) -> Result<Config, String> {
         return Err("config has an empty token".to_string());
     }
     Ok(cfg)
+}
+
+/// The keys of a config. (`idle_timeout_minutes` is the Node server's: it
+/// is written into every new config and read by nobody.)
+const KEYS: &[&str] = &[
+    "port", "token", "bind", "machine_label", "shell", "scrollback_bytes", "api_enabled", "persist_sessions", "audit_log",
+    "update_channel", "tray_enabled", "profiles", "idle_timeout_minutes",
+];
+
+/// How many keys in the text of a config are none of its keys. Only how
+/// many: nobody knows what they hold.
+pub fn unknown_keys(text: &str) -> usize {
+    text.parse::<toml::Table>().map_or(0, |raw| raw.keys().filter(|key| !KEYS.contains(&key.as_str())).count())
 }
 
 /// Two UUIDs without dashes, as the Node server generates it.
