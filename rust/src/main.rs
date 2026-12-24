@@ -1113,7 +1113,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let left = tokio::task::spawn_blocking(move || leaving.leave()).await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
         serving = Box::pin(std::future::pending());
         port_hold = None;
-        let left = left.map(drop).map_err(|e| format!("not everything that runs could be handed over: {e}"));
+        let left = left.map_err(|e| format!("not everything that runs could be handed over: {e}"));
         // The run on record, for an update.
         let (attempt, run_id) = match request {
             Handover::Update(request) => {

@@ -22,7 +22,7 @@ use super::stage::UPDATE_DIR;
 use super::{build, journal::write_atomically, local, spawn};
 use crate::config::{self, Config};
 use crate::coordinator::{Coordinator, HandoverStep};
-use crate::guard::FINAL_SAVE_FAILED;
+use crate::guard::{Ticket, Token, FINAL_SAVE_FAILED};
 
 pub const ROUTE: &str = "/restart";
 /// `--successor <id>`: this process takes over, by the order of that id.
@@ -68,15 +68,25 @@ fn quit_path(install: &Path) -> PathBuf {
     install.join(UPDATE_DIR).join("restart.quit.json")
 }
 
-/// Whether this host keeps its sessions apart from itself, and the next one
-/// can take them up. Where not, a restart would end every program in them,
-/// and is refused. (The tabs' own terminals of `supervisor::host` are not
-/// counted before a host can take up what another one left, BT-003 FR-86.)
+/// Whether this host keeps its sessions apart from itself, so that the next
+/// one goes on with them. Where not, a restart would end every program in
+/// them, and is refused.
 fn keeps_sessions() -> bool {
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    return crate::supervisor::holder::fixture_keeps();
-    #[cfg(not(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos"))))]
-    false
+    if crate::supervisor::holder::fixture_keeps() {
+        return true;
+    }
+    crate::supervisor::keeps()
+}
+
+/// The programs that would end all the same: their terminals are this
+/// process's own, or are being started. (The comparison's one seat is none
+/// of the tabs, and its tabs come back.)
+fn would_end(ticket: &Ticket) -> Vec<String> {
+    if !crate::supervisor::keeps() {
+        return Vec::new();
+    }
+    ticket.alive().filter(|s| !s.kept).map(|s| format!("{} ({})", s.name, s.id)).collect()
 }
 
 const NOT_KEPT: &str = "sessions are not kept apart from this server: a restart would end the programs in them. Nothing was changed";
@@ -103,10 +113,18 @@ pub async fn restart(host: Option<Arc<UpdateHost>>, coordinator: &Coordinator) -
         return refused("this server is not the confirmed version of its install any more");
     }
     *host.restart_failed.lock().unwrap() = None;
-    match coordinator.update_proceed(None).await {
+    let Some(ticket) = coordinator.update_ticket().await else {
+        return (503, json!({ "state": "failed", "error": "the server is stopping" }));
+    };
+    let ending = would_end(&ticket);
+    if !ending.is_empty() {
+        return refused(&format!("the programs in {} would end with it: they are not kept apart from this server. Nothing was changed", ending.join(", ")));
+    }
+    match coordinator.update_proceed(Token::parse(&ticket.token())).await {
         HandoverStep::Saved => {}
         HandoverStep::FinalSaveFailed => return (409, json!({ "state": "failed", "error": FINAL_SAVE_FAILED })),
-        HandoverStep::AlreadyUnderWay | HandoverStep::Reconfirm(_) => return refused("a session is being restarted, or an update is under way"),
+        HandoverStep::AlreadyUnderWay => return refused("a session is being restarted, or an update is under way"),
+        HandoverStep::Reconfirm(_) => return refused("the sessions changed just now. Nothing was changed; try again"),
     }
     if host.handover.send(Handover::Restart).await.is_err() {
         coordinator.update_resume().await;
