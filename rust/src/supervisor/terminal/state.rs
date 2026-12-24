@@ -296,11 +296,12 @@ impl State {
     /// What a page that was drawn again has to have in common with this
     /// ([`super::hold::Witness`]). Two differences are allowed (BT-009
     /// FR-51): whether the history's last row goes on in the first one (a
-    /// page that folded the history at another width need not agree; only
-    /// copied text shows it), and how far outside of the screen a cursor was
-    /// saved. That one can show: on a window that was made smaller, drawn
-    /// again, and made larger, a program that then restores the cursor finds
-    /// it at the old edge.
+    /// page that folded the history at another width need not agree; copied
+    /// text, the search and a link across the two show it), and how far
+    /// outside of the screen a cursor was saved. That one can show when the
+    /// window changes again: a program that restores the cursor on a larger
+    /// one finds it at the old edge, and the main screen under the alternate
+    /// one can be folded a row further up or down.
     pub(super) fn on_page(&self) -> Self {
         let mut s = self.within();
         s.joined = false;

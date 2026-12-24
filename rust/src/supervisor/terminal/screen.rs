@@ -387,6 +387,10 @@ impl Screen {
     fn moves_rows(&mut self, n: usize) {
         self.work += (self.cols + n.saturating_sub(256)) as u64;
     }
+    /// So many cells of a row are looked at: only a very wide window is work.
+    fn looks_at(&mut self, n: usize) {
+        self.work += n.saturating_sub(256) as u64;
+    }
     fn scroll_up(&mut self, top: usize, bottom: usize, n: usize) {
         if bottom == self.rows - 1 {
             self.grid.tail.clear();
@@ -487,12 +491,14 @@ impl Screen {
     }
     pub fn tab(&mut self) {
         self.doubt.cursor |= self.doubt.tabs;
+        self.looks_at(self.cols - self.cx);
         self.cx = (self.cx + 1..self.cols)
             .find(|&x| self.tab_at(x))
             .unwrap_or(self.cols - 1);
     }
     fn back_tab(&mut self) {
         self.doubt.cursor |= self.doubt.tabs;
+        self.looks_at(self.cx);
         self.cx = (1..self.cx).rev().find(|&x| self.tab_at(x)).unwrap_or(0);
     }
 
@@ -613,6 +619,9 @@ impl Screen {
     fn write_over(&mut self, text: char, w: usize) {
         let (x, y) = (self.cx, self.cy);
         let wrapped = self.above_wrapped(y);
+        if wrapped {
+            self.looks_at(self.cols - x);
+        }
         let row = &mut self.grid.rows[y];
         if !wrapped || row.blank_from(x) {
             row.same = 0;
@@ -722,6 +731,7 @@ impl Screen {
             return;
         }
         self.work += (x1 + 1).saturating_sub(x0) as u64;
+        self.looks_at(cols.saturating_sub(x0));
         let row = &self.grid.rows[y];
         if x0 > 0 && row.cells[x0].w == 0 {
             x0 -= 1;

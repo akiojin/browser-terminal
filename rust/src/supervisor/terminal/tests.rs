@@ -457,6 +457,30 @@ fn a_blank_screen_erased_again_is_cheap() {
     assert!(f.credit >= credit.min(WORK_SAVED - 1000));
 }
 
+/// Nor is a very wide window a way around it, where a row is only looked at.
+#[test]
+fn a_very_wide_row_is_work_to_look_at() {
+    let cols = u16::MAX;
+    let long = "x".repeat(cols.into()) + " ";
+    for costly in ["\r ", "\r\x1b[X", "\x1b[3g\r\t", "\x1b[3g\x1b[9;65535H\x1b[Z"] {
+        let mut f = Follower::new(cols, 4);
+        f.feed(long.as_bytes());
+        f.credit = WORK_SAVED / 64;
+        let mut n = 0;
+        while f.away.is_none() {
+            f.feed(costly.as_bytes());
+            n += 1;
+            assert!(n < 1000, "{costly:?}");
+        }
+    }
+    // At the widths there are it costs less than the output brings in.
+    let mut f = Follower::new(1000, 250);
+    f.feed(("x".repeat(1000) + " ").as_bytes());
+    f.credit = 1000;
+    f.feed("\r \x1b[3g\r\t".repeat(100).as_bytes());
+    assert!(f.state().is_ok());
+}
+
 /// The person's reset is followed at once, the program's when it can be.
 #[test]
 fn a_reset_by_the_person_needs_no_credit() {
@@ -470,11 +494,12 @@ fn a_reset_by_the_person_needs_no_credit() {
     f.feed(b"\x1bc");
     assert!(f.state().is_err());
     assert!(f.restart());
+    f.feed(b"\x1b[44m\x1b[2J\x1b[m\x1b[2J\x1b[H");
     f.feed(b"new");
     let mut new = Follower::new(200, 50);
     new.feed(b"new");
     let (at, state) = f.state().unwrap();
-    assert_eq!((at, &state), (5, &new.state().unwrap().1));
+    assert_eq!((at, &state), (24, &new.state().unwrap().1));
 
     let mut f = given_up();
     f.feed(b"\x1b[3");
@@ -871,11 +896,15 @@ fn speed_and_size() {
         "\x1b[99S",
         "\n",
         "\x1b[@",
+        "\r ",
+        "\r\x1b[X",
+        "\x1b[3g\r\t",
     ] {
-        for (cols, rows) in [(200, 50), (1000, 250), (2, 65535)] {
+        for (cols, rows) in [(200, 50), (1000, 250), (2, 65535), (65535, 4)] {
             let s = costly.repeat((1 << 20) / costly.len());
             let mut f = Follower::new(cols, rows);
-            f.feed(b"x");
+            // (The second row goes on from the first one, and is blank.)
+            f.feed(("x".repeat(cols.into()) + " ").as_bytes());
             let mut took = [0; 3].map(|_| {
                 let t = std::time::Instant::now();
                 f.feed(s.as_bytes());
