@@ -152,12 +152,15 @@ fn see(controller: &Controller, area: &Path, request: &Request) {
         if seat.confirmed() || target.holder.is_running() {
             continue;
         }
-        let evidence = match controller.over(&target, false) {
+        // (On record before it is cleared away: nobody could see it later.)
+        let evidence = match controller.is_over(&target) {
             Ok(Over::Said) => "its holder had ended it, and is gone",
             Ok(Over::Seen) => LOST,
             Err(_) => continue,
         };
-        let _ = shutdown::gone(area, target.birth, evidence);
+        if shutdown::gone(area, target.birth, evidence).is_ok() {
+            let _ = controller.over(&target, false);
+        }
     }
 }
 

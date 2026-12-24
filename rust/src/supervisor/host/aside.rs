@@ -97,8 +97,11 @@ pub struct Aside {
     /// Of the tabs in the store: the name, and the revision of the lock.
     tabs: BTreeMap<String, (String, Option<String>)>,
     up: Option<Up>,
-    /// What the final save has.
+    /// Those whose output does not come. The user knows.
+    given_up: BTreeSet<Uuid>,
+    /// What the final save has, and what became of it.
     covered: BTreeSet<Uuid>,
+    how: Save,
     /// Those that were lost, also when nothing is there any more to see it by.
     lost: Vec<Target>,
 }
@@ -123,7 +126,9 @@ impl Aside {
                 })
                 .collect(),
             up: None,
+            given_up: BTreeSet::new(),
             covered: BTreeSet::new(),
+            how: Save::Failed,
             lost: vec![],
         })
     }
@@ -170,8 +175,9 @@ impl Aside {
     }
 
     /// Until what each has now is here. Returned: those of which it does not
-    /// come, and why. (Of one whose holder is gone nothing more can come.)
-    fn take_over(&self, backend: &TakenUp, seats: &[Held]) -> io::Result<Vec<(Uuid, String)>> {
+    /// come. (Of one whose holder is gone nothing more can come.) `Err`: one
+    /// does not answer.
+    fn take_over(&self, backend: &TakenUp, seats: &[Held]) -> io::Result<BTreeSet<Uuid>> {
         struct Behind<'a> {
             target: &'a Target,
             at: Arc<AtomicU64>,
@@ -179,21 +185,28 @@ impl Aside {
             last: u64,
             moved: Instant,
         }
-        let not = |target: &Target, why| (target.birth, format!("terminal {}: {why}", target.seat));
-        let (mut missing, mut open) = (vec![], vec![]);
+        let mut missing = self.given_up.clone();
+        let mut open = vec![];
         for target in seats.iter().map(|s| &s.target) {
-            let Some(at) = backend.at.lock().unwrap().get(&target.seat).cloned() else {
+            let at = backend.at.lock().unwrap().get(&target.seat).cloned();
+            let Some(at) = at.filter(|_| !missing.contains(&target.birth)) else {
                 continue;
             };
-            match self.controller()?.reconnect(&target.seat) {
-                Ok(status) => open.push(Behind {
+            let status = self.controller()?.reconnect(&target.seat);
+            match status.map(|status| status.ready) {
+                Ok(Some(to)) => open.push(Behind {
                     target,
                     at,
-                    to: status.ready,
+                    to,
                     last: 0,
                     moved: Instant::now(),
                 }),
-                Err(e) if target.holder.is_running() => missing.push(not(target, e.to_string())),
+                // (An older holder: nobody can say when all of it is here.)
+                Ok(None) => drop(missing.insert(target.birth)),
+                Err(why) if target.holder.is_running() => {
+                    let seat = &target.seat;
+                    return Err(io::Error::other(format!("terminal {seat}: {why}")));
+                }
                 Err(_) => {}
             }
         }
@@ -208,13 +221,24 @@ impl Aside {
                 }
                 let still = seat.moved.elapsed() > STILL;
                 if still {
-                    missing.push(not(seat.target, "its output does not come".into()));
+                    missing.insert(seat.target.birth);
                 }
                 !still
             });
             thread::sleep(LOOK);
         }
         Ok(missing)
+    }
+
+    /// One that was lost since the look, and was cleared away with that.
+    fn see_lost(&mut self, seats: &[Held]) -> io::Result<()> {
+        for seat in seats.iter().filter(|s| !s.ended && !s.target.holder.is_running()) {
+            let over = self.controller()?.is_over(&seat.target);
+            if over.is_ok() && !self.lost.contains(&seat.target) {
+                self.lost.push(seat.target.clone());
+            }
+        }
+        Ok(())
     }
 
     fn take_up(&mut self) -> io::Result<()> {
@@ -293,20 +317,21 @@ impl Holders for Aside {
         }
         if self.up.is_none() {
             self.take_up()?;
+            self.see_lost(seats)?;
         }
         let Some(up) = &self.up else {
             return Ok(vec![]);
         };
-        if let Some((_, why)) = self.take_over(&up.backend, seats)?.pop() {
-            return Err(io::Error::other(why));
-        }
+        let missing = self.take_over(&up.backend, seats)?;
         match up.runtime.block_on(up.coordinator.save()) {
             Some(Save::Done) => {}
             _ => return Err(io::Error::other("the tabs and their output could not be saved")),
         }
         // (One that went meanwhile is seen at the next look.)
         let taken = up.backend.host.taken();
-        let not = |s: &&Held| s.target.holder.is_running() && !taken.contains(&s.target.birth);
+        let whole = |birth: &Uuid| taken.contains(birth) && !missing.contains(birth);
+        let not = |s: &&Held| s.target.holder.is_running() && !whole(&s.target.birth);
+        self.given_up = missing.clone();
         Ok(seats.iter().filter(not).cloned().collect())
     }
 
@@ -315,19 +340,18 @@ impl Holders for Aside {
             return (Save::NotKept, BTreeSet::new());
         }
         let Some(up) = self.up.take() else {
-            // (Of one that ended since there is nothing more to be had.)
-            let all = seats.iter().all(|s| self.covered.contains(&s.target.birth));
-            let how = if all { Save::Done } else { Save::Failed };
-            return (how, self.covered.clone());
+            // (Nothing more is to be had of any.)
+            return (self.how, self.covered.clone());
         };
         let mut covered = up.backend.host.taken();
         match self.take_over(&up.backend, seats) {
-            Ok(missing) => covered.retain(|birth| missing.iter().all(|(m, _)| m != birth)),
+            Ok(missing) => covered.retain(|birth| !missing.contains(birth)),
             Err(_) => covered.clear(),
         }
         up.runtime.block_on(up.coordinator.shutdown());
         up.runtime.shutdown_background();
         let how = up.backend.saved.lock().unwrap().unwrap_or(Save::Failed);
+        self.how = how;
         if how == Save::Done {
             self.covered = covered;
         }

@@ -34,6 +34,8 @@ struct Lab {
     seats: Vec<Held>,
     /// What becomes of any save after the first.
     late_save: Option<Save>,
+    /// Nothing more is to be had of those that ended after the final save.
+    nothing_late: bool,
     at_save: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
     /// What happens between the question and the second look.
     meanwhile: Option<Box<dyn FnOnce(&mut Vec<Held>)>>,
@@ -63,7 +65,7 @@ impl Lab {
         let area = std::env::temp_dir().join(format!("bt-rollback-{}", Uuid::new_v4()));
         fs::create_dir_all(&area).unwrap();
         let mut lab = Lab {
-            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, looks: 0, fails_at: 0, save: Save::Done, full: false, unsaved: vec![], lose: false, at_prepare: None, before: 0, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
+            area, holders: Processes::default(), seats: vec![], meanwhile: None, at_save: None, late_save: None, nothing_late: false, looks: 0, fails_at: 0, save: Save::Done, full: false, unsaved: vec![], lose: false, at_prepare: None, before: 0, obey: |_| true, calls: vec![], release_fails: false, spoil: false,
         };
         for i in 0..n {
             let seat = lab.seat(&format!("{i:08x}"));
@@ -169,7 +171,8 @@ impl Holders for Lab {
         }
         let first = !self.calls[..self.calls.len() - 1].iter().any(|c| c.starts_with("save"));
         let how = self.late_save.filter(|_| !first).unwrap_or(self.save);
-        (how, seats.iter().map(|s| s.target.birth).collect())
+        let none = self.nothing_late && !first;
+        (how, seats.iter().filter(|_| !none).map(|s| s.target.birth).collect())
     }
     fn release(&mut self, ended: &Target) -> io::Result<()> {
         self.calls.push(format!("release {}", ended.seat));
@@ -532,4 +535,25 @@ fn output_that_cannot_be_saved_is_lost_only_for_who_says_so() {
     assert!(lab.untouched());
     lab.lose = true;
     assert_eq!(lab.go(true), Ok(vec![Word::Is(Save::Done)]));
+}
+
+/// The holder went after the request without a word, and its last output with
+/// it: the save of the others is as good as it was.
+#[test]
+fn a_holder_that_goes_without_a_word_takes_only_its_own_output_with_it() {
+    let mut lab = Lab::new(2);
+    lab.nothing_late = true;
+    lab.obey = |t| t.seat == "00000001";
+    let holders = lab.holders.clone();
+    lab.at_save = Some(Box::new(move |seats| {
+        kill(&holders, &seats[0].target);
+        seats[0].ended = true;
+    }));
+    let area = lab.area.clone();
+    let ended = make_way(&area, Uuid::new_v4(), &mut lab, LONG, |_| true, |_| false).unwrap();
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].saved, Word::Is(Save::Done));
+    let lost = |seat: &Seat| matches!(seat, Seat::Gone(gone) if gone.evidence == shutdown::LOST);
+    let seats: Vec<_> = ended[0].seats.iter().map(|(t, seat)| (t.seat.as_str(), lost(seat))).collect();
+    assert_eq!(seats, [("00000000", true), ("00000001", false)]);
 }

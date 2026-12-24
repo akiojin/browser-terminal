@@ -194,9 +194,9 @@ pub struct Status {
     pub birth: String,
     pub bytes: u64,
     /// So far a host can have it now: what is still inside a control string
-    /// comes with its end.
+    /// comes with its end. `None`: a holder that does not say it.
     #[serde(default)]
-    pub ready: u64,
+    pub ready: Option<u64>,
     pub exited: bool,
 }
 
@@ -560,7 +560,7 @@ impl Seat {
             shell: self.shell,
             birth: birth.to_owned(),
             bytes: self.bytes.load(Ordering::Relaxed),
-            ready: self.kept.output.lock().unwrap().ready(),
+            ready: Some(self.kept.output.lock().unwrap().ready()),
             exited: self.exited,
         }
     }

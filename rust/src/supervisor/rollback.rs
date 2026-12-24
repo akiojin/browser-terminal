@@ -49,6 +49,7 @@ pub trait Holders {
     fn prepare(&mut self, seats: &[Held]) -> io::Result<Vec<Held>>;
     /// The final save of these seats, history and what the holders still
     /// have or have left behind, and the starts (`birth`) whose output is in it.
+    /// (One of which nothing more is to be had is no failure of the save.)
     fn save(&mut self, seats: &[Held]) -> (Save, BTreeSet<Uuid>);
     /// Take away what is left of a start that is confirmed to have ended:
     /// the seat's directory and the copy of the holder. Asked again, also for
@@ -201,8 +202,10 @@ impl Way<'_> {
         let mut ended = look(holders)?;
         ended.retain(|s| s.ended && open.contains(&s.target) && !s.target.holder.is_running());
         let late: Vec<_> = ended.iter().filter(|s| !self.saved.iter().any(|b| b.target == s.target)).cloned().collect();
+        let mut missing = vec![];
         if !late.is_empty() {
             let (how, of) = holders.save(&late);
+            missing = late.iter().map(|s| s.target.birth).filter(|birth| !of.contains(birth)).collect();
             if how == Save::Failed {
                 // (Not on record: the next attempt would take the first word for
                 // the last. It finds these seats as they are now.)
@@ -211,7 +214,7 @@ impl Way<'_> {
         }
         let mut result = Ok(());
         for seat in &ended {
-            let evidence = if seat.lost { shutdown::LOST } else { "on record in the directory of the seat" };
+            let evidence = if seat.lost || missing.contains(&seat.target.birth) { shutdown::LOST } else { "on record in the directory of the seat" };
             result = result.and(shutdown::gone(self.area, seat.target.birth, evidence));
         }
         result

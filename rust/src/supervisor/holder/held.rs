@@ -99,6 +99,14 @@ impl Controller<'_> {
         Ok(there)
     }
 
+    /// [`Controller::over`], and nothing is cleared away.
+    pub fn is_over(&self, target: &Target) -> io::Result<Over> {
+        match self.life(target)? {
+            Life::Over(over) => Ok(over),
+            _ => Err(io::Error::other("its holder answers")),
+        }
+    }
+
     fn life(&self, target: &Target) -> io::Result<Life> {
         let said = Ok(Life::Over(Over::Said));
         let dir = seat_dir(self.area, &target.seat)?;
