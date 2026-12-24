@@ -1798,4 +1798,53 @@ fn an_update_ends_a_kept_shell_that_is_only_starting() {
     assert!(answer.try_recv().is_err());
     rig.emit(0, PtyEvent::Exited);
     assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+    // (Nothing was typed into it.)
+    assert!(rig.core.handed_tabs()[0].keeps_back(Instant::now()).is_none());
+}
+
+/// The audit of #410: what was typed into it is not left behind. The update
+/// is not applied, and the shell that comes then gets it.
+#[test]
+fn an_update_does_not_leave_behind_what_was_typed_before_there_was_a_shell() {
+    let much = vec![b'x'; EARLY_INPUT + 1];
+    for (typed, came, passed, shell) in [
+        (&b"one"[..], false, true, true),
+        (&much[..], false, false, true),
+        // It has it.
+        (&b"one"[..], true, false, true),
+        // No shell comes, and no later update waits for one.
+        (&b"one"[..], false, false, false),
+    ] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+        rig.core.input(&id, typed.to_vec(), true);
+        let (reply, mut answer) = oneshot::channel();
+        rig.core
+            .handle(Command::UpdateProceed { token: None, reply });
+        p.disk.flush();
+        rig.pump();
+        holder(&rig, 0).starting.store(!came, Ordering::Relaxed);
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        let why = rig.core.handed_tabs()[0].keeps_back(Instant::now());
+        assert_eq!(why.is_none(), came, "{why:?}");
+        if shell {
+            holder(&rig, 0).clone().goes(&mut rig);
+        }
+        rig.core.update_resume();
+        if shell {
+            let on = PtyOp::Write(b"on".to_vec());
+            rig.core.input(&id, b"on".to_vec(), true);
+            let ops = match passed {
+                true => vec![PtyOp::Write(typed.to_vec()), on],
+                false => vec![on],
+            };
+            assert_eq!(rig.ops(1, ops.len()), ops);
+        }
+        let text = rig.core.sessions[0].transcript.text_since(0.0);
+        assert_eq!(text.contains("was not passed on"), !passed && !came);
+        assert!(rig.core.handed_tabs()[0].keeps_back(Instant::now()).is_none());
+    }
 }

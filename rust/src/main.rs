@@ -56,7 +56,7 @@
 //! restored); "Quit" is Ctrl+C.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
-use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, HandedTab, StoreTarget};
+use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
@@ -1063,9 +1063,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let leaving = backend.clone();
         let left = tokio::task::spawn_blocking(move || {
             let until = std::time::Instant::now() + INPUT_GOES;
-            let unread = |tab: &&HandedTab| tab.unwritten.as_ref().is_some_and(|input| !input.none_by(until));
-            match tabs.iter().find(unread) {
-                Some(tab) => Err(std::io::Error::other(format!("terminal {}: its program has not read what was typed into it yet", tab.id))),
+            match tabs.iter().find_map(|tab| tab.keeps_back(until)) {
+                Some(why) => Err(std::io::Error::other(why)),
                 None => leaving.leave(),
             }
         })
