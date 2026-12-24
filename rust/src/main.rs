@@ -468,7 +468,7 @@ fn enter(args: &Args) -> Resident {
     } else {
         // The menu's update items stay grey for as long as this copy runs:
         // the reason is said here, once (Issue #249).
-        eprintln!("update: {}", install::why_this_is_not_installed());
+        log_warn!("update: {}", install::why_this_is_not_installed());
     }
 
     // The tray's side of things — nothing is shown, and nothing changed,

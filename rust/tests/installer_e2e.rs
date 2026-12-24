@@ -141,6 +141,15 @@ fn a_loose_product_says_why_it_applies_no_updates_and_the_way_out() {
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     };
+    // A copy started at login has no console: the log says it too.
+    let log = root.0.join("logs").join("bt.log");
+    let logged = loop {
+        let logged = fs::read_to_string(&log).unwrap_or_default();
+        if logged.contains("applies no updates") || std::time::Instant::now() > deadline {
+            break logged;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
     let _ = product.kill();
     let _ = product.wait();
     let status = String::from_utf8_lossy(&ran.stdout).into_owned();
@@ -148,6 +157,7 @@ fn a_loose_product_says_why_it_applies_no_updates_and_the_way_out() {
     let way_out = |text: &str| text.contains("applies no updates") && text.contains("\" install");
     assert!(way_out(&status), "update status: {status} {}", String::from_utf8_lossy(&ran.stderr));
     assert!(way_out(&said), "at the start: {said}");
+    assert!(way_out(&logged), "in the log: {logged}");
     assert_eq!(said.matches("applies no updates").count(), 1, "{said}");
     assert!(!said.contains("loose-e2e-token"), "{said}");
 }
