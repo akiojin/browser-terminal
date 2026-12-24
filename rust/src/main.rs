@@ -203,7 +203,8 @@ fn replace_launcher(new_builds: &std::path::Path, expect_version: Option<&str>) 
     }
 }
 
-/// A future that resolves when the process is asked to stop: Ctrl+C, and
+/// A future that resolves when the process is asked to stop, with what
+/// asked (for the audit log, BT-006 FR-9): Ctrl+C, and
 /// the other ways an operating system ends a console program — Ctrl+Break,
 /// the console window closing, a logoff, a system shutdown (Windows);
 /// SIGTERM and SIGHUP (Unix).
@@ -218,7 +219,7 @@ fn replace_launcher(new_builds: &std::path::Path, expect_version: Option<&str>) 
 /// future is first polled, as with `tokio::signal::ctrl_c()`), and a
 /// registration failure is returned instead of being mistaken for a
 /// request to stop. Call inside the runtime.
-fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>> {
+fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = String>> {
     #[cfg(windows)]
     {
         use tokio::signal::windows;
@@ -238,16 +239,17 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
         let mut logoff = windows::ctrl_logoff()?;
         let mut shutdown = windows::ctrl_shutdown()?;
         Ok(async move {
-            tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = ctrl_break.recv() => {}
+            let asked = tokio::select! {
+                _ = ctrl_c.recv() => "Ctrl+C",
+                _ = ctrl_break.recv() => "Ctrl+Break",
                 _ = close.recv() => {
                     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
                     comparison::window_closed();
+                    "the console window was closed"
                 }
-                _ = logoff.recv() => {}
-                _ = shutdown.recv() => {}
-            }
+                _ = logoff.recv() => "logoff",
+                _ = shutdown.recv() => "system shutdown",
+            };
             // The listeners stay for as long as the process lives. With
             // none left, the next Ctrl+C would go to the system's default
             // handler, which ends the process on the spot (exit code
@@ -266,19 +268,22 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
                     }
                 }
             });
+            asked.to_string()
         })
     }
     #[cfg(unix)]
     {
+        use browser_terminal::stop_reason;
         use tokio::signal::unix::{signal, SignalKind};
+        stop_reason::note_senders();
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
         Ok(async move {
             tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-                _ = hangup.recv() => {}
+                _ = interrupt.recv() => stop_reason::describe("SIGINT", libc::SIGINT),
+                _ = terminate.recv() => stop_reason::describe("SIGTERM", libc::SIGTERM),
+                _ = hangup.recv() => stop_reason::describe("SIGHUP", libc::SIGHUP),
             }
         })
     }
@@ -869,7 +874,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         version,
         ready,
         pending: pending.clone(),
-        audit: Some(audit),
+        audit: Some(audit.clone()),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
         sockets: sockets.clone(),
@@ -955,18 +960,24 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         Handover(HandoverRequest),
         Picked(ItemId),
     }
-    let stop = loop {
+    // Why, for the audit log. `None` where that is on record already: a
+    // handover (the coordinator's `update:` lines), a candidate that gave
+    // up (its trial log).
+    let (stop, why) = loop {
         let event = tokio::select! {
-            result = &mut serving => break Stop::Asked(result),
-            _ = &mut interrupt => break Stop::Asked(Ok(())),
-            Some((why, predecessor_gone)) = gave_up.recv() => break Stop::GaveUp { why, predecessor_gone },
+            result = &mut serving => {
+                let why = result.as_ref().err().map_or("the listener ended".to_string(), |e| format!("server error: {e}"));
+                break (Stop::Asked(result), Some(why));
+            }
+            asked = &mut interrupt => break (Stop::Asked(Ok(())), Some(asked)),
+            Some((why, predecessor_gone)) = gave_up.recv() => break (Stop::GaveUp { why, predecessor_gone }, None),
             Some(request) = handover_rx.recv() => Event::Handover(request),
             Some(pick) = resident.picks.recv() => Event::Picked(pick),
         };
         let request = match event {
             Event::Handover(request) => request,
-            Event::Picked(ItemId::Quit) => break Stop::Asked(Ok(())),
-            Event::Picked(ItemId::Stop) => break Stop::Paused,
+            Event::Picked(ItemId::Quit) => break (Stop::Asked(Ok(())), Some("Quit in the tray".to_string())),
+            Event::Picked(ItemId::Stop) => break (Stop::Paused, Some("Stop server in the tray".to_string())),
             Event::Picked(ItemId::Start) => continue,
             Event::Picked(pick) => {
                 // Off this loop: an update asked for here comes back to
@@ -1016,7 +1027,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         .await
         .unwrap_or_else(|e| Err(e.to_string()));
         match handed {
-            Ok(_) => break Stop::HandedOver,
+            Ok(_) => break (Stop::HandedOver, None),
             Err(why) => {
                 // Not handed over: this version stays. The port again, a
                 // shell for every tab again, and the outcome on record.
@@ -1067,6 +1078,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     if matches!(stop, Stop::Asked(Ok(()))) { comparison::quit(); }
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
     tray_task.abort();
+    // Before the shells are ended: a stop that is itself cut short has
+    // still said why. (Not on standard output as well: after a hangup the
+    // terminal is gone, and `println!` would panic before the final save.)
+    if let Some(why) = why.filter(|_| !still_on_trial) {
+        audit.record("server", "server", &format!("server stopping: {why}"));
+    }
 
     // Stop the shells before the process goes, on every path: a session
     // must not outlive the server that owns it. `shutdown` runs after a

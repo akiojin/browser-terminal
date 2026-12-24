@@ -903,6 +903,9 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     world.wait_nobody_answers();
     assert_eq!(host.exit_code(Duration::from_secs(2)), None, "the process ended with the server\n{}", host.output());
     wait_for("the stop to be said", Duration::from_secs(10), || host.output().contains("stopped; the tray stays"));
+    // Why is on record (BT-006 FR-9, AC-35).
+    let recorded = || fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
+    assert!(recorded().contains("\tserver stopping: Stop server in the tray\n"), "{}", recorded());
 
     // Stopped, the menu still changes the settings: the channel is a line
     // in the config file.
@@ -946,6 +949,7 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
     assert!(world.who().is_none());
+    assert!(recorded().contains("\tserver stopping: Quit in the tray\n"), "{}", recorded());
 
     // Quit while stopped ends the process as well. (A new process reads
     // the picks from the start of the file: a new file.)

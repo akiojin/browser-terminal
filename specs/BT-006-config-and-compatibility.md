@@ -1,7 +1,8 @@
 # BT-006 設定と互換
 
-- 版: 27
+- 版: 28
 - 状態: 確定
+- 版 28 の出典: Issue #134（停止の契機を監査ログに残す。FR-9、AC-35）
 - 版 27 の出典: [Issue #291 の設計合意](https://github.com/akiojin/browser-terminal/issues/291#issuecomment-7838651762)と
   [オーナーの確定承認](https://github.com/akiojin/browser-terminal/pull/294#issuecomment-7839735156)（2026-12-18）
 - 版 26 の出典: [Issue #229 の設計合意](https://github.com/akiojin/browser-terminal/issues/229#issuecomment-7801438938)
@@ -135,6 +136,15 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
     （トレイの「Copy token」と同じ実装）。ほかの OS では、できない旨を言って 1。
 - FR-9: 監査ログの形式を現行と互換に保つ。テキストフレームは記録し、バイナリは
   記録しない（現行仕様）。
+  - 版 28（Issue #134）：サーバーを止めるときは、シェルを終える前に、止める契機を
+    `session=server`、`via=server` の 1 行 `server stopping: <契機>` として記録する。
+    契機は、受けたシグナル（`SIGINT`・`SIGTERM`・`SIGHUP`。Windows は Ctrl+C、
+    Ctrl+Break、窓を閉じる操作、ログオフ、シャットダウン）、トレイの Quit と
+    Stop server、待ち受けの失敗とする。Unix のシグナルでは、分かるときは送った
+    プロセスの PID と名前を添える（`SIGTERM from pid 501 (launchd)`）。端末の Ctrl+C の
+    ように OS が送ったものには付かない。更新の引き継ぎは従来の `update:` の行が示す。
+    この行が無いまま途切れた記録は、製品が自分で止まったのではない（強制終了や
+    異常終了、電源断など）ことを示す。
 - FR-10: ブラウザ UI（`src/ui.html`）は原則そのまま流用する。Rust バイナリは
   ui.html を埋め込み（`include_str!`）で配信する。
 - FR-11: プロトコルへの追加は、承認済みのものに限る。追加するメッセージは、古い UI が
@@ -1028,3 +1038,7 @@ API の操作を人によるタブの選択として記録しない。覚えて�
     保持無効、認証失敗、引き渡し失敗のいずれでも全終了に切り替わらない。
 - AC-34（FR-31〜32）: 同一本体への続きの配送と、交代後の新規配送で、再生と
   ライブ出力の境界に重複がない。旧ページ、旧本体、Node 版との接続も試す。
+- AC-35（FR-9）: 稼働中の製品へ SIGTERM、SIGINT、SIGHUP をそれぞれ送ると、監査ログに
+  シグナルの名前と送ったプロセスの PID が、席を閉じた行より前に 1 行だけ残る
+  （`tests/stop_reason_e2e.rs`、Linux と macOS）。トレイの Stop server と Quit でも
+  契機が残る（`tests/update_e2e.rs`、Windows と macOS）。
