@@ -1689,10 +1689,9 @@ impl Writer {
                 return Ok(history);
             }
         }
-        // (What a record proves is not written over because it cannot be
+        // (A history that is there is not written over because it cannot be
         // read just now.)
-        let there = if self.proofs.contains_key(&name) { self.read_state(&name)? } else { self.state(&name) };
-        if there.is_none() {
+        if self.read_state(&name)?.is_none() {
             if let Some(adopt) = &open.adopt {
                 self.adopt(&name, adopt, saved)?;
             }
@@ -1985,12 +1984,13 @@ impl Writer {
                         // (Not readable just now, but there, with what its
                         // record proves. How far it goes its own size says:
                         // no further than memory does.)
-                        Err(_) if self.proofs.contains_key(&name) => {
-                            let Proof { from, reached } = self.proofs[&name];
+                        Err(_) => {
+                            let proof = self.proofs.get(&name);
+                            let reached = proof.map_or(open.start, |proof| proof.reached);
                             let start = open.start.min(reached);
-                            HistoryRef { file: name, from: Some(from.min(start)), start, end: open.end().max(reached), earlier, alt_entry: None, held_end: None }
+                            HistoryRef { file: name.clone(), from: proof.map(|proof| proof.from.min(start)), start, end: open.end().max(reached), earlier, alt_entry: None, held_end: None }
                         }
-                        _ => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
+                        Ok(None) => HistoryRef { file: name, from: None, start: open.start, end: open.start, earlier, alt_entry: None, held_end: None },
                     }
                 }
             };

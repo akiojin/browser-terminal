@@ -406,9 +406,10 @@ fn a_tab_that_waits_with_no_history_read_loses_nothing_on_disk() {
             let (store, records) = (host.dir.store(), records(&host.dir));
             fault::unreadable(many);
             for _ in 0..2 {
+                // (The other tab may be the one that is refused.)
                 let kept = host.writer.save_retained(&snapshot, &store, &records, &[]);
                 fault::unreadable(0);
-                kept.saved.unwrap();
+                assert!(kept.saved.is_ok() || many > 0);
                 host.verified(&[&point]);
             }
             assert!(host.whole() == (host.stream.clone(), 0));
@@ -527,6 +528,25 @@ fn a_tab_that_ends_leaves_no_piece_that_is_not_right() {
         }
     }
     assert!(stages > 20, "{stages}");
+}
+
+/// Nor is an ordinary history that cannot be read, at however many saves.
+#[test]
+fn an_ordinary_history_is_not_taken_for_none_either() {
+    for many in 0..8 {
+        let mut host = saved_once();
+        host.writer = writer_at(&host.dir, &host.room);
+        host.memory = 10_000;
+        host.put_out(1_000);
+        fault::unreadable(many);
+        for _ in 0..4 {
+            host.brought = host.stream.len() - host.memory;
+            let _ = host.writer.save(&host.snapshot());
+        }
+        fault::unreadable(0);
+        host.writer.save(&host.snapshot()).unwrap();
+        assert!(host.whole() == (host.stream.clone(), 0), "{many}");
+    }
 }
 
 /// An ordinary tab goes on behind a write that failed, and its file is held
