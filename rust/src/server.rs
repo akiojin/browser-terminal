@@ -951,7 +951,13 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             let marks = pinned.is_some() || color.is_some();
             // (The name first: the answer of what comes last is the tab as it is then.)
             let mut answer = None;
-            // Preserve the legacy empty-body rename, but a subtitle alone leaves the name intact.
+            // Through `/api`, a body that names nothing this route edits (`{}`,
+            // a misspelt field) is a mistake and changes nothing (BT-006
+            // FR-11, item 23; Issue #292): `{"name": null}` clears the name.
+            if api && !marks && subtitle.is_none() && !body.contains_key("name") {
+                return empty(StatusCode::BAD_REQUEST);
+            }
+            // The page's own route keeps the legacy empty-body rename. A subtitle alone leaves the name intact.
             let name = (body.contains_key("name") || (!marks && subtitle.is_none())).then_some(name);
             if name.is_some() || subtitle.is_some() {
                 match state.coordinator.act(id.clone(), operation_key, Action::Rename { name, subtitle, api }).await {
