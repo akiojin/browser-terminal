@@ -301,7 +301,18 @@ fn comparison_one_holder_loss() {
         wait_for("lost PTYs to disappear", Duration::from_secs(15), || {
             stopped(&rows[..1])
         });
-        std::thread::sleep(Duration::from_millis(600));
+        // A sample comes by way of the holder, its host and a file: on a busy
+        // machine a new one can take longer than any fixed wait.
+        wait_for("the survivors to advance", Duration::from_secs(10), || {
+            rows.iter().enumerate().skip(1).all(|(i, old)| {
+                let Some(now) = lab.read(&format!("link-{i}.json")) else {
+                    return false;
+                };
+                let seq = |row: &Value, seat: usize| row["seats"][seat]["seq"].as_u64();
+                let seats = old["seats"].as_array().unwrap().len();
+                (0..seats).all(|seat| seq(&now, seat) > seq(old, seat))
+            })
+        });
         check_progress(&rows[1..], &lab.sample(pid, 1));
         assert_eq!(lab.world.who().unwrap().1, pid);
         let lost = rows[0]["seats"].as_array().unwrap().len();

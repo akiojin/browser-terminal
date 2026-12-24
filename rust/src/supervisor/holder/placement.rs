@@ -257,6 +257,42 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -
     finish_release(root, dir, intent, &path)
 }
 
+/// Of a seat whose holder is gone, or never came, and of which nothing runs:
+/// the caller has made sure of that.
+pub(super) fn abandon(
+    root: &Path,
+    dir: &Path,
+    intent: &Intent,
+    holder: ProcessId,
+    shell: ProcessId,
+) -> io::Result<()> {
+    let _guard = guard(root)?;
+    let path = receipt(&intent.area, &intent.seat);
+    let done = Status {
+        holder,
+        shell,
+        birth: intent.birth.clone(),
+        bytes: 0,
+        exited: true,
+    };
+    save(&path, &(root, intent, done))?;
+    #[cfg(unix)]
+    {
+        let birth = Uuid::parse_str(&intent.birth).map_err(io::Error::other)?;
+        transport::cleanup(Endpoint::Seat(birth));
+        transport::cleanup(Endpoint::Output(birth));
+        transport::cleanup(Endpoint::Typing(birth));
+    }
+    finish_release(root, dir, intent, &path)
+}
+
+/// Not while a seat is being made in it.
+pub(super) fn tidy(root: &Path, state: &Path) {
+    if let Ok(_guard) = guard(root) {
+        let _ = remove_if_empty(state);
+    }
+}
+
 fn remove_if_empty(dir: &Path) -> io::Result<()> {
     if dir.try_exists()? && fs::read_dir(dir)?.next().transpose()?.is_none() {
         remove_released(dir, fs::remove_dir)?;
@@ -291,6 +327,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         "secret",
         "generation",
         "startup",
+        NOT_STARTED,
         "finished",
         "result",
         "intent",

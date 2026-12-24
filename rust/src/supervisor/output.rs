@@ -4,7 +4,9 @@
 //! lifted out here, once; what follows from then on is the history as it
 //! will be saved. A host takes it in chunks. Each chunk ends where another
 //! host could go on, and the holder keeps the proof of every such end until
-//! a host says that it has saved that far. Only that releases the bytes.
+//! a host says that it has saved that far. Only that releases the bytes. (An
+//! end can be inside a control string that is longer than 1 MiB: the next host
+//! has the beginning of it in the history, and reads on from there.)
 //!
 //! Three counts, never to be mixed up:
 //! * `raw`: read from the PTY. It never goes back or skips, so it names a

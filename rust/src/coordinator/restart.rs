@@ -4,6 +4,9 @@ use super::*;
 use crate::profiles::Error;
 use serde_json::json;
 use std::path::Path;
+/// How long the new shell waits for the holder of the one before to go. Its
+/// last output is saved first.
+const FREE_WITHIN: Duration = Duration::from_secs(15);
 type Reply = oneshot::Sender<profile_actions::Result>;
 
 pub(super) struct Restart {
@@ -324,7 +327,7 @@ impl Core {
         if !self.restart.as_ref().is_some_and(|r| r.id == id) {
             return false;
         }
-        let r = self.restart.take().unwrap();
+        let mut r = self.restart.take().unwrap();
         let s = self.session_mut(id).unwrap();
         s.restarting = false;
         if !r.stopping {
@@ -337,16 +340,55 @@ impl Core {
         s.alive = false;
         let kept = s.kept.take();
         s.binding = interrupted(s.binding.clone(), "restart_interrupted");
-        self.release(kept);
+        let Some(kept) = kept else {
+            self.start_again(r, true);
+            return true;
+        };
+        // Its seat is the tab's: there is a new one only when it is gone, and
+        // it goes only when its output is on disk.
+        let generation = s.generation;
+        s.restarting = true;
+        r.generation = generation;
+        r.stopping = false;
+        self.restart = Some(r);
+        let (link, events) = (kept.link.0.clone(), self.events.clone());
+        self.release(Some(kept));
+        self.persist_now();
+        link.await_gone(
+            FREE_WITHIN,
+            Box::new(move |gone| {
+                let _ = events.send(Command::RestartFree { generation, gone });
+            }),
+        );
+        true
+    }
+
+    pub(super) fn restart_free(&mut self, generation: uuid::Uuid, gone: bool) {
+        let ours = |r: &mut Restart| r.generation == generation;
+        let Some(r) = self.restart.take_if(ours) else {
+            return;
+        };
+        let Some(s) = self.session_mut(&r.id) else {
+            let _ = r.reply.send(Err(Error::Missing));
+            return;
+        };
+        s.restarting = false;
+        self.start_again(r, gone);
+    }
+
+    fn start_again(&mut self, r: Restart, gone: bool) {
         self.reload_catalog();
         let result = if r.owner_changed {
             Err(Error::Conflict)
+        } else if !gone {
+            self.audit(&r.id, "server", "the terminal before it is still there");
+            Err(Error::Unavailable)
         } else {
             self.start_held(&r.request, r.key.as_deref())
         };
         if result.is_err() {
             self.audit(
-                id,
+                &r.id,
                 "server",
                 "restart interrupted; explicit resume required",
             );
@@ -354,6 +396,5 @@ impl Core {
             self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.into()));
         }
         let _ = r.reply.send(result);
-        true
     }
 }

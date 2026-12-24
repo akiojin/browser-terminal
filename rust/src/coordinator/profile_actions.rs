@@ -153,7 +153,7 @@ impl Core {
         }
         let id = self.sessions[index].id.clone();
         self.recovery.prepare(&id).map_err(|_| Error::Unavailable)?;
-        let generation = uuid::Uuid::new_v4();
+        let mut generation = uuid::Uuid::new_v4();
         let worker = self
             .spawn_shell(&id, generation, &cwd, launch.as_ref())
             .or_else(|err| {
@@ -161,6 +161,7 @@ impl Core {
                     return Err(err);
                 }
                 cwd = self.cfg.home.clone();
+                generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
                 self.spawn_shell(&id, generation, &cwd, launch.as_ref())
             })
             .map_err(|_| Error::Unavailable)?;

@@ -153,6 +153,9 @@ impl StoreTarget {
 
     fn write(&self, snapshot: &mut Snapshot) -> std::io::Result<()> {
         self.over.lock().unwrap().append(&mut snapshot.over);
+        // (An older snapshot: a place of theirs has nobody any more.)
+        snapshot.kept.retain(|kept| !kept.link.0.released());
+        let resync = self.resync.load(Ordering::Acquire);
         let (saved, write_ms) = stages::timed(|| {
             let mut writer = self.writer.lock().unwrap();
             if snapshot.kept.is_empty() {
@@ -161,8 +164,9 @@ impl StoreTarget {
                 Self::write_kept(&self.path, &mut writer, snapshot)
             }
         });
-        // (After a save that failed they stay, for the next one.)
-        if saved.is_ok() {
+        // (After a save that failed, or left a history out, they stay, for the
+        // next one.)
+        if saved.is_ok() && self.resync.load(Ordering::Acquire) == resync {
             for over in self.over.lock().unwrap().drain(..) {
                 over.0.release();
             }
@@ -231,6 +235,14 @@ impl StoreTarget {
                 eprintln!("session persistence: save failed: {e}");
             }
         });
+    }
+
+    /// PTYs of which nothing more is to be saved go behind the saves that are
+    /// queued: one of those can still name them.
+    fn release(&self, over: Vec<split::Link>) {
+        if !over.is_empty() {
+            self.disk.run(move || over.iter().for_each(|link| link.0.release()));
+        }
     }
 
     /// The final save of a handover (BT-004 FR-11, FR-12): this snapshot,
@@ -653,6 +665,8 @@ pub enum Command {
     Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     RestartSaved { generation: uuid::Uuid, saved: bool },
+    /// The PTY before is gone, or was not in time.
+    RestartFree { generation: uuid::Uuid, gone: bool },
     PtyOutput { id: String, generation: uuid::Uuid, data: Waiting },
     /// Output that a holder keeps until it was saved, where it ends, and
     /// what was lost in front of it.
@@ -1283,6 +1297,11 @@ impl Core {
         match self.guard.final_save(saved) {
             Some(FinalSave::Saved) => {
                 self.audit("server", "server", "update: final save complete, waiting for shells to exit");
+                // What ended meanwhile is not in it, and no save follows.
+                let over = std::mem::take(&mut self.over);
+                if let Some(target) = &self.cfg.store {
+                    target.release(over);
+                }
                 // Saved: now the shells end (FR-13). The tabs stay tabs.
                 self.quiesce();
                 self.handover_shells_ended();
@@ -1338,8 +1357,11 @@ impl Core {
                 self.audit(&id,"server",&format!("profile: start pending ({reason})"));
                 continue;
             }
-            let generation = uuid::Uuid::new_v4();
-            let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref()));
+            let mut generation = uuid::Uuid::new_v4();
+            let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| {
+                generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
+                self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref())
+            });
             let cap = self.cfg.scrollback_cap;
             let session = &mut self.sessions[index];
             match worker {
@@ -1693,7 +1715,7 @@ impl Core {
             .unwrap_or_else(|| home.clone());
         let shell = launch.as_ref();
 
-        let generation = uuid::Uuid::new_v4();
+        let mut generation = uuid::Uuid::new_v4();
         let mut pty = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
@@ -1709,6 +1731,7 @@ impl Core {
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
                     if start_cwd != home {
+                        generation = uuid::Uuid::new_v4();
                         if let Ok(worker) = self.spawn_shell(&id, generation, &home, shell) {
                             pty = Some(worker);
                             cwd = home;
@@ -2249,11 +2272,13 @@ impl Core {
     /// has of it is on disk: the holder and what it left go then.
     fn release(&mut self, kept: Option<KeptSeat>) {
         let Some(kept) = kept else { return };
-        // (Without a save to come there is nothing to wait for.)
-        if self.cfg.store.is_some() && self.restore_executed && !self.saves_blocked && self.guard.accepts_work() {
-            self.over.push(kept.link);
-        } else {
-            kept.link.0.release();
+        // (Without a save to come there is nothing to wait for. A final save
+        // that is under way may fail, and others follow.)
+        let to_come = self.restore_executed && !self.saves_blocked && self.guard.state() != GuardState::Saved;
+        match &self.cfg.store {
+            Some(_) if to_come => self.over.push(kept.link),
+            Some(target) => target.release(vec![kept.link]),
+            None => kept.link.0.release(),
         }
     }
 
@@ -2962,6 +2987,7 @@ impl Core {
             }
             if reading.needs_quarantine && quarantined_to.is_none() {
                 self.saves_blocked = true;
+                self.backend.pause_saving();
                 report(self, store::saves_off_line());
             }
             for line in store::history_problem_lines(&reading) {
@@ -3248,6 +3274,7 @@ impl Core {
                 let _ = reply.send(self.whole(&session));
             }
             Command::RestartSaved { generation, saved } => self.restart_saved(generation, saved),
+            Command::RestartFree { generation, gone } => self.restart_free(generation, gone),
             Command::PtyOutput { id, generation, data } => {
                 self.pty_output(&id, generation, data.take(), None);
             }
@@ -3534,6 +3561,9 @@ mod tests {
         /// The data directory, when holders keep the PTYs.
         kept_in: Mutex<Option<PathBuf>>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
+        /// The births that were tried: a holder takes none a second time.
+        births: Mutex<Vec<uuid::Uuid>>,
+        saving_paused: Mutex<bool>,
     }
 
     struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
@@ -3576,11 +3606,20 @@ mod tests {
     impl PtyBackend for FakeBackend {
         fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             let Some(area) = self.kept_in.lock().unwrap().clone() else { return self.spawn(spec, sink) };
+            assert!(!self.births.lock().unwrap().contains(&birth), "tried twice");
+            self.births.lock().unwrap().push(birth);
+            if self.holders.lock().unwrap().iter().any(|h| h.stays(id)) {
+                return Err(std::io::Error::other("the terminal before it is still there"));
+            }
             self.spawn(spec, sink)?;
             let holder = Arc::new(kept_tests::Holder::new(&area, id, birth));
             self.holders.lock().unwrap().push(holder.clone());
             let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
             Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
+        }
+        fn pause_saving(&self) {
+            assert!(self.spawns.lock().unwrap().is_empty());
+            *self.saving_paused.lock().unwrap() = true;
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {

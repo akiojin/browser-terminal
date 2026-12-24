@@ -203,6 +203,9 @@ struct Reply {
     payload: u32,
 }
 
+/// In the folder of a seat whose program could not be started: why.
+const NOT_STARTED: &str = "not-started";
+
 /// The borrow prevents any request after surrendering the data writer.
 pub struct Controller<'a> {
     writer: &'a Writer,
@@ -217,7 +220,16 @@ impl<'a> Controller<'a> {
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
         let (root, _) = placement::confirmed()?;
-        let epoch = writer.ownership.write().unwrap().current()?;
+        // Only the first one changes it. A request holds the lock for as long
+        // as its holder takes, and none of them waits for another's.
+        let epoch = match *writer.ownership.read().unwrap() {
+            Ownership::Active(epoch) => Some(epoch),
+            _ => None,
+        };
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => writer.ownership.write().unwrap().current()?,
+        };
         Ok(Self {
             writer,
             epoch,
@@ -235,7 +247,31 @@ impl<'a> Controller<'a> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         placement::launch(&self.install, &dir, self.area, seat, birth)?;
-        self.request(&dir, &load(&dir.join("intent"))?, Action::Start(spec, keep))
+        let intent = load(&dir.join("intent"))?;
+        self.request(&dir, &intent, Action::Start(spec, keep))
+            .map_err(|e| self.not_started(&dir, &intent).unwrap_or(e))
+    }
+    /// Its holder ends by itself, and says why. The seat is free again after
+    /// that; it stays taken when it is not certain that nothing runs in it.
+    fn not_started(&self, dir: &Path, intent: &Intent) -> Option<io::Error> {
+        let holder = identity(dir).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while holder.is_running() {
+            if Instant::now() > deadline {
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let why: String = load(&dir.join(NOT_STARTED)).ok()?;
+        let nobody = ProcessId { pid: 0, created: 0 };
+        if let Err(e) = placement::abandon(&self.install, dir, intent, holder, nobody) {
+            eprintln!("terminal {}: clearing it away failed: {e}", intent.seat);
+        }
+        Some(io::Error::other(why))
+    }
+    /// The directory of the seats goes with the last of them.
+    pub fn tidy(&self) {
+        placement::tidy(&self.install, &self.area.join(super::STATE));
     }
     pub fn reconnect(&self, seat: &str) -> io::Result<Status> {
         let _owner = self.active()?;
@@ -709,7 +745,8 @@ pub fn run() -> io::Result<()> {
                 let (output, typing) = channels
                     .take()
                     .ok_or_else(|| io::Error::other("no channels"))?;
-                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)?;
+                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
+                    .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;

@@ -15,18 +15,28 @@ use crate::update::process::ProcessId;
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Between two attempts at a request that failed.
+/// Between two attempts at a request that failed: it doubles up to `LATEST`.
 const AGAIN: Duration = Duration::from_millis(500);
+const LATEST: Duration = Duration::from_secs(8);
+/// How long a new shell may wait for the end of the one before in its tab, on
+/// the caller's thread. Where that can take longer, the caller waits first
+/// (`await_gone`).
+const MAKE_WAY: Duration = Duration::from_secs(2);
 /// How long a host that ends waits for its seats to be gone.
 const SETTLE: Duration = Duration::from_secs(15);
 
+type Seats = Mutex<HashMap<String, Arc<Seat>>>;
+
 struct Host {
     writer: Arc<Writer>,
+    /// Those that are not gone.
+    seats: Seats,
     records: PathBuf,
     area: [u8; 16],
     boot: [u8; 16],
@@ -41,15 +51,13 @@ pub struct Backend {
     writer: Arc<Writer>,
     /// A trial has the data directory only once it is confirmed.
     host: OnceLock<Arc<Host>>,
-    keep: Keep,
-    seats: Mutex<HashMap<String, Arc<Seat>>>,
+    keep: Mutex<Keep>,
 }
 
 enum Op {
     Saved(u64, u64),
     End,
-    /// Answers when the seat is gone, or cannot be confirmed to be.
-    Release(Option<mpsc::Sender<bool>>),
+    Release,
 }
 
 struct Seat {
@@ -59,6 +67,22 @@ struct Seat {
     holder: ProcessId,
     shell: ProcessId,
     ops: mpsc::Sender<Op>,
+    released: AtomicBool,
+    gone: Mutex<bool>,
+    changed: Condvar,
+}
+
+/// A line of the log, once for as long as it stays the same.
+#[derive(Default)]
+struct Said(String);
+impl Said {
+    fn say(&mut self, seat: &str, what: impl std::fmt::Display) {
+        let line = format!("terminal {seat}: {what}");
+        if self.0 != line {
+            eprintln!("{line}");
+            self.0 = line;
+        }
+    }
 }
 
 impl Backend {
@@ -66,8 +90,7 @@ impl Backend {
         Self {
             writer,
             host: OnceLock::new(),
-            keep,
-            seats: Mutex::default(),
+            keep: Mutex::new(keep),
         }
     }
 
@@ -86,6 +109,7 @@ impl Backend {
             area: identity::area(area),
             boot: identity::boot()?,
             writer: self.writer.clone(),
+            seats: Mutex::default(),
         };
         Ok(self.host.get_or_init(|| Arc::new(host)))
     }
@@ -116,14 +140,15 @@ impl PtyBackend for Backend {
         spec: &SpawnSpec,
         sink: EventSink,
     ) -> io::Result<Box<dyn Pty>> {
-        // A shell that is started again in its tab: the one before is over.
-        let before = self.seats.lock().unwrap().remove(id);
-        if before.is_some_and(|seat| !seat.gone()) {
-            return Err(io::Error::other("the terminal before it is not gone yet"));
-        }
         let host = self.host()?;
+        // A shell that is started again in its tab: the one before is over.
+        let before = host.seats.lock().unwrap().get(id).cloned();
+        if before.is_some_and(|seat| !seat.leave(MAKE_WAY)) {
+            return Err(io::Error::other("the terminal before it is still there"));
+        }
         let controller = host.controller()?;
-        let status = controller.start(id, birth, with_environment(spec), self.keep)?;
+        let keep = *self.keep.lock().unwrap();
+        let status = controller.start(id, birth, with_environment(spec), keep)?;
         let (ops, rx) = mpsc::channel();
         let seat = Arc::new(Seat {
             host: host.clone(),
@@ -132,7 +157,14 @@ impl PtyBackend for Backend {
             holder: status.holder,
             shell: status.shell,
             ops,
+            released: AtomicBool::new(false),
+            gone: Mutex::new(false),
+            changed: Condvar::new(),
         });
+        host.seats
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), seat.clone());
         let served = (|| {
             let controlled = seat.clone();
             thread::Builder::new()
@@ -146,83 +178,93 @@ impl PtyBackend for Backend {
             Ok(typing)
         })();
         match served {
-            Ok(typing) => {
-                self.seats
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), seat.clone());
-                Ok(Box::new(Kept {
-                    seat,
-                    typing: Some(typing),
-                }))
-            }
+            Ok(typing) => Ok(Box::new(Kept {
+                seat,
+                typing: Some(typing),
+            })),
             Err(e) => {
                 // Nobody has seen anything of it.
-                seat.gone();
+                seat.release();
+                if seat.ops.send(Op::Release).is_err() {
+                    let _ = seat.stop(); // (no thread to do it)
+                }
                 Err(e)
             }
         }
     }
 
     fn settle(&self) {
-        let seats = std::mem::take(&mut *self.seats.lock().unwrap());
-        let waiting: Vec<_> = seats
-            .values()
-            .filter_map(|seat| {
-                let (tx, rx) = mpsc::channel();
-                seat.ops.send(Op::Release(Some(tx))).ok()?;
-                Some((&seat.id, rx))
-            })
-            .collect();
-        let until = std::time::Instant::now() + SETTLE;
-        for (id, gone) in waiting {
-            let left = until.saturating_duration_since(std::time::Instant::now());
-            if gone.recv_timeout(left) != Ok(true) {
-                eprintln!("terminal {id}: its end could not be confirmed");
+        let Some(host) = self.host.get() else { return };
+        let seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        seats.iter().for_each(|seat| seat.release());
+        let until = Instant::now() + SETTLE;
+        for seat in seats {
+            if !seat.gone_within(until.saturating_duration_since(Instant::now())) {
+                eprintln!("terminal {}: its end could not be confirmed", seat.id);
             }
         }
+    }
+
+    fn pause_saving(&self) {
+        *self.keep.lock().unwrap() = Keep::Paused;
     }
 }
 
 impl Seat {
-    fn gone(&self) -> bool {
-        let (tx, rx) = mpsc::channel();
-        // (The thread that answers has ended: it was released before.)
-        self.ops.send(Op::Release(Some(tx))).is_err() || rx.recv() == Ok(true)
+    fn gone_within(&self, limit: Duration) -> bool {
+        let gone = self.gone.lock().unwrap();
+        *self
+            .changed
+            .wait_timeout_while(gone, limit, |gone| !*gone)
+            .unwrap()
+            .0
+    }
+    fn leave(&self, limit: Duration) -> bool {
+        self.release();
+        self.gone_within(limit)
     }
 
     fn serve(&self, ops: &mpsc::Receiver<Op>) {
         // The last place that was saved, until the holder has been told.
         let mut saved = None;
+        let mut leaving = false;
+        let mut pause = AGAIN;
+        let mut said = Said::default();
         loop {
-            let op = match saved {
-                None => ops.recv().ok(),
-                Some(_) => match ops.recv_timeout(AGAIN) {
+            let op = if saved.is_some() || leaving {
+                match ops.recv_timeout(pause) {
                     Ok(op) => Some(op),
                     Err(mpsc::RecvTimeoutError::Timeout) => None,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                },
+                }
+            } else {
+                match ops.recv() {
+                    Ok(op) => Some(op),
+                    Err(_) => return,
+                }
             };
             match op {
-                None if saved.is_none() => return,
-                None => {}
-                Some(Op::Saved(raw, out)) => saved = Some((raw, out)),
+                None => pause = (pause * 2).min(LATEST),
+                Some(Op::Saved(raw, out)) => {
+                    pause = AGAIN;
+                    saved = Some((raw, out));
+                }
                 Some(Op::End) => {
                     let _ = self.host.controller().and_then(|c| c.end(&self.id));
                     continue;
                 }
-                Some(Op::Release(answer)) => {
-                    let gone = self.release();
-                    if let Some(answer) = answer {
-                        let _ = answer.send(gone);
-                    }
-                    if gone {
-                        return;
-                    }
-                    continue;
+                Some(Op::Release) => {
+                    pause = AGAIN;
+                    leaving = true;
                 }
             }
-            if let Some((raw, out)) = saved {
+            if leaving {
+                // (Nothing else matters to its holder then.)
+                match self.stop() {
+                    Ok(()) => return,
+                    Err(e) => said.say(&self.id, format!("it is not gone yet: {e}")),
+                }
+            } else if let Some((raw, out)) = saved {
                 // (An answer of `false` is one too: it is behind already.)
                 let told = self
                     .host
@@ -235,25 +277,24 @@ impl Seat {
         }
     }
 
-    fn release(&self) -> bool {
-        let stopped = self
-            .host
-            .controller()
-            .and_then(|c| c.stop(&self.id, &self.birth.to_string()));
-        if let Err(e) = &stopped {
-            eprintln!("terminal {}: {e}", self.id);
-            return false;
-        }
+    fn stop(&self) -> io::Result<()> {
+        let controller = self.host.controller()?;
+        controller.stop(&self.id, &self.birth.to_string())?;
         let records = &self.host.records;
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
-        // (Both only if they are empty.)
+        // (Both only if they are empty. The directory of the records is made
+        // again for the next one.)
         let _ = std::fs::remove_dir(records);
-        let _ = std::fs::remove_dir(records.parent().unwrap());
-        true
+        controller.tidy();
+        self.host.seats.lock().unwrap().remove(&self.id);
+        *self.gone.lock().unwrap() = true;
+        self.changed.notify_all();
+        Ok(())
     }
 
     fn follow(&self, sink: &EventSink) {
         let mut place: Option<Point> = None;
+        let mut said = Said::default();
         loop {
             let ended = (|| -> io::Result<bool> {
                 let controller = self.host.controller()?;
@@ -276,6 +317,9 @@ impl Seat {
             if matches!(ended, Ok(true)) || !self.holder.is_running() {
                 sink(PtyEvent::Exited);
                 return;
+            }
+            if let Err(e) = ended {
+                said.say(&self.id, format!("its output is interrupted: {e}"));
             }
             thread::sleep(AGAIN);
         }
@@ -302,7 +346,14 @@ impl Retained for Seat {
         Image::read(id, bytes)
     }
     fn release(&self) {
-        let _ = self.ops.send(Op::Release(None));
+        self.released.store(true, Ordering::Release);
+        let _ = self.ops.send(Op::Release);
+    }
+    fn released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+    fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>) {
+        thread::spawn(move || tell(self.gone_within(limit)));
     }
 }
 
@@ -318,7 +369,13 @@ impl Kept {
             Some(typing) => typing,
             None => self.seat.host.controller()?.typing(&self.seat.id)?,
         };
-        act(&mut typing)?;
+        if let Err(e) = act(&mut typing) {
+            if self.seat.holder.is_running() && !self.seat.released() {
+                let id = &self.seat.id;
+                eprintln!("terminal {id}: what was typed may not have arrived: {e}");
+            }
+            return Err(e);
+        }
         self.typing = Some(typing);
         Ok(())
     }
@@ -338,10 +395,9 @@ impl Pty for Kept {
         Arc::new(move || drop(ops.send(Op::End)))
     }
     fn end_handle(&self) -> EndHandle {
+        // (`settle` waits for all of them at once.)
         let seat = self.seat.clone();
-        Arc::new(move || {
-            seat.gone();
-        })
+        Arc::new(move || seat.release())
     }
     fn cwd_reader(&self) -> Option<CwdReader> {
         #[cfg(unix)]

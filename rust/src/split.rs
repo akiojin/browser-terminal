@@ -1274,14 +1274,28 @@ pub struct Writer {
     /// this one that ended between a history and its marks): the next
     /// marks are written behind a [`MarkKind::Break`].
     marks_joined: HashSet<String>,
-    /// Histories that a recovery record names a place in (BT-003 FR-87),
-    /// with the first byte its proof needs: however short the disk is, the
-    /// file keeps what follows it, and never leaves its name for a moment.
+    /// Histories that a recovery record names a place in (BT-003 FR-87).
     /// Only while a save of retained seats is under way.
-    proofs: HashMap<String, u64>,
+    proofs: HashMap<String, Proof>,
     /// The histories this writer flushed after the last byte it wrote to
     /// them. What a writer before it left may never have reached the disk.
     flushed: HashSet<String>,
+    /// The histories that a write or a flush failed for, and the stream
+    /// offset up to which they were good before. What lies behind it may be
+    /// right to read and never get to the disk, however often it is flushed.
+    suspect: HashMap<String, u64>,
+}
+
+/// What a save must leave of a history that a recovery record speaks of.
+#[derive(Debug, Clone, Copy)]
+struct Proof {
+    /// The first byte that the record proves its place with: however short
+    /// the disk is, the file keeps what follows it, and never leaves its
+    /// name for a moment.
+    from: u64,
+    /// The history is whole up to here, and has to go on from here. The
+    /// holder still has what follows.
+    reached: u64,
 }
 
 /// Every step of a save that changes the disk passes here, so that a test
@@ -1369,6 +1383,7 @@ impl Writer {
             marks_joined: HashSet::new(),
             proofs: HashMap::new(),
             flushed: HashSet::new(),
+            suspect: HashMap::new(),
         }
     }
 
@@ -1407,11 +1422,12 @@ impl Writer {
     fn hold_back(&mut self, name: &str, keep: u64, span: u64) -> io::Result<()> {
         let Some(state) = self.state(name) else { return Ok(()) };
         let end = state.origin + state.len;
-        let proof = self.proofs.get(name).copied();
+        let proof = self.proofs.get(name).map(|proof| proof.from);
         let keep = keep.min(proof.unwrap_or(keep)).clamp(state.origin, end);
         if keep - state.origin <= span.max(64 << 10) {
             return Ok(());
         }
+        let suspect = self.suspect.get(name).copied();
         let (_, tail) = read_history_file(&self.dir.join(name), keep)?;
         if !self.ends.contains(name) {
             if proof.is_some() {
@@ -1421,6 +1437,10 @@ impl Writer {
             }
         }
         self.rewrite(name, keep, &tail)?;
+        // (A copy of the file's own bytes is no better than they were.)
+        if let Some(good) = suspect {
+            self.suspect.insert(name.to_string(), good);
+        }
         self.ends.insert(name.to_string());
         Ok(())
     }
@@ -1428,7 +1448,8 @@ impl Writer {
     /// [`Writer::set_piece_aside`] for a file whose end is about to take
     /// its place: it gets the piece's name as well, and keeps its own until
     /// then. (Where the file system has no second names, it leaves its own:
-    /// a crash right then costs the proof, and the seat is held back.)
+    /// a crash or a write that fails right then costs the proof, and the seat
+    /// is held back until the proof has been written again.)
     fn piece_beside(&mut self, name: &str, state: FileState) -> io::Result<()> {
         let end = state.origin + state.len;
         let piece = Piece { file: piece_name(name, state.origin, end), from: state.origin, end };
@@ -1449,7 +1470,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), flushed: HashSet::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1483,6 +1504,7 @@ impl Writer {
         fault::step()?;
         fs::rename(&tmp, &path)?;
         self.flushed.insert(name.to_string());
+        self.suspect.remove(name);
         self.files.insert(name.to_string(), FileState { origin, len: bytes.len() as u64 });
         Ok(())
     }
@@ -1491,6 +1513,9 @@ impl Writer {
     fn append(&mut self, name: &str, state: FileState, keep: u64, bytes: &[u8]) -> io::Result<()> {
         self.files.remove(name);
         self.flushed.remove(name);
+        let end = state.origin + keep;
+        let good = self.suspect.get(name).map_or(end, |&good| good.min(end));
+        self.suspect.insert(name.to_string(), good);
         let mut file = fs::OpenOptions::new().write(true).open(self.dir.join(name))?;
         // At the end that is asked for — not wherever a write that
         // failed half-way left it.
@@ -1500,7 +1525,10 @@ impl Writer {
         fault::put(&mut file, bytes)?;
         fault::step()?;
         file.sync_all()?;
-        self.flushed.insert(name.to_string());
+        if good == end {
+            self.suspect.remove(name);
+            self.flushed.insert(name.to_string());
+        }
         self.files.insert(name.to_string(), FileState { origin: state.origin, len: keep + bytes.len() as u64 });
         Ok(())
     }
@@ -1539,6 +1567,8 @@ impl Writer {
         self.files.remove(name);
         fault::step()?;
         fs::rename(self.dir.join(name), self.dir.join(&piece.file))?;
+        self.flushed.remove(name);
+        self.suspect.remove(name);
         // (Its marks go with it: a piece is read as the file is.)
         if fs::rename(self.dir.join(marks_name(name)), self.dir.join(marks_name(&piece.file))).is_err() {
             let _ = fs::remove_file(self.dir.join(marks_name(name)));
@@ -1581,8 +1611,13 @@ impl Writer {
             // What is brought begins inside what the file holds, or at
             // its end: the file gets what it does not have yet. (Bytes
             // the file holds behind what is brought are not the
-            // history's any more: memory is what says how it ends.)
-            Some(state) if state.origin <= open.from && open.from <= state.origin + state.len => {
+            // history's any more: memory is what says how it ends. But it
+            // does not take back what a holder was told is saved.)
+            Some(state)
+                if state.origin <= open.from
+                    && open.from <= state.origin + state.len
+                    && self.proofs.get(&name).is_none_or(|proof| proof.reached <= open.end()) =>
+            {
                 let (file_end, end) = (state.origin + state.len, open.end());
                 if end > file_end {
                     let new = &open.bytes[(file_end - open.from) as usize..];
@@ -1606,8 +1641,13 @@ impl Writer {
             }
             // It begins behind the file's end, and it is all there is
             // (`from == start`): nothing will ever bridge the two. The
-            // file is kept, as an earlier piece.
-            Some(state) if open.from == open.start && open.from > state.origin + state.len => {
+            // file is kept, as an earlier piece. (Unless a holder still has
+            // what is missing: then it has to be brought.)
+            Some(state)
+                if open.from == open.start
+                    && open.from > state.origin + state.len
+                    && self.proofs.get(&name).is_none_or(|proof| open.from <= proof.reached) =>
+            {
                 begun = true;
                 self.set_piece_aside(&name, state)?;
                 self.rewrite(&name, open.from, &open.bytes)?;
@@ -1710,6 +1750,8 @@ impl Writer {
         let state = self.state(source);
         let pieces = self.pieces(source);
         self.files.remove(name);
+        self.flushed.remove(name);
+        self.suspect.remove(name);
         link(&self.dir, source, name)?;
         let _ = fs::remove_file(self.dir.join(marks_name(name)));
         if self.dir.join(marks_name(source)).exists() {
@@ -1976,6 +2018,8 @@ impl Writer {
                 if self.doomed.contains(&name) {
                     let _ = fs::remove_file(entry.path());
                     self.files.remove(&name);
+                    self.flushed.remove(&name);
+                    self.suspect.remove(&name);
                     self.past.remove(&name);
                     if let (Some((of, piece)), Some(pieces)) = (piece_of(&name), self.pieces.as_mut()) {
                         if let Some(list) = pieces.get_mut(&of) {
