@@ -260,7 +260,8 @@
   .tab .tsubtitle { display: block; color: var(--muted); font-size: 12px; }
   .tab .tsubtitle + .tnum { font-size: 11px; color: var(--muted); }
   .tab.renaming .tsubtitle, .tab.renaming .tsep, .tab.renaming .tuser, .tab.renaming .tstate { display: none; }
-  .tab.renaming .tname { flex: none; }
+  .tab.renaming .tname { flex: none; order: 1; }
+  .tab.renaming .tclose { order: 2; }
   .tab.renaming #renameinput { flex: 1; }
   .tab #renameinput { min-width: 0; width: 100%; font-size: 12.5px; line-height: 1.3; padding: 0 5px; margin: -1px 0;
                       border-radius: 4px; background: var(--bg); }
@@ -282,9 +283,9 @@
   #tabnote button { flex: none; }
   #tabnote #tabnoteclose { background: transparent; border: 0; color: inherit; padding: 0 0.2em; font-size: 15px; line-height: 1.2; }
   .tab.exited .tname { opacity: 0.7; }
-  /* A row's text: the shell number the session was made with, then the
-     name it was given (Issue #108) — all of it (Issue #258): a name too
-     long for the sidebar goes on in the next line. */
+  /* A row's text: the name the session was given, then the shell number
+     it was made with (Issues #108, #256) — all of it (Issue #258): a name
+     too long for the sidebar goes on in the next line. */
   .tab .tname { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .tab .tnum { font-variant-numeric: tabular-nums; }
   .tab .tsep { white-space: pre; opacity: 0.6; }
@@ -294,7 +295,9 @@
   .tab .ttitle::before { content: " \00b7  "; white-space: pre; opacity: 0.6; }
   .tab.renaming .ttitle { display: none; }
   .tab .tstate { color: var(--warn); white-space: pre; }
-  .tab:not(.active) .tnum { color: var(--text); opacity: 0.85; }
+  .tab:not(.active) :is(.tuser, .tnum) { color: var(--text); opacity: 0.85; }
+  /* (In one piece: a line may end after the "-" of shell-107.) */
+  .tab .tuser ~ .tnum { color: var(--muted); opacity: 1; display: inline-block; max-width: 100%; }
   .tab .tclose { flex: none; border: 0; background: transparent; color: inherit; border-radius: 4px;
                  padding: 1px 6px; font-size: 14px; line-height: 1; opacity: 0.55; }
   .tab:hover .tclose, .tab.active .tclose, .tab .tclose:focus-visible, .tab.closing .tclose { opacity: 1; }
@@ -346,7 +349,7 @@
   /* A tab with a colour of its own (BT-009 FR-44): the line, and a wash of it. */
   .tab.tinted { border-left-color: var(--gcolor);
                 background-image: linear-gradient(color-mix(in srgb, var(--gcolor) 22%, transparent), color-mix(in srgb, var(--gcolor) 22%, transparent)); }
-  /* A pinned tab: the pin in front of its number, and no × (it is closed from its menu). */
+  /* A pinned tab: the pin in front of its text, and no × (it is closed from its menu). */
   .tab .tpin { flex: none; width: 9px; height: 11px; margin: 3px 1px 0 0; opacity: 0.8; background: currentColor;
                clip-path: polygon(20% 0, 80% 0, 80% 12%, 68% 12%, 68% 48%, 100% 62%, 100% 72%, 58% 72%, 50% 100%, 42% 72%, 0 72%, 0 62%, 32% 48%, 32% 12%, 20% 12%); }
   .tab.pinned .tclose { display: none; }
@@ -3384,9 +3387,12 @@ function sessionTabTitle(s) {
 }
 function sessionTabParts(s) {
   // Parts of the tab label (Issue #108):
-  // the label the session was made with (shell-N — the number seats are
-  // called by; a rename never changes it), the name the user gave it,
-  // if any, and the state when the shell has exited (in the tab).
+  // the name the user gave it, if any, the label the session was made
+  // with (shell-N — the number seats are called by; a rename never
+  // changes it), and the state when the shell has exited (in the tab).
+  // The name comes first and the number last (owner decision 2026-12-14,
+  // Issue #256, superseding the order of Issue #108): what tells the
+  // tabs apart is read first, and is what stays when the end is cut off.
   // A tab without a name says, after its number, the title the program
   // in it gave its terminal (Issue #184) — an aid: neither the number
   // nor a name is ever replaced by it.
@@ -3419,8 +3425,7 @@ function sessionTabTip(s) {
 function sessionOptionLabel(s) {
   // The same as one string (the tab's tooltip, the close button's name).
   const p = sessionTabParts(s);
-  if (s && s.subtitle) return (p.user || p.label) + " - " + s.subtitle + (p.user ? " · " + p.label : "") + p.state;
-  return p.label + (p.user ? " · " + p.user : "") + p.state;
+  return (p.user || p.label) + (s && s.subtitle ? " - " + s.subtitle : "") + (p.user ? " · " + p.label : "") + p.state;
 }
 function pastSessionLabel(s) {
   if (s && s.subtitle) return sessionOptionLabel({ ...s, alive: true });
@@ -9038,7 +9043,7 @@ function renderTabs() {
     tab.title = label;
     const dotEl = document.createElement("span");
     dotEl.className = "tdot";
-    // A subtitle gets its own line between the name and the number.
+    // The name, then the number; a subtitle gets its own line between them.
     const parts = sessionTabParts(s);
     const nameEl = document.createElement("span");
     nameEl.className = "tname";
@@ -9048,17 +9053,13 @@ function renderTabs() {
       el.textContent = text;
       nameEl.appendChild(el);
     };
-    if (s.subtitle) {
-      // An API-supplied label can itself be the name (#256, #257).
-      if (parts.user) part("tuser", parts.user);
-      else part("tnum", parts.label);
-      part("tsubtitle", s.subtitle);
-      if (parts.user) part("tnum", parts.label);
-    } else {
-      part("tnum", parts.label);
-      if (parts.user) { part("tsep", " · "); part("tuser", parts.user); }
-      else part("ttitle", parts.title);
-    }
+    // (An API-supplied label can itself be the name: #256, #257.)
+    if (parts.user) part("tuser", parts.user);
+    else part("tnum", parts.label);
+    if (s.subtitle) part("tsubtitle", s.subtitle);
+    else if (parts.user) part("tsep", " · ");
+    else part("ttitle", parts.title);
+    if (parts.user) part("tnum", parts.label);
     if (parts.state && !s.profile_pending) part("tstate", parts.state);
     if (!inView(s)) {
       const actual = s.profile_ref ? s.profile || s.profile_ref.key : "Unassigned";
