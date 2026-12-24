@@ -38,6 +38,14 @@ pub fn open_path(path: &std::path::Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("{} is not there", path.display()));
     }
+    // DEBUG BUILDS ONLY (`BT_DEBUG_TRAY_OPENED=<file>`): the path is added
+    // there, as a line, and nothing is opened: no window comes up where
+    // tests run.
+    if let Some(file) = std::env::var_os("BT_DEBUG_TRAY_OPENED").filter(|_| cfg!(debug_assertions)) {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(file).map_err(|e| e.to_string())?;
+        return file.write_all(format!("{}\n", path.display()).as_bytes()).map_err(|e| e.to_string());
+    }
     show_path(path)
 }
 

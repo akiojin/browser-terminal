@@ -16,6 +16,7 @@
 //! * [`store`] — `sessions.json`: reading (pure), saving, quarantine
 //! * [`audit`] — the audit log
 //! * [`applog`] — `logs/bt.log`, what the product says about itself
+//! * [`bundle`] — the diagnostics file a developer writes from the tray
 //! * [`transcript`] — the plain-text transcript the agent API reads
 //! * [`disk`] — the one thread that writes to the config directory
 //! * [`perf`] — `perf.log`, the page's performance snapshots
@@ -37,6 +38,7 @@ pub mod applog;
 pub mod audit;
 pub mod autostart;
 pub mod bell;
+pub mod bundle;
 pub mod commands;
 pub mod config;
 pub mod coordinator;

@@ -33,10 +33,12 @@ pub enum ItemId {
     /// In the submenu for developers: the log, and the folder it is in.
     OpenLog,
     OpenLogFolder,
+    /// The same: write the diagnostics file (FR-26).
+    ExportDiagnostics,
 }
 
 /// The items of the submenu for developers, top to bottom.
-pub const DEVELOPER: &[ItemId] = &[ItemId::OpenLog, ItemId::OpenLogFolder];
+pub const DEVELOPER: &[ItemId] = &[ItemId::OpenLog, ItemId::OpenLogFolder, ItemId::ExportDiagnostics];
 
 /// The submenu's own id and title.
 pub const DEVELOPER_ID: &str = "developer";
@@ -81,6 +83,7 @@ impl ItemId {
             ItemId::Quit => "quit",
             ItemId::OpenLog => "open-log",
             ItemId::OpenLogFolder => "open-log-folder",
+            ItemId::ExportDiagnostics => "export-diagnostics",
         }
     }
 
@@ -278,7 +281,7 @@ pub fn items(state: &State) -> Vec<Item> {
                 ItemId::Autostart => ("Start at login".to_string(), state.autostart_available, Some(state.autostart)),
                 ItemId::Channel => ("Developer mode".to_string(), state.has_config, Some(state.rc)),
                 ItemId::Quit => ("Quit".to_string(), true, None),
-                ItemId::OpenLog | ItemId::OpenLogFolder => unreachable!("not in the menu itself"),
+                ItemId::OpenLog | ItemId::OpenLogFolder | ItemId::ExportDiagnostics => unreachable!("not in the menu itself"),
             };
             Item { id, title, enabled, checked }
         })
@@ -294,6 +297,7 @@ pub fn developer_items(_state: &State) -> Vec<Item> {
             let (title, enabled, checked) = match id {
                 ItemId::OpenLog => ("Open log".to_string(), true, None),
                 ItemId::OpenLogFolder => ("Open log folder".to_string(), true, None),
+                ItemId::ExportDiagnostics => ("Export diagnostics".to_string(), true, None),
                 _ => unreachable!("not in the submenu"),
             };
             Item { id, title, enabled, checked }

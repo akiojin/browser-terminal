@@ -13,7 +13,7 @@
 
 use super::model::{self, Asked, ItemId, State, Update};
 use super::{desktop, Icon};
-use crate::applog;
+use crate::{applog, bundle};
 use crate::autostart::{self, Place};
 use crate::config::{self, Config};
 use crate::coordinator::Coordinator;
@@ -322,6 +322,30 @@ impl Service {
         }
     }
 
+    /// Write the diagnostics file and show the folder it is in (FR-26).
+    async fn export_diagnostics(&self, serving: Option<&Serving>) -> Result<(), String> {
+        let server = match serving {
+            None => bundle::Server::Stopped,
+            Some(_) if self.state().update == Update::RestorePending => bundle::Server::RestorePending,
+            // A server that hangs is one to write this file about: it is
+            // not waited for long.
+            Some(serving) => match tokio::time::timeout(std::time::Duration::from_secs(5), serving.coordinator.list()).await {
+                Ok(list) => bundle::Server::Serving(list),
+                Err(_) => bundle::Server::Silent,
+            },
+        };
+        let asked = bundle::Asked {
+            config_file: self.cfg_path.clone(),
+            running: serving.map(|serving| serving.cfg.clone()),
+            server,
+            install: self.install.clone(),
+        };
+        let written = tokio::task::spawn_blocking(move || bundle::export(asked)).await.unwrap_or_else(|e| Err(e.to_string()));
+        let path = written.map_err(|why| format!("the diagnostics were not exported: {why}"))?;
+        crate::log_info!("diagnostics: written to {}", path.display());
+        desktop::open_path(path.parent().unwrap_or(&path)).map_err(|why| format!("the diagnostics are written, but their folder was not opened: {why}"))
+    }
+
     /// Carry out a pick. `serving`: the server, if it serves.
     pub async fn handle(&self, pick: ItemId, serving: Option<&Serving>) -> Result<(), String> {
         // What is there for developers is there in Developer mode only,
@@ -332,6 +356,7 @@ impl Service {
         let result = match pick {
             ItemId::OpenLog => desktop::open_path(&applog::file(self.config_dir())),
             ItemId::OpenLogFolder => desktop::open_path(&applog::dir(self.config_dir())),
+            ItemId::ExportDiagnostics => self.export_diagnostics(serving).await,
             ItemId::Open => match serving {
                 Some(serving) => {
                     let address = crate::update::local::address(&serving.cfg.bind, serving.cfg.port);
@@ -506,9 +531,10 @@ mod tests {
     async fn the_log_is_opened_in_developer_mode_only() {
         let f = Fixture::new();
         let service = f.service(false);
-        for pick in [ItemId::OpenLog, ItemId::OpenLogFolder] {
+        for &pick in model::DEVELOPER {
             assert_eq!(service.handle(pick, None).await.unwrap_err(), format!("{} needs Developer mode", pick.name()));
         }
+        assert!(!bundle::dir(&f.dir).exists(), "a pick that does not count writes nothing");
         service.handle(ItemId::Channel, None).await.unwrap();
         // (There is no log here: nothing is opened, and the reason names it.)
         let why = service.handle(ItemId::OpenLog, None).await.unwrap_err();

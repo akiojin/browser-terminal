@@ -39,7 +39,7 @@ const FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A token shorter than this is not looked for in the lines: taking it
 /// out would take the lines apart. (The product's own has 64 characters.)
-const SHORTEST_SECRET: usize = 8;
+pub(crate) const SHORTEST_SECRET: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
