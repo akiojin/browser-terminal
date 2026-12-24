@@ -177,6 +177,17 @@ pub fn entry_beside_the_node_version(install: &Path) -> String {
     )
 }
 
+/// A switch that got past the stop goes on, and the tree that is named has no
+/// command line of the Node version (any more). `way_out`: as above.
+pub fn tree_is_gone(tree: &Path, way_out: &str) -> String {
+    let gone = if way_out.is_empty() { String::new() } else { format!(" {way_out}") };
+    format!(
+        "{} is not there. If the Node version was moved, name its tree as it is now. If it is gone:{gone} Run the installer again without --from-node. \
+         Nothing was changed.",
+        tree.join(super::node::CLI).display()
+    )
+}
+
 /// The entry for a terminal.
 pub const BT: &str = if cfg!(windows) { "bt.exe" } else { "bt" };
 

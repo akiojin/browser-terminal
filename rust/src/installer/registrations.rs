@@ -152,7 +152,8 @@ pub fn way_out(found: &Found, install: &Path, cli: &Path) -> String {
     let (task, older) = (has(TASK_IS), has(NODE_SERVER_AGENT));
     let mut steps = Vec::new();
     if task {
-        steps.push(format!("run `node \"{}\" autostart off`", cli.display()));
+        // (Without the Node version's tree, the system's own command.)
+        steps.push(if cli.is_file() { format!("run `node \"{}\" autostart off`", cli.display()) } else { format!("run `schtasks /delete /tn {NODE_TASK}`") });
     }
     if older {
         steps.push(format!("move {NODE_SERVER_AGENT}.plist out of the LaunchAgents directory"));
@@ -360,7 +361,8 @@ mod way_out_tests {
     #[test]
     fn only_what_the_entry_does_not_replace_is_taken_away_by_other_means() {
         let install = Path::new("the install");
-        let cli = Path::new("tree/src/tray.js");
+        // (A file that is there.)
+        let cli = &std::env::current_exe().unwrap();
         let said = |node: &[&str], entry: bool| way_out(&Found { node: node.iter().map(|one| one.to_string()).collect(), entry, ..Found::default() }, install, cli);
         let older = format!("the LaunchAgent {NODE_SERVER_AGENT:?} (/x/y.plist)");
         assert_eq!(said(&[], false), "");
@@ -371,6 +373,8 @@ mod way_out_tests {
         // The Node version's command takes the entry's registration as well.
         let task = said(&["the scheduled task \"browser-terminal\""], true);
         assert!(task.contains("autostart off`, then run") && task.contains("autostart on"), "{task}");
+        let gone = way_out(&Found { node: vec!["the scheduled task \"browser-terminal\"".into()], ..Found::default() }, install, Path::new("no/src/tray.js"));
+        assert!(gone.contains("schtasks /delete /tn browser-terminal") && !gone.contains("autostart off"), "{gone}");
     }
 }
 

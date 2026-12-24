@@ -559,7 +559,9 @@ fn switch_inside_node(reports_pid: bool) {
     // Otherwise the prompt must explain how to resume before asking.
     #[cfg(target_os = "macos")]
     inside("no-lsof", true);
-    assert_eq!(world.record(), Some(record));
+    // (Up to the plan the steps are gone through again.)
+    let again = world.record().unwrap();
+    assert_eq!((again.reached, again.initial, again.backup), (record.reached, record.initial, None));
 
     // The same command outside the session completes the switch.
     let (code, said) = world.switch(&[]);
@@ -1975,6 +1977,139 @@ fn a_switch_that_goes_on_does_not_stop_a_rust_version_in_the_node_versions_place
     let (code, said) = world.switch(&[]);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(world.run_value(), Some(world.entry_command()));
+}
+
+/// The Node version was put back by a failure, used since, and stopped: the
+/// copy the switch keeps is of the store the Rust version takes over, not the
+/// one an earlier attempt made.
+#[test]
+fn a_later_attempt_keeps_a_copy_of_the_store_as_it_is_then() {
+    for declined in [true, false] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "start")]);
+        assert_eq!(code, Some(1), "{said}");
+        let first = world.record().unwrap().backup.unwrap();
+        if declined {
+            let tree = world.node_tree.to_string_lossy().into_owned();
+            let (code, said) = world.install(&["--from-node", &tree], &[]);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("not confirmed"), "{said}");
+        }
+        let store = STORE.replace("\"build\"", "\"since then\"");
+        fs::write(world.store(), &store).unwrap();
+        world.node(&["stop"]);
+        wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "declined {declined}: {said}");
+        world.assert_switched();
+        let copy = world.record().unwrap().backup.unwrap();
+        assert_ne!(copy, first, "declined {declined}");
+        assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), store, "declined {declined}");
+        assert_eq!(fs::read_to_string(first.join("sessions.json")).unwrap(), STORE, "the earlier copy stays");
+    }
+}
+
+/// The look at the store (step 3) is made again by a run that goes on: a
+/// store the Rust version cannot read stops it before the Node version is.
+#[test]
+fn a_switch_that_goes_on_looks_at_the_store_again() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "planned")]);
+    assert_eq!(code, Some(97), "{said}");
+    fs::write(world.store(), "{ not json").unwrap();
+    let node = world.node_server();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(world.node_server(), node, "the Node version was not stopped: {said}");
+    world.assert_node_as_before(&registration);
+    assert_eq!(fs::read_to_string(world.store()).unwrap(), "{ not json");
+}
+
+/// After the stop, the user started the Rust version by hand, from outside
+/// this install: a run that goes on neither ends it nor takes it for its own.
+#[test]
+fn a_rust_version_started_by_hand_is_not_ended_by_a_switch_that_goes_on() {
+    for (begun_by, fail) in [(browser_terminal::VERSION, ""), (OLDER, "upgrade-place")] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let registration = world.run_value();
+        let by = if begun_by == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let tree = world.node_tree.to_string_lossy().into_owned();
+        let (code, said) = world.install_by(&by, &["--from-node", &tree, "--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "node-stopped")]);
+        assert_eq!(code, Some(97), "{begun_by}: {said}");
+        let by_hand = world.root.join("by hand");
+        fs::create_dir_all(&by_hand).unwrap();
+        let file = by_hand.join(layout::PRODUCT_FILE);
+        fs::copy(PRODUCT, &file).unwrap();
+        let pid = world.start_loose(&file, browser_terminal::VERSION);
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", fail)]);
+        assert_eq!(code, Some(1), "{begun_by}: {said}");
+        assert!(said.contains("not seen to be the Node version") && said.contains("by hand"), "{begun_by}: {said}");
+        assert_eq!((world.rust_pid(), world.run_value()), (pid, registration), "{begun_by}");
+        world.kill_rust();
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{begun_by}: {said}");
+        assert_eq!(world.run_value(), Some(world.entry_command()), "{begun_by}");
+    }
+}
+
+/// The Rust version the switch started is alive and does not serve on the
+/// port: said at once, and the Node version is not started next to it.
+#[test]
+fn a_switch_that_goes_on_says_to_quit_a_rust_version_that_does_not_serve() {
+    let mut world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "serving")]);
+    assert_eq!(code, Some(97), "{said}");
+    let pid = world.rust_pid();
+    let port = unused_port();
+    let config = fs::read_to_string(world.config()).unwrap();
+    fs::write(world.config(), config.replace(&format!("port = {}", world.port), &format!("port = {port}"))).unwrap();
+    world.port = port;
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Quit it") && !said.contains("did not answer"), "{said}");
+    assert!(world.still_runs(pid) && world.who() == Who::Nobody);
+    World::kill(pid);
+    wait_for("the product to be gone", Duration::from_secs(20), || !world.still_runs(pid));
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
+/// The Node version's tree was moved, or is gone, after the stop.
+#[test]
+fn a_switch_goes_on_with_a_tree_that_was_moved_and_names_the_way_out_of_one_that_is_gone() {
+    for moved in [true, false] {
+        let mut world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "start")]);
+        assert_eq!(code, Some(1), "{said}");
+        world.node(&["stop"]);
+        wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+        let now = world.root.join("moved tree");
+        fs::rename(&world.node_tree, &now).unwrap();
+        // The tree as it was: nothing is done with it.
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("name its tree as it is now") && said.contains("autostart on") && said.contains("Nothing was changed."), "{said}");
+        assert_eq!(world.who(), Who::Nobody);
+        if moved {
+            world.node_tree = now;
+            let (code, said) = world.switch(&[]);
+            assert_eq!(code, Some(0), "{said}");
+            world.assert_switched();
+        } else {
+            world.bt(&["autostart", "on"]);
+            let (code, said) = world.install(&["--yes"], &[]);
+            assert_eq!(code, Some(0), "{said}");
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+            assert_eq!(world.run_value(), Some(world.entry_command()));
+        }
+    }
 }
 
 // ---- the tests' own cleanup ----

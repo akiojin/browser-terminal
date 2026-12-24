@@ -1408,7 +1408,8 @@ the way, an older version in the install is brought up on the way, and the
 Rust version restores the sessions the Node version saved last. (Step 1 above
 has to be done: with the entry still registered the installer says so and
 changes nothing.) What holds the port is stopped only where the system says
-that it is a `node` program.
+that it is a `node` program — on Windows, all that listens on that port
+number, since the Node version's `stop` ends all of it.
 
 ### By hand
 
