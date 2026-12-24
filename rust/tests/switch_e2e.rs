@@ -2289,3 +2289,99 @@ fn supervisor_state_on_resume_leaves_node_and_the_store_untouched() {
     assert_eq!(tree(&world.config_dir), before);
     world.assert_node_as_before(&registration);
 }
+
+/// The tree is gone and the install holds a version this installer does not
+/// replace: the way out ends in that version, not in a refusal.
+#[test]
+fn with_the_tree_gone_the_installed_version_goes_on_where_it_is_newer() {
+    let world = World::with_node_data();
+    let by = world.versioned(NEWER);
+    let (code, said) = world.install_by(&by, &[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.wait_serving(NEWER);
+    registry::remove(&world.place()).unwrap();
+    world.kill_any();
+    world.node_running_and_registered();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    let installed = layout::product_path(&world.install, selection::read(&world.install).unwrap().confirmed());
+    let run = format!("the installed version, which this installer does not replace: \"{}\" install --dir \"{}\"", installed.display(), world.install.display());
+    assert!(said.contains(&run) && !said.contains("run the installer again without"), "{said}");
+    // What it says, done: the server is ended, the entry registered, …
+    let server = world.node_server().unwrap();
+    assert!(said.contains(&format!("End its server (pid {}).", server.pid)), "{said}");
+    server.kill();
+    wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+    world.bt(&["autostart", "on"]);
+    // … and the installed version run.
+    let (code, said) = world.install_by(&installed, &[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.wait_serving(NEWER);
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+    world.kill_any();
+}
+
+/// What serves and is not a `node` program is never called the Node version's
+/// server, whatever tree was named.
+#[test]
+fn with_a_mistyped_tree_what_is_not_node_is_named_by_its_program() {
+    let world = World::with_node_data();
+    world.node(&["autostart", "on"]);
+    let loose = world.versioned("0.9.0");
+    let pid = world.start_loose(&loose, "0.9.0");
+    let mistyped = format!("{}x", world.node_tree.display());
+    let (code, said) = world.install(&["--from-node", &mistyped, "--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("End its server") && said.contains("browser-terminal") && said.contains(&format!("(pid {pid})")) && said.contains("tray menu's Quit"), "{said}");
+    assert!(said.contains("download 0.9.0"), "{said}");
+    world.kill_any();
+}
+
+/// A switch is under way and the tree is mistyped: the right one is named,
+/// wherever the switch was cut off.
+#[test]
+fn with_a_mistyped_tree_the_one_of_the_switch_under_way_is_named() {
+    for point in ["planned", "stopping-node", "node-stopped"] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{said}");
+        let mistyped = format!("{}x", world.node_tree.display());
+        let (code, said) = world.install(&["--from-node", &mistyped, "--yes"], &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("A switch from {} was begun here", world.node_tree.display())), "{point}: {said}");
+    }
+}
+
+/// The tree is gone and the login starts another install: that one's
+/// registration is not taken over on the way.
+#[test]
+fn with_the_tree_gone_another_install_registered_is_said_first() {
+    let world = World::back_to_node(false, true, &[]);
+    let other = world.root.join("other install");
+    fs::create_dir_all(&other).unwrap();
+    for entry in ENTRY_FILES {
+        fs::copy(world.install.join(entry), other.join(entry)).unwrap();
+    }
+    registry::write(&world.place(), &world.entry_command().replace(&world.install.display().to_string(), &other.display().to_string())).unwrap();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("from another install") && !said.contains("autostart on"), "{said}");
+}
+
+/// Cut off before the selection record was written, the install's commands do
+/// nothing yet: they are not named.
+#[test]
+fn with_the_tree_gone_an_install_without_its_record_is_not_told_to_register() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "placed")]);
+    assert_eq!(code, Some(97), "{said}");
+    fs::remove_file(world.install.join(selection::FILE_NAME)).unwrap();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("autostart on"), "{said}");
+}

@@ -140,7 +140,8 @@ impl Found {
 
 /// The login (also) starts the Node version, and the switch cannot take that
 /// away: how to; empty where nothing of the Node version is registered. Where
-/// the Rust version is in `install`, the entry's own command replaces what is
+/// the Rust version is in `install` (with its selection record, without which
+/// its commands do nothing), the entry's own command replaces what is
 /// under the product's name; otherwise that is taken away, and a first install
 /// registers the entry. The Node version's `autostart off` is named for the
 /// scheduled task alone, which only that takes away: on macOS it unloads the
@@ -163,7 +164,7 @@ pub fn way_out(found: &Found, place: &Place, install: &Path, cli: &Path) -> Stri
     if older {
         steps.push(format!("move {NODE_SERVER_AGENT}.plist out of the LaunchAgents directory"));
     }
-    if entry.is_file() {
+    if entry.is_file() && bt_install::selection::read(install).is_ok() {
         if task || !found.entry {
             steps.push(format!("run `\"{}\" autostart on`", entry.display()));
         }
@@ -376,6 +377,7 @@ mod way_out_tests {
         let root = super::super::testing::Scratch::new("way-out");
         let install = root.path();
         std::fs::write(install.join(super::super::upgrade::BT), "").unwrap();
+        bt_install::selection::write(install, &bt_install::selection::Selection::new(bt_install::selection::Slot::A, None).unwrap()).unwrap();
         // (A file that is there.)
         let cli = &std::env::current_exe().unwrap();
         let place = autostart::Place { key: "the key".into(), value: "the.value".into() };

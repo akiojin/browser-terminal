@@ -1085,15 +1085,21 @@ fn another_version_installed(dir: &Path, this: &Path) -> Result<Option<Selection
 /// The version that is installed is one this installer does not replace
 /// (FR-19): its own file makes the switch, or goes on with it.
 fn refuse_the_installed(options: &Options, node: &NodeInstall) -> Result<(), String> {
-    let Some(record) = another_version_installed(&options.dir, &this_file()?)? else { return Ok(()) };
+    match the_installed_stays(options)? {
+        Some((installed, why)) => Err(upgrade::switch_with_the_installed(&why, &installed, &options.dir, node)),
+        None => Ok(()),
+    }
+}
+
+/// The file of the installed version and why this installer does not replace
+/// it, where that is so.
+fn the_installed_stays(options: &Options) -> Result<Option<(PathBuf, String)>, String> {
+    let Some(record) = another_version_installed(&options.dir, &this_file()?)? else { return Ok(None) };
     let installed = layout::product_path(&options.dir, record.confirmed());
     let version = install::probe_product(&installed, install::PROBE_TIMEOUT).map_err(|why| {
         format!("what is installed in {} (slot {}) does not say which version it is: {why}. Nothing was changed.", options.dir.display(), record.confirmed())
     })?;
-    match upgrade::refusal(&version, crate::update::build::version(), &options.dir) {
-        Some(why) => Err(upgrade::switch_with_the_installed(&why, &installed, &options.dir, node)),
-        None => Ok(()),
-    }
+    Ok(upgrade::refusal(&version, crate::update::build::version(), &options.dir).map(|why| (installed, why)))
 }
 
 /// The install holds an older version: it is brought up — files and record
@@ -1122,16 +1128,23 @@ fn no_command_line_there(options: &Options, node: &NodeInstall, machine: &Machin
     let answered = machine.answerer();
     let serving = match machine.seen_from(&options.dir, answered.clone()) {
         Serving::Nobody | Serving::Ours { .. } => None,
-        _ => Some(machine.pids_on_the_port(&answered)),
+        _ => {
+            let images = machine.images_on_the_port(&answered);
+            let is_node = may_be_stopped(&images, cfg!(windows));
+            Some(upgrade::OnThePort { pids: machine.pids_on_the_port(&answered), images, is_node })
+        }
     };
     let begun_from = begun_from.filter(|tree| tree.join(node::CLI).is_file());
-    upgrade::no_command_line_there(node, begun_from, serving.as_deref(), &registrations::way_out(found, &machine.place, &options.dir, &node.cli()))
+    // (Where that cannot be told, the installer run without --from-node says it.)
+    let installed = the_installed_stays(options).ok().flatten().map(|(file, _)| file);
+    let way_out = registrations::way_out(found, &machine.place, &options.dir, &node.cli());
+    upgrade::no_command_line_there(node, begun_from, serving.as_ref(), &way_out, &options.dir, installed.as_deref())
 }
 
 /// Step 1: is everything as the switch needs it? Changes nothing, starts
-/// and stops nothing. Returns how things are. `recorded`: a switch was
-/// begun here already.
-fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: bool) -> Result<Initial, String> {
+/// and stops nothing. Returns how things are. `recorded`: the switch that
+/// was begun here already.
+fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: Option<&Record>) -> Result<Initial, String> {
     let nothing = "Nothing was changed.";
     // What the login starts comes first: where that is the Rust version,
     // nothing said about the Node version's tree would be of use — or safe.
@@ -1146,7 +1159,11 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: boo
         return Err(node::no_command_line(&node.tree, &version, &found.node));
     }
     if !node.cli().is_file() {
-        return Err(no_command_line_there(options, node, machine, &found, None));
+        if let Some(other) = &found.elsewhere {
+            return Err(upgrade::registered_elsewhere(other, &options.dir));
+        }
+        let begun_from = recorded.filter(|record| record.reached != Reached::Done).map(|record| record.initial.node_tree.as_path());
+        return Err(no_command_line_there(options, node, machine, &found, begun_from));
     }
     let loaded = config::load_existing(&machine.config_file)
         .map_err(|e| format!("the config {}: {}. {nothing}", machine.config_file.display(), e.without_content()))?;
@@ -1192,7 +1209,7 @@ fn check(options: &Options, node: &NodeInstall, machine: &Machine, recorded: boo
     }
     refuse_the_installed(options, node)?;
     if machine.in_node_session(who) {
-        return Err(session::warning(&node.tree, recorded));
+        return Err(session::warning(&node.tree, recorded.is_some()));
     }
     Ok(Initial { node_tree: node.tree.clone(), config: machine.config_file.clone(), node_running, node_registered: found.node_registered() })
 }
@@ -1571,7 +1588,7 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
         Some(record) => record.reached <= Reached::Planned || node_serves(machine),
     };
     let mut record = if anew {
-        let initial = check(options, &node, machine, recorded.is_some())?;
+        let initial = check(options, &node, machine, recorded.as_ref())?;
         say(format!(
             "step 1: the Node version in {} is {} and {} for the login",
             node.tree.display(),
