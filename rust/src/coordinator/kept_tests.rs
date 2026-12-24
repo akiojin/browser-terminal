@@ -19,6 +19,7 @@ pub(super) struct Holder {
     lock: Mutex<Option<Option<Lock>>>,
     /// Its program is not there yet.
     starting: std::sync::atomic::AtomicBool,
+    away: Mutex<Option<crate::pty::Away>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -35,6 +36,7 @@ impl Holder {
             gone: Mutex::default(),
             lock: Mutex::default(),
             starting: Default::default(),
+            away: Mutex::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -166,7 +168,8 @@ fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> R
     let left = holders.iter().map(|h| {
         let (id, now) = (h.id.clone(), left(h.clone()));
         *h.gone.lock().unwrap() |= matches!(now, LeftNow::Gone);
-        Left { id, now }
+        let away = *h.away.lock().unwrap();
+        Left { id, now, away }
     });
     *rig.backend.left.lock().unwrap() = Some(left.collect());
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
@@ -1091,6 +1094,60 @@ fn a_tab_whose_shell_does_not_come_after_all_stays_and_can_be_started() {
     rig.core.manage("/profiles/start", start, None).unwrap();
     rig.emit(0, PtyEvent::NotStarted("late".into()));
     assert!(rig.list()[0].alive);
+}
+
+/// BT-005 FR-19: for how long there was no bt, and what ran on. Not after a
+/// handover, which takes a moment and is told of otherwise.
+#[test]
+fn the_time_without_a_bt_is_told_once() {
+    let ago = |secs| std::time::SystemTime::now() - Duration::from_secs(secs);
+    let away = |secs, let_go, over| {
+        Some(crate::pty::Away {
+            since: ago(secs),
+            let_go,
+            over,
+        })
+    };
+    for (first, second, told) in [
+        (away(600, false, false), away(599, false, true), true),
+        (away(3, false, false), None, true),
+        (away(3, true, false), away(2, true, false), false),
+        (away(90, true, false), None, true),
+        (None, None, false),
+    ] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let ids = [rig.attach_new().session(), rig.attach_new().session()];
+        writes(&mut rig, 0, b"a");
+        writes(&mut rig, 1, b"b");
+        save(&mut rig, &p);
+        *holder(&rig, 0).away.lock().unwrap() = first;
+        *holder(&rig, 1).away.lock().unwrap() = second;
+        let mut rig = after(&p, rig, here);
+        let lines = p.audit_lines();
+        let lines: Vec<_> = lines
+            .iter()
+            .filter(|l| l.contains("was not there"))
+            .collect();
+        assert_eq!(lines.len(), usize::from(told), "{lines:?}");
+        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let shown = client.drain();
+        let hello = shown.iter().find_map(|o| match o {
+            Outbound::Text(t) if t.contains("replay_bytes") => serde_json::from_str::<Json>(t).ok(),
+            _ => None,
+        });
+        let absence = &hello.unwrap()["absence"];
+        assert_eq!(!absence.is_null(), told, "{absence}");
+        if first.is_some_and(|a| a.since < ago(500)) {
+            let at = |id: &str| lines[0].find(id).unwrap();
+            let ended = lines[0].find("ended meanwhile").unwrap();
+            assert!(at(&ids[0]) < ended && ended < at(&ids[1]), "{lines:?}");
+            assert_eq!(absence["kept"].as_array().unwrap().len(), 1);
+            assert_eq!(absence["ended"].as_array().unwrap().len(), 1);
+            let lasted = absence["to"].as_i64().unwrap() - absence["from"].as_i64().unwrap();
+            assert!((600_000..630_000).contains(&lasted), "{lasted}");
+        }
+    }
 }
 
 /// The audit of #408, A: the tab is open by the time it is known that nothing

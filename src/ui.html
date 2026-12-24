@@ -6150,6 +6150,27 @@ function noteKeeps() {
   storeSetting(KEEPS_TOLD_KEY, "1");
   tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
 }
+// There was no server for a while, and sessions ran on (BT-005 FR-19): said
+// once in each browser.
+const ABSENCE_TOLD_KEY = "bt.absenceTold";
+function noteAbsence(absence) {
+  if (document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
+  storeSetting(ABSENCE_TOLD_KEY, String(absence.to));
+  tabNote(absenceNote(absence));
+  return true;
+}
+function absenceNote({ from, to, kept, ended }) {
+  const minutes = Math.round((to - from) / 60000);
+  const lasted = minutes < 1 ? "less than a minute"
+    : minutes < 120 ? minutes + (minutes === 1 ? " minute" : " minutes")
+    : Math.round(minutes / 60) + " hours";
+  const until = new Date(to).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const some = (names) => names.slice(0, 5).join(", ") + (names.length > 5 ? " and " + (names.length - 5) + " more" : "");
+  let text = "bt was not running for " + lasted + ", until " + until + ".";
+  if (kept.length) text += " Still running from before: " + some(kept) + ".";
+  if (ended.length) text += " Ended meanwhile: " + some(ended) + ".";
+  return text;
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7685,6 +7706,7 @@ function connect() {
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
           if (sessionHeld(msg)) tabNote(heldNote(msg.held));
+          else if (msg.absence && noteAbsence(msg.absence)) { /* (one note at a time) */ }
           else if (msg.keeps === true) noteKeeps();
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None

@@ -291,9 +291,11 @@ impl PtyBackend for Backend {
         let _ = std::fs::remove_dir(&host.records);
         let _ = std::fs::remove_dir(host.records.parent().unwrap());
         let left = found.into_iter().map(|found| {
+            let mut away = None;
             let now = match (found.now, found.birth) {
                 (Now::Gone, _) => LeftNow::Gone,
-                (Now::Here(status), Some(birth)) => {
+                (Now::Here(status, since), Some(birth)) => {
+                    away = since;
                     let (ops, rx) = mpsc::channel();
                     let seat = Arc::new(Seat {
                         host: host.clone(),
@@ -318,12 +320,13 @@ impl PtyBackend for Backend {
                     seats.insert(found.seat.clone(), seat.clone());
                     LeftNow::Here(seat)
                 }
-                (Now::Here(_), None) => LeftNow::Unsure("it has no identity".into()),
+                (Now::Here(..), None) => LeftNow::Unsure("it has no identity".into()),
                 (Now::Unsure(why), _) => LeftNow::Unsure(why),
             };
             Ok(Left {
                 id: found.seat,
                 now,
+                away,
             })
         });
         left.collect()

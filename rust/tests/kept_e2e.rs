@@ -511,6 +511,42 @@ fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
     product.nothing_is_left();
 }
 
+/// BT-005 FR-19, AC-13: after the host was lost, the next one says for how long
+/// there was none, and which tabs went on.
+#[test]
+fn the_time_without_a_host_is_told() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    let told = |product: &Product| {
+        let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap_or_default();
+        audit.matches("bt was not there from").count()
+    };
+    product.type_line(&id, "echo he''re");
+    product.wait("no shell", || product.text(&id).contains("here"));
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    assert_eq!(told(&product), 0);
+    for n in 1..=2 {
+        product.lose_the_host();
+        thread::sleep(Duration::from_secs(2));
+        product.start();
+        product.wait("not told", || told(&product) == n);
+        let page = Page::open(&product, &id);
+        product.wait("no hello", || page.shown().contains("\"replay_bytes\""));
+        let shown = page.shown();
+        assert!(shown.contains("\"absence\":{\"from\":"), "{shown}");
+    }
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap();
+    assert_eq!(
+        audit
+            .matches(&format!("({id}); ended meanwhile: none"))
+            .count(),
+        2,
+        "{audit}"
+    );
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+}
+
 /// The audit of #408, A: where no holder can be started a tab opens as it did
 /// before there were any, also after a restart. What is kept already goes on,
 /// and new ones are kept again as soon as that can be.

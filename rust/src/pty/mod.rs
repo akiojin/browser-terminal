@@ -161,6 +161,16 @@ pub struct Left {
     /// The seat: the session's id.
     pub id: String,
     pub now: LeftNow,
+    pub away: Option<Away>,
+}
+/// How long nobody had it, as its holder says (BT-005 FR-19).
+#[derive(Debug, Clone, Copy)]
+pub struct Away {
+    pub since: std::time::SystemTime,
+    /// The host before gave it up for the next one, and was not lost.
+    pub let_go: bool,
+    /// Its program has ended.
+    pub over: bool,
 }
 pub enum LeftNow {
     /// It is there, or its end is: [`PtyBackend::resume`].

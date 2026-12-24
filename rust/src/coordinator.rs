@@ -560,6 +560,10 @@ struct Hello<'a> {
     /// Not there: they end with it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     keeps: bool,
+    /// There was no bt for a while before this one, and terminals were kept
+    /// (BT-005 FR-19).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absence: Option<&'a kept::Absence>,
 }
 
 /// To every page, when what is on of the experiments has changed.
@@ -1264,6 +1268,10 @@ pub struct Core {
     opening: Option<bool>,
     /// Kept shells that ended while a handover is under way.
     ended: Vec<String>,
+    /// What the holders said of the time before this host, until the tabs are
+    /// there again; and what is told of it.
+    away: Vec<(String, crate::pty::Away)>,
+    absence: Option<kept::Absence>,
     /// New tabs whose first save is under way.
     waiting: Vec<created::Waiting>,
     /// Those that are open and not in the store.
@@ -1328,6 +1336,8 @@ impl Core {
             restore_executed: false,
             over: Vec::new(),
             ended: Vec::new(),
+            away: Vec::new(),
+            absence: None,
             opening: None,
             waiting: Vec::new(),
             unsaved: Vec::new(),
@@ -2347,6 +2357,7 @@ impl Core {
             assignment: &session.binding.assignment,
             experiments: &self.experiments,
             keeps: self.backend.keeps(),
+            absence: self.absence.as_ref(),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -3385,6 +3396,7 @@ impl Core {
         }
         let found = self.sessions.iter().any(|s| s.kept.is_some()) || !kept.is_empty();
         self.left_over(kept);
+        self.note_absence();
         self.tidy_groups();
         self.restore_executed = true;
         if !self.saves_blocked && self.cfg.store.is_some() { self.prune_deleted_profiles(); }

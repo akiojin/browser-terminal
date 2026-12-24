@@ -36,7 +36,7 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 pub mod transport;
@@ -207,6 +207,9 @@ struct Reply {
     payload: u32,
     /// What could not be ended.
     why: Option<String>,
+    /// How long no host has followed the output.
+    #[serde(default)]
+    away_ms: Option<u64>,
 }
 
 /// In the folder of a seat whose program could not be started: why.
@@ -536,6 +539,9 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
+    /// Since when no host has followed the output. A host always does,
+    /// until it has read the end.
+    alone: Mutex<Option<SystemTime>>,
 }
 
 struct Seat {
@@ -565,6 +571,7 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
+            alone: Mutex::new(Some(SystemTime::now())),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -650,7 +657,9 @@ impl Seat {
             },
         }
         let output = kept.output.lock().unwrap();
+        let alone = *kept.alone.lock().unwrap();
         let reply = Reply {
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
             status: self.status(birth),
             done,
             witness,
@@ -898,6 +907,7 @@ mod tests {
                 output: Mutex::new(Output::new([0; 16], 0, LIMITS, Keep::Memory)),
                 grown: Condvar::new(),
                 files: files::Files::new(&dir),
+                alone: Mutex::new(None),
             }),
             exit,
             exited: false,
