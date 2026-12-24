@@ -312,6 +312,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         "generation",
         "startup",
         NOT_STARTED,
+        left::SHELL,
         "finished",
         "result",
         "intent",
@@ -461,6 +462,7 @@ mod tests {
             "secret",
             "generation",
             "startup",
+            left::SHELL,
             "finished",
             "result",
             "intent",
@@ -525,7 +527,7 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup"] {
+            for name in ["secret", "generation", "startup", left::SHELL] {
                 fs::write(dir.join(name), []).unwrap();
             }
             fs::create_dir(dir.join(super::super::files::DIR)).unwrap();

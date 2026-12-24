@@ -142,7 +142,7 @@ fn speed(backend: &dyn pty::PtyBackend, area: &Path) -> io::Result<serde_json::V
         let bytes = match event {
             PtyEvent::Output(bytes) => bytes,
             PtyEvent::Kept(chunk) => chunk.bytes,
-            PtyEvent::Exited => return,
+            PtyEvent::Exited | PtyEvent::NotStarted(_) => return,
         };
         let _ = tx.lock().unwrap().send((Instant::now(), bytes));
     });

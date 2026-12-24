@@ -58,6 +58,8 @@ pub mod recovery_record;
 
 // Used only for tabs whose PTY a holder keeps. No ordinary build has any.
 pub mod recovery;
+mod unwritten;
+pub use unwritten::Unwritten;
 
 /// The index, next to the format 1 store at `store`.
 pub fn index_path(store: &Path) -> PathBuf {
@@ -1054,7 +1056,7 @@ impl OpenSave {
     /// let go since (`self.start` has moved past it): the file is the
     /// whole history (Issue #140), and these bytes are nowhere else.
     pub fn take_over(&mut self, earlier: &OpenSave) -> bool {
-        if self.from > earlier.from && earlier.end() != self.from {
+        if self.from > earlier.end() {
             return false;
         }
         let mut marks = earlier.marks.clone();
@@ -1068,7 +1070,8 @@ impl OpenSave {
             return true; // begins where the earlier one began, or before
         }
         let mut bytes = Vec::with_capacity(earlier.bytes.len() + self.bytes.len());
-        bytes.extend_from_slice(&earlier.bytes);
+        // (What both bring is the same.)
+        bytes.extend_from_slice(&earlier.bytes[..(self.from - earlier.from) as usize]);
         bytes.extend_from_slice(&self.bytes);
         self.bytes = bytes;
         self.from = earlier.from;
@@ -1284,6 +1287,10 @@ pub struct Writer {
     /// offset up to which they were good before. What lies behind it may be
     /// right to read and never get to the disk, however often it is flushed.
     suspect: HashMap<String, u64>,
+    /// The open histories that the last save could not write.
+    failed: HashSet<String>,
+    /// The last save got as far as its index.
+    indexed: bool,
 }
 
 /// What a save must leave of a history that a recovery record speaks of.
@@ -1313,7 +1320,7 @@ mod fault {
     }
 }
 #[cfg(test)]
-mod fault;
+pub(crate) mod fault;
 
 fn write_private(path: &Path, parts: &[&[u8]]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
@@ -1384,6 +1391,8 @@ impl Writer {
             proofs: HashMap::new(),
             flushed: HashSet::new(),
             suspect: HashMap::new(),
+            failed: HashSet::new(),
+            indexed: false,
         }
     }
 
@@ -1470,7 +1479,7 @@ impl Writer {
     /// A writer for the same store that knows nothing of what is on disk
     /// (the files were moved away).
     pub fn fresh(&self) -> Writer {
-        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
+        Writer { files: HashMap::new(), past: HashSet::new(), doomed: HashSet::new(), pieces: None, marks_stale: HashSet::new(), ends: HashSet::new(), marks_joined: HashSet::new(), proofs: HashMap::new(), flushed: HashSet::new(), suspect: HashMap::new(), failed: HashSet::new(), indexed: false, free: self.free.clone(), valve: self.valve.clone(), index: self.index.clone(), dir: self.dir.clone(), migrated_from: self.migrated_from.clone(), resync: self.resync.clone() }
     }
 
     pub fn set_migrated_from(&mut self, stamp: Option<V1Stamp>) {
@@ -1640,11 +1649,11 @@ impl Writer {
                 self.files[&name]
             }
             // It begins behind the file's end, and it is all there is
-            // (`from == start`): nothing will ever bridge the two. The
+            // (`from <= start`): nothing will ever bridge the two. The
             // file is kept, as an earlier piece. (Unless a holder still has
             // what is missing: then it has to be brought.)
             Some(state)
-                if open.from == open.start
+                if open.from <= open.start
                     && open.from > state.origin + state.len
                     && self.proofs.get(&name).is_none_or(|proof| open.from <= proof.reached) =>
             {
@@ -1839,6 +1848,8 @@ impl Writer {
 
     /// Write `snapshot`: the histories first, then the index.
     pub fn save(&mut self, snapshot: &Snapshot) -> io::Result<Saved> {
+        self.failed.clear();
+        self.indexed = false;
         create_private_dir(&self.dir)?;
         self.judge();
         let mut saved = Saved::default();
@@ -1853,6 +1864,7 @@ impl Writer {
                     self.resync.fetch_add(1, Ordering::AcqRel);
                     let name = file_name("open", &open.id);
                     self.marks_joined.remove(&name);
+                    self.failed.insert(name.clone());
                     let state = self.state(&name);
                     failed.get_or_insert(e);
                     let earlier = self.pieces(&name);
@@ -1989,6 +2001,7 @@ impl Writer {
             }
             return Err(e);
         }
+        self.indexed = true;
         if let Some(dir) = self.index.parent() {
             sync_dir(dir);
         }
