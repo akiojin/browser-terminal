@@ -360,13 +360,17 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     }
     // A holder that has said its word to an older request may be gone before
     // it sees this one. (It looks for this one after its word: see `tell_all`.)
+    // Only what is final: a holder that could not confirm its seat may be
+    // saying more this very moment. What is not carried over can still be
+    // seen by a writer.
     for older in &found {
         for target in request.targets.iter().filter(|t| older.targets.contains(t)) {
-            for name in [target.birth.to_string(), format!("{}{GONE}", target.birth)] {
-                if let Word::Is(said) = word::<serde_json::Value>(&dir(area, older.id).join(&name)) {
-                    // (What is not carried over can still be seen by a writer.)
-                    let _ = save(&own.join(&name), &said);
-                }
+            let (holders, writers) = (target.birth.to_string(), format!("{}{GONE}", target.birth));
+            if let Word::Is(said @ Reclaim { outcome: Outcome::Reclaimed, .. }) = word(&dir(area, older.id).join(&holders)) {
+                let _ = save(&own.join(&holders), &said);
+            }
+            if let Word::Is(said) = word::<Gone>(&dir(area, older.id).join(&writers)) {
+                let _ = save(&own.join(&writers), &said);
             }
         }
     }

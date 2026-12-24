@@ -154,7 +154,10 @@ fn a_word_said_before_is_not_lost_to_a_later_request() {
     let first = asked_by(&area, accepted(&area, &targets), ended());
     reclaim(&area, &targets[0]).unwrap();
     gone(&area.0, targets[1].birth, "looked").unwrap();
+    // (Not final: it stays with the older one.)
+    word_of(&area, &targets[2], &Reclaim { outcome: Outcome::Unconfirmed("a child is left".into()), ..done(Reason::Saved) }).unwrap();
     let second = accepted(&area, &targets);
+    assert_eq!(standing(&area.0, &second).seats[2].1, Seat::Lost);
     assert!(matches!(standing(&area.0, &second).seats[0].1, Seat::Ending(_)));
     holder.end();
     assert_eq!((open(&area, &first), open(&area, &second)), (targets[2..].to_vec(), targets[2..].to_vec()));
