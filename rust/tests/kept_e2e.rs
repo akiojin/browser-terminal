@@ -743,7 +743,7 @@ fn nothing_that_was_started_in_a_tab_outlives_it() {
     let tabs = [product.open(), product.open()];
     let mut all = vec![];
     for id in &tabs {
-        product.type_line(id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+        product.type_line(id, STAYS);
         product.type_line(
             id,
             "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
