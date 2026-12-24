@@ -309,6 +309,8 @@ impl<'a> Controller<'a> {
             .and_then(|intent| {
                 require(open(), CLOSING)?;
                 let reached = self.reach(&dir, &intent, intent.endpoint()?, start)?;
+                #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                fixture::slow(self.area, "slow-reach");
                 // (That can have taken long.)
                 require(open(), CLOSING)?;
                 Ok((reached, intent))

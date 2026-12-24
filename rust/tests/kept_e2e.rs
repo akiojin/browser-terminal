@@ -111,11 +111,22 @@ impl Product {
         while !done() {
             assert!(
                 Instant::now() < until,
-                "{what}\n{}",
-                fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default()
+                "{what}\n{}\n{}",
+                fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default(),
+                self.shown()
             );
             thread::sleep(Duration::from_millis(50));
         }
+    }
+    /// What every tab shows, for the message of a test that failed.
+    fn shown(&self) -> String {
+        let ask = |path: &str| self.call("GET", path, "").unwrap_or_default().1;
+        let all = serde_json::from_slice(&ask("/sessions")).unwrap_or_default();
+        let ids = serde_json::Value::as_array(&all).into_iter().flatten();
+        ids.filter_map(|tab| tab["id"].as_str())
+            .map(|id| ask(&format!("/api/transcript?session={id}&since=0")))
+            .map(|text| String::from_utf8_lossy(&text).into_owned() + "\n")
+            .collect()
     }
     fn call(&self, method: &str, path: &str, body: &str) -> Option<(u16, Vec<u8>)> {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
@@ -684,6 +695,11 @@ fn a_tab_whose_holder_is_gone_gets_a_new_shell() {
     assert_ne!(product.pids(&id)[1], pids[1]);
 }
 
+/// A program that a hang-up doesn't end, and its process id. (No `$!`: the
+/// shell of a Mac, bash 3.2, takes `!-` in a typed line for its history.)
+#[cfg(unix)]
+const STAYS: &str = "sh -c 'trap \"\" HUP; echo child-$$-; exec sleep 300' &";
+
 /// The holder is lost, but something that its program had started runs on:
 /// nothing is started beside that, until it is gone (BT-003 FR-86).
 #[cfg(unix)]
@@ -691,7 +707,7 @@ fn a_tab_whose_holder_is_gone_gets_a_new_shell() {
 fn a_tab_waits_while_something_of_it_still_runs() {
     let mut product = Product::new(true);
     let id = product.open();
-    product.type_line(&id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+    product.type_line(&id, STAYS);
     let mut child = 0;
     product.wait("no child", || {
         let text = product.text(&id);
@@ -944,9 +960,11 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
     #[cfg_attr(not(unix), allow(unused_mut))]
     let mut product = Product::new(true);
     let (id, other) = (product.open(), product.open());
-    product.type_line(&id, "echo here");
-    let shown = |id: &str, word: &str| product.text(id).matches(word).count() >= 2;
-    product.wait("no shell", || shown(&id, "here"));
+    // (What was typed is not what is looked for: whether a shell shows a line
+    // that came before its first prompt differs.)
+    let say = if cfg!(windows) { "echo ('here' + '-2')" } else { "echo here-$((1 + 1))" };
+    product.type_line(&id, say);
+    product.wait("no shell", || product.text(&id).contains("here-2"));
     let holder = product.holder(&id);
     #[cfg(unix)]
     signal(holder, "-KILL");
@@ -962,8 +980,8 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
     product.wait("its record is still there", || {
         fs::read_dir(&records).map_or(0, |d| d.count()) <= 1
     });
-    product.type_line(&other, "echo there");
-    product.wait("the other tab", || shown(&other, "there"));
+    product.type_line(&other, say);
+    product.wait("the other tab", || product.text(&other).contains("here-2"));
     #[cfg(unix)]
     {
         let since = Instant::now();
@@ -980,7 +998,7 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
 fn a_program_that_outlives_its_holder_does_not_hold_the_stop_up() {
     let mut product = Product::new(true);
     let id = product.open();
-    product.type_line(&id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+    product.type_line(&id, STAYS);
     let mut child = 0;
     product.wait("no child", || {
         let text = product.text(&id);
