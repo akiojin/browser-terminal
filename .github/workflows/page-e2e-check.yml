@@ -10,63 +10,6 @@ permissions:
   contents: read
 
 jobs:
-  # The whole of the page's tests, for the change.
-  e2e:
-    name: change ${{ matrix.shard }}/4
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [feature/256-tab-name-first]
-        shard: [1, 2, 3, 4]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.ref }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - run: cargo build --locked
-        working-directory: rust
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npx playwright test --shard=${{ matrix.shard }}/4
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: e2e-change-${{ matrix.shard }}
-          path: test-results/
-          if-no-files-found: ignore
-  # The one that failed once with the change and not on develop: 30 times on each.
-  folded:
-    name: folded group x30 (${{ matrix.ref }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        ref: [feature/256-tab-name-first, develop]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.ref }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: rust
-      - run: cargo build --locked
-        working-directory: rust
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - run: npm ci
-      - run: npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=30
   # The page of the first commit with the tests of the last: is the number split there?
   before:
     name: number split before the fix
@@ -81,6 +24,7 @@ jobs:
           ref: ${{ matrix.ref }}
           fetch-depth: 0
           persist-credentials: false
+      - run: git checkout d1e1d6e -- src/ui.html
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
@@ -90,5 +34,4 @@ jobs:
         with:
           node-version: 22
       - run: npm ci
-      - run: git checkout d1e1d6e -- src/ui.html
       - run: npx playwright test tests/e2e/tabs.spec.js -g "a tab shows its shell number"
