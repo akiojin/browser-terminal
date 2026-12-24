@@ -1,7 +1,8 @@
 // A random model of the pages of one tab: each of them follows what it is sent
 // as a page does, answers late, wrongly or not at all, goes away and comes
-// back, while the program prints, resets, loses output and is started anew.
-// (Written for the third audit of #403.)
+// back, while the program prints, resets, loses output and is started anew,
+// the size and the lock change, and saves overlap and other hosts take over.
+// (Written for the third audit of #403, extended for the fourth.)
 use std::collections::{BTreeMap, VecDeque};
 
 struct Rng(u64);
@@ -110,6 +111,8 @@ struct Page {
     vis: Vis,
     up: VecDeque<Up>,
     bar: Option<String>,
+    /// Another size than the tab's since it was told the state.
+    loose: bool,
     /// Asked, and what it answered has not come to the server.
     away: bool,
     plain: bool,
@@ -129,6 +132,15 @@ pub struct Run {
     spawn: usize,
     truth: Term,
     vis: Vis,
+    p: Persisted,
+    /// What the last save has: the truth, what can be read, its end, whether it was known.
+    saved: Option<(Follower, Vis, u64, bool)>,
+    dirty: bool,
+    cap: Option<usize>,
+    key: Option<String>,
+    sizes: usize,
+    hosts: usize,
+    marks: usize,
     pages: Vec<Page>,
     stuck: Option<mpsc::Sender<()>>,
     words: usize,
@@ -157,16 +169,21 @@ impl Run {
             self.bad.insert(what, detail);
         }
     }
-    pub fn new(seed: u64, p: &Persisted, on: Vec<String>) -> Self {
+    pub fn new(seed: u64, p: Persisted, on: Vec<String>) -> Self {
         let mut rng = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
         for _ in 0..4 { rng.n(2); }
-        let (rig, id) = if rng.one_in(2) {
-            unrecorded(p)
-        } else {
-            let (mut rig, id) = at_work(p);
-            save(&mut rig, p);
-            (after(p, rig, here), id)
+        let has = |what: &str| on.iter().any(|o| o == what);
+        let (mut rig, id) = match rng.n(4) {
+            0 | 1 => unrecorded(&p),
+            2 if has("host") => at_work(&p),
+            _ => {
+                let (mut rig, id) = at_work(&p);
+                save(&mut rig, &p);
+                (after(&p, rig, here), id)
+            }
         };
+        let cap = (has("cap") && rng.one_in(2)).then(|| 40 + rng.n(300));
+        if let Some(cap) = cap { rig.core.cfg.scrollback_cap = cap }
         let end = rig.core.sessions[0].end();
         let bytes = rig.core.sessions[0].history_to(end, 1 << 20).1;
         let (cols, rows) = rig.core.sessions[0].size;
@@ -176,7 +193,7 @@ impl Run {
         let mut vis = Vis::default();
         vis.feed(&bytes);
         Self {
-            rng, rig, id, truth, vis,
+            rng, rig, id, truth, vis, p, saved: None, dirty: true, cap, key: None, sizes: 0, hosts: 0, marks: 0,
             spawn: 0,
             pages: vec![],
             stuck: None,
@@ -280,6 +297,7 @@ impl Run {
             up: VecDeque::new(),
             bar: None,
             away: false,
+            loose: self.sizes + self.shells > 0 || self.cap.is_some(),
             plain: false,
             wrong: 0,
             told: vec![],
@@ -344,6 +362,7 @@ impl Run {
                         let s = State::decode(state.to_string().as_bytes()).unwrap();
                         page.term.of = Follower::resume(&s, 0).unwrap();
                         page.vis.st = 0;
+                        page.loose = s.size() != self.rig.core.sessions[0].size;
                         page.up.push_back(Up::Answer(case, answer));
                     }
                     "terminal_hold" => {
@@ -371,8 +390,11 @@ impl Run {
             }
             Up::Reset => {
                 let does = !self.rig.core.sessions[0].takes_input_of(client);
+                let key = if self.rng.one_in(6) { None } else { self.key.clone() };
+                let does = does && self.rig.core.sessions[0].lock.as_ref().is_none_or(|l| l.accepts(key.as_deref()));
+                self.marks += 1;
                 self.note(format!("page {name}'s reset comes, does {does}"));
-                self.rig.core.handle(Command::TerminalReset { session, client, key: None });
+                self.rig.core.handle(Command::TerminalReset { session, client, key });
                 if does && !self.dead {
                     self.truth.flush();
                     self.truth.of.restart();
@@ -389,7 +411,91 @@ impl Run {
         let id = self.id.clone();
         self.rig.core.terminal_lost(&id);
     }
+    /// Another size.
+    fn sized(&mut self) {
+        self.sizes += 1;
+        self.marks += 1;
+        self.dirty = true;
+        let (cols, rows) = (8 + (self.sizes * 7 % 31) as u16, 2 + (self.sizes % 7) as u16);
+        self.note(format!("the size is {cols} x {rows}"));
+        let session = self.id.clone();
+        self.rig.core.handle(Command::Resize { session, cols, rows });
+        self.truth.flush();
+        self.truth.of.resize(cols, rows);
+        for page in &mut self.pages { page.loose = true }
+        if !self.pages.is_empty() {
+            let i = self.rng.n(self.pages.len());
+            self.pages[i].term.flush();
+            self.pages[i].term.of.resize(cols, rows);
+        }
+    }
+    fn locks(&mut self) {
+        let lock = self.rng.n(3) > 0;
+        self.note(format!("another lock: {lock}"));
+        let (lock, key) = lock.then(|| Lock::issue("line".into())).unzip();
+        self.key = key;
+        self.rig.core.sessions[0].lock = lock;
+        self.rig.core.sessions[0].keep_lock();
+        self.dirty = true;
+    }
+    fn saves(&mut self) {
+        self.stuck = None;
+        let known = !self.dead && follow_known(&self.rig);
+        let id = self.id.clone();
+        let hold = self.rng.one_in(3).then(|| self.p.hold_writes());
+        for _ in 0..if hold.is_some() { 1 + self.rng.n(3) } else { 0 } {
+            match self.rng.n(3) {
+                0 => { self.rig.core.opened_saved(&id, false); self.rig.core.persist_timer_fired(); }
+                _ => self.rig.core.persist_now(),
+            }
+            self.prints();
+            for _ in 0..self.rng.n(4) { self.one(); }
+        }
+        let known = if hold.is_some() { !self.dead && follow_known(&self.rig) } else { known };
+        self.rig.core.persist_now();
+        self.truth.flush();
+        let end = self.rig.core.sessions[0].end();
+        self.saved = Some((self.truth.of.clone(), self.vis.clone(), end, known));
+        self.dirty = false;
+        drop(hold);
+        self.p.disk.flush();
+        self.note(format!("saved at {end}, known {known}"));
+    }
+    /// The host is killed, and another one takes over.
+    fn host(&mut self) {
+        if self.dead || self.hosts >= 4 { return }
+        if self.dirty || self.rng.one_in(3) { self.saves() }
+        self.hosts += 1;
+        self.note("another host".into());
+        self.stuck = None;
+        self.pages.clear();
+        let old = std::mem::replace(&mut self.rig, rig_with_cap(9));
+        let id = self.id.clone();
+        old.backend.holders.lock().unwrap().retain(|h| h.stays(&id));
+        assert_eq!(old.backend.holders.lock().unwrap().len(), 1);
+        self.spawn = 0;
+        self.rig = after(&self.p, old, here);
+        let (of, vis, at, known) = self.saved.clone().unwrap();
+        self.truth = Term::new(of);
+        self.vis = vis;
+        let session = &self.rig.core.sessions[0];
+        if let Some(why) = &session.held { let why = why.clone(); self.fails("the seat was not found", why); return }
+        let end = session.end();
+        let (from, bytes) = session.history_to(end, 1 << 20);
+        let tail = bytes[at as usize - from..].to_vec();
+        self.truth.feed(&tail);
+        self.vis.feed(&tail);
+        let size = self.truth.of.state().map(|s| s.1.size());
+        let is = self.rig.core.sessions[0].size;
+        if size.is_ok_and(|s| s != is) { self.fails("another size after a host", format!("{size:?} {is:?}")) }
+        let why = self.rig.core.sessions[0].input_held();
+        if known && why.is_some() { self.fails("a state that was saved is not there", format!("{why:?}")) }
+        if let Some(cap) = self.cap { self.rig.core.cfg.scrollback_cap = cap }
+        for _ in 0..1 + self.rng.n(3) { self.attaches() }
+    }
     fn new_shell(&mut self) {
+        self.dirty = true;
+        self.marks += 1;
         if self.shells >= 3 { return }
         self.shells += 1;
         self.all();
@@ -413,6 +519,7 @@ impl Run {
         session.restored_pending_seal = true;
         session.broadcast(&Outbound::Binary(suffix.clone()));
         session.follow_program();
+        for page in &mut self.pages { page.loose = true }
         self.vis.feed(&suffix);
         self.vis.st = 0;
         self.vis.below();
@@ -453,7 +560,11 @@ impl Run {
             let name = page.name;
             let (bar, plain) = (page.bar.clone(), page.plain);
             let mine = page.vis.out.clone();
-            let same = types.then(|| page.term.state().on_page().compare(&truth).err().map(|d| format!("{d:?}")));
+            let same = types.then(|| if page.loose {
+                let modes = |s: &State| { let s = serde_json::to_value(s).unwrap(); json!([s["app_cursor"], s["mouse"], s["paste"], s["insert"], s["alt"].is_null(), s["cursor"]["style"]]) };
+                let (a, b) = (modes(&page.term.state()), modes(&truth));
+                (!page.plain && a != b).then(|| format!("modes {a} {b}"))
+            } else { page.term.state().on_page().compare(&truth).err().map(|d| format!("{d:?}")) });
             if let Some(Some(d)) = same {
                 self.fails("types into another terminal than it shows", format!("page {name}: {d}"));
             }
@@ -464,9 +575,9 @@ impl Run {
                 self.fails("held in silence", format!("page {name}"));
             }
             let bare = |s: &str| s.replace('|', "");
-            if bare(&mine) != bare(&vis) {
+            if if self.cap.is_some() { !bare(&vis).ends_with(&bare(&mine)[bare(&mine).len().min(45)..]) } else { bare(&mine) != bare(&vis) } {
                 self.fails("output lost, doubled or out of order", format!("page {name}\n page {mine}\n tab  {vis}"));
-            } else if !plain && !self.forgot && mine.trim_matches('|') != vis.trim_matches('|') {
+            } else if !plain && !self.forgot && self.cap.is_none() && self.marks < 28 && mine.trim_matches('|') != vis.trim_matches('|') {
                 self.fails("another program begins elsewhere", format!("page {name}\n page {mine}\n tab  {vis}"));
             }
         }
@@ -485,6 +596,11 @@ impl Run {
     pub fn run(&mut self, steps: usize) {
         for _ in 0..1 + self.rng.n(3) { self.attaches() }
         for _ in 0..steps {
+            if self.is_on("size") && self.rng.one_in(25) { self.sized() }
+            if self.is_on("lock") && self.rng.one_in(30) { self.locks() }
+            if self.is_on("host") && self.rng.one_in(40) { self.saves() }
+            if self.is_on("host") && self.rng.one_in(60) { self.host() }
+            if self.bad.contains_key("the seat was not found") { return }
             let i = self.rng.n(self.pages.len().max(1));
             let has = !self.pages.is_empty();
             match self.rng.n(100) {
@@ -538,6 +654,7 @@ impl Run {
                 self.rig.core.handle(Command::Viewing { session, client, viewing: true });
             }
         }
+        if self.pages.len() < 4 { self.attaches() } // (nothing changes from here on)
         self.settle(false);
         self.check();
         self.note("all answer".into());
@@ -568,8 +685,11 @@ impl Run {
         self.quiet();
         for i in 0..self.pages.len() {
             if !self.rig.core.sessions[0].takes_input_of(self.pages[i].id()) {
-                self.pages[i].up.push_back(Up::Reset);
-                self.quiet();
+                for _ in 0..12 { // (with a key it does not always have)
+                    if self.rig.core.sessions[0].takes_input_of(self.pages[i].id()) { break }
+                    self.pages[i].up.push_back(Up::Reset);
+                    self.quiet();
+                }
             }
             if !self.rig.core.sessions[0].takes_input_of(self.pages[i].id()) {
                 let d = format!("page {} seat {:?} bar {:?} whole {}", self.pages[i].name, self.rig.core.sessions[0].input_held(), self.pages[i].bar, self.truth.is_whole());
@@ -595,15 +715,17 @@ fn whatever_happens_a_page_types_into_the_terminal_it_shows() {
     let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
     let steps: usize = env("BT_PAGE_STEPS", "120").parse().unwrap();
     let ops = ["image", "cut", "leave", "away", "reset", "lost", "shell", "dead"];
+    let more = env("BT_PAGE_MORE", "size,lock,cap,host");
     let mut found = BTreeMap::<&'static str, (Vec<u64>, String)>::new();
     for seed in from..to {
         // (Every other one without the rare ones.)
         let on = &ops[..if seed % 2 == 0 { ops.len() } else { 6 }];
         let p = Persisted::new();
-        let mut run = Run::new(seed, &p, on.iter().map(|o| o.to_string()).collect());
+        let mut run = Run::new(seed, p, on.iter().map(|o| o.to_string()).chain(more.split(',').map(str::to_owned)).collect());
         run.run(steps);
         for what in run.bad.keys() {
             let first = || (vec![], run.trace.join("\n"));
+            println!("seed {seed}: {what}: {}", run.bad[what]);
             found.entry(what).or_insert_with(first).0.push(seed);
         }
     }

@@ -22,9 +22,45 @@ const SAVE_WAITS: Duration = Duration::from_secs(1);
 #[derive(Clone, Debug)]
 pub struct Now {
     terminal: file::Terminal,
-    /// The place it was asked at. (The state's own is that, or a little
-    /// earlier: no sequence is open there.)
-    read: u64,
+    /// The output from the state's place to the one it was asked at: what is
+    /// there of a sequence that was open. `None`: too much.
+    open: Option<Vec<u8>>,
+}
+/// What is kept of one sequence. (A longer one: a page has to wait until it
+/// is over. The tab's history may not have all of it, or not any more.)
+const OPEN_MAX: usize = 4 * 1024 * 1024;
+/// Follows the output, and keeps what it read since [`Follower::safe`].
+struct Reader {
+    of: Follower,
+    last: Vec<u8>,
+}
+impl Reader {
+    fn new(of: Follower) -> Self {
+        let last = Vec::new();
+        Self { of, last }
+    }
+    fn feed(&mut self, bytes: &[u8]) {
+        self.of.feed(bytes);
+        let open = self.since_safe();
+        if open <= bytes.len() {
+            self.last = bytes[bytes.len() - open..].to_vec();
+        } else if self.last.len() + bytes.len() > OPEN_MAX {
+            self.last = Vec::new();
+        } else {
+            self.last.extend(bytes);
+        }
+    }
+    fn since_safe(&self) -> usize {
+        (self.of.read() - self.of.safe()) as usize
+    }
+    fn open(&self) -> Option<&[u8]> {
+        let from = self.last.len().checked_sub(self.since_safe())?;
+        Some(&self.last[from..])
+    }
+    /// A page can be told the state.
+    fn known(&self) -> bool {
+        self.of.known() && self.open().is_some()
+    }
 }
 /// Who waits for the terminal hears of it in any case: with nothing, when a
 /// reset was not possible at that place, or nobody follows the output.
@@ -57,19 +93,30 @@ enum Ask {
     State(Reply),
     /// The person's reset. (Not where a sequence is open.)
     Reset(Reply),
-    /// Whenever the state is known, and was not before.
+    /// Whenever the state is known, and was not before; and when another
+    /// program has begun, or nobody follows the output any more.
     WhenKnown(Tell),
 }
 
 struct Following {
-    of: Follower,
+    reader: Reader,
     about: About,
     when_known: Option<Tell>,
     told: bool,
 }
+impl Drop for Following {
+    fn drop(&mut self) {
+        self.tell();
+    }
+}
 impl Following {
+    fn tell(&self) {
+        if let Some(tell) = &self.when_known {
+            tell();
+        }
+    }
     fn step(&mut self, what: What) {
-        let at = self.of.read();
+        let at = self.reader.of.read();
         if let What::Size(cols, rows) = what {
             if self.about.size == (cols, rows) {
                 return;
@@ -90,9 +137,9 @@ impl Following {
     }
     fn now(&self) -> Now {
         Now {
-            read: self.of.read(),
+            open: self.reader.open().map(<[u8]>::to_vec),
             terminal: file::Terminal {
-                state: self.of.state().map_err(|e| e.reason),
+                state: self.reader.of.state().map_err(|e| e.reason),
                 about: self.about.clone(),
             },
         }
@@ -100,25 +147,27 @@ impl Following {
     fn take(&mut self, ask: Ask) {
         match ask {
             Ask::Output(from, bytes, _waiting) => {
-                if from != self.of.read() {
-                    self.of.lost(from); // (not all of it came here)
+                if from != self.reader.of.read() {
+                    self.reader.of.lost(from); // (not all of it came here)
                 }
-                self.of.feed(&bytes);
+                self.reader.feed(&bytes);
             }
             Ask::Size(cols, rows) => {
                 self.step(What::Size(cols, rows));
-                self.of.resize(cols, rows);
+                self.reader.of.resize(cols, rows);
             }
-            Ask::Lost => self.of.lost(self.of.read()),
+            Ask::Lost => self.reader.of.lost(self.reader.of.read()),
             Ask::Below(at) => {
                 let (cols, rows) = self.about.size;
-                self.of = Follower::below(cols, rows, at);
-                self.told = false;
+                self.reader = Reader::new(Follower::below(cols, rows, at));
                 self.step(What::Below);
+                // (Its pages wait for it, whether it can be followed or not.)
+                self.told = true;
+                self.tell();
             }
             Ask::State(reply) => reply.give(Some(self.now())),
             Ask::Reset(reply) => {
-                let done = self.of.restart();
+                let done = self.reader.of.restart();
                 if done {
                     self.step(What::Reset);
                 }
@@ -129,11 +178,9 @@ impl Following {
                 self.told = false;
             }
         }
-        let known = self.of.known();
+        let known = self.reader.known();
         if known && !self.told {
-            if let Some(tell) = &self.when_known {
-                tell();
-            }
+            self.tell();
         }
         self.told = known;
     }
@@ -142,10 +189,10 @@ impl Following {
 /// The tab's end of it. The thread ends when this goes.
 struct Follow(mpsc::Sender<Ask>);
 impl Follow {
-    fn start(of: Follower, about: About) -> Self {
+    fn start(reader: Reader, about: About) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut following = Following {
-            of,
+            reader,
             about,
             when_known: None,
             told: true,
@@ -250,10 +297,10 @@ fn number() -> u64 {
 }
 
 impl Terminal {
-    fn new(of: Follower, about: About, why: Option<Reason>, by_state: bool) -> Self {
+    fn new(reader: Reader, about: About, why: Option<Reason>, by_state: bool) -> Self {
         Self {
             size: about.size,
-            follow: Follow::start(of, about),
+            follow: Follow::start(reader, about),
             by_state,
             hold: why.map_or_else(Hold::none, Hold::new),
             reset: None,
@@ -272,7 +319,7 @@ impl Terminal {
             size,
             ..About::default()
         };
-        Self::new(Follower::new(size.0, size.1), about, None, false)
+        Self::new(Reader::new(Follower::new(size.0, size.1)), about, None, false)
     }
 
     /// Of a tab that an earlier host had: what it recorded at the end of the
@@ -295,15 +342,15 @@ impl Terminal {
             ),
         };
         let known = state.and_then(|(at, state)| {
-            let mut of = Follower::resume(&state, at).map_err(|e| e.reason)?;
+            let mut reader = Reader::new(Follower::resume(&state, at).map_err(|e| e.reason)?);
             let tail = tail(at).filter(|t| at + t.len() as u64 == end);
-            of.feed(&tail.ok_or(Reason::OutputGap)?);
-            Ok(of)
+            reader.feed(&tail.ok_or(Reason::OutputGap)?);
+            Ok(reader)
         });
         let why = known.as_ref().err().copied();
         let (cols, rows) = about.size;
-        let of = known.unwrap_or_else(|why| Follower::unknown(cols, rows, end, why));
-        Self::new(of, about, why, true)
+        let reader = known.unwrap_or_else(|why| Reader::new(Follower::unknown(cols, rows, end, why)));
+        Self::new(reader, about, why, true)
     }
 
     pub(super) fn size(&self) -> (u16, u16) {
@@ -356,8 +403,16 @@ impl Terminal {
             let session = session.clone();
             let _ = events.send(Command::TerminalKnown { session });
         });
-        self.follow.ask(Ask::WhenKnown(tell.clone()));
         self.known = Some(tell);
+        self.asks_when_known();
+    }
+
+    fn asks_when_known(&self) {
+        if let Some(tell) = &self.known {
+            if !self.follow.ask(Ask::WhenKnown(tell.clone())) {
+                tell(); // (its pages hear that nobody follows it)
+            }
+        }
     }
 
     /// Another program begins at `end`, below what there is. What was asked
@@ -374,10 +429,9 @@ impl Terminal {
                 }],
                 ..About::default()
             };
-            self.follow = Follow::start(Follower::below(size.0, size.1, end), about);
-            if let Some(tell) = &self.known {
-                self.follow.ask(Ask::WhenKnown(tell.clone()));
-            }
+            let reader = Reader::new(Follower::below(size.0, size.1, end));
+            self.follow = Follow::start(reader, about);
+            self.asks_when_known();
         }
         self.hold = Hold::none();
         self.reset = None;
@@ -411,13 +465,10 @@ impl Terminal {
     /// Whether `message` waits until the page has the state.
     pub(super) fn keeps(&mut self, client: u64, message: &Outbound) -> bool {
         let page = self.pages.iter_mut().find(|p| p.client == client);
-        let Some(Showing::Waits { attaches, after, .. }) = page.map(|p| &mut p.step) else {
+        let Some(Showing::Waits { after, .. }) = page.map(|p| &mut p.step) else {
             return false;
         };
-        // (An attach brings the history as it is then.)
-        if !*attaches || !matches!(message, Outbound::Binary(_)) {
-            after.push(message.clone());
-        }
+        after.push(message.clone());
         true
     }
 }
@@ -831,12 +882,17 @@ impl Core {
         turn: u64,
         now: Option<Now>,
     ) {
+        let its = |p: &Page| matches!(p.step, Showing::Waits { turn: of, .. } if of == turn);
         if now.is_none() {
-            // In the middle of a sequence. The person can ask again.
             let terminal = self.session_mut(id).and_then(|s| s.terminal.as_mut());
-            if let Some(terminal) = terminal {
-                if let Some(reset) = terminal.reset.take_if(|r| r.turn == turn) {
-                    terminal.hold.failed(reset.ticket);
+            let reset = terminal.and_then(|t| Some((t.reset.take_if(|r| r.turn == turn)?, t)));
+            if let Some((reset, terminal)) = reset {
+                // In the middle of a sequence. The person can ask again, and
+                // the pages are told what there is without it.
+                terminal.hold.failed(reset.ticket);
+                let clients = self.show_state(id, its);
+                if !clients.is_empty() {
+                    return self.ask_state(id, clients);
                 }
             }
         }
@@ -848,36 +904,42 @@ impl Core {
             let Some(terminal) = &mut session.terminal else {
                 return;
             };
-            let waits = |p: &Page| {
-                p.client == client && matches!(p.step, Showing::Waits { turn: of, .. } if of == turn)
-            };
-            if !terminal.pages.iter().any(waits) {
+            if !terminal.pages.iter().any(|p| p.client == client && its(p)) {
                 continue; // (it has gone, or waits for another one)
             }
             let page = terminal.page(client);
-            let Showing::Waits { case, attaches, before, after, .. } = std::mem::replace(&mut page.step, Showing::It)
+            let Showing::Waits { case, attaches, mut before, mut after, .. } = std::mem::replace(&mut page.step, Showing::It)
             else {
                 continue;
             };
             let state = now.as_ref().and_then(|now| {
                 let (at, state) = now.terminal.state.as_ref().ok()?;
-                Some((*at, state, now))
+                Some((*at, state, now.open.as_ref()?, &now.terminal.about))
             });
+            // An attach brings the history: up to the state, or all of it.
+            let output = |m: &Outbound| matches!(m, Outbound::Binary(_));
+            if attaches {
+                before.retain(|m| !output(m));
+            }
+            if attaches && state.is_none() {
+                after.retain(|m| !output(m));
+            }
             let number = number();
-            if let Some((at, state, _)) = state {
+            if let Some((at, state, ..)) = state {
                 let state = Box::new(state.clone());
                 page.step = Showing::Asked { number, case, at, state };
             } else {
                 // It cannot be told what the program has. (The others go on:
                 // they have followed it.)
-                let why = now.as_ref().and_then(|n| n.terminal.state.as_ref().err());
-                page.barred = Some(why.copied().unwrap_or(Reason::NoRecord).id());
+                let why = now.as_ref().map(|n| n.terminal.state.as_ref().err());
+                let why = why.map(|w| w.copied().unwrap_or(Reason::OutputGap));
+                page.barred = Some(why.unwrap_or(Reason::NoRecord).id());
             }
             let Some((_, tx)) = session.clients.iter().find(|(c, _)| *c == client).cloned() else {
                 continue;
             };
             if attaches {
-                let of = state.map(|(at, _, now)| (at, &now.terminal.about));
+                let of = state.map(|(at, _, _, about)| (at, about));
                 self.greet(index, &tx, of);
                 let session = &mut self.sessions[index];
                 let held = session.input_held();
@@ -888,18 +950,15 @@ impl Core {
             for message in before {
                 let _ = tx.send(message);
             }
-            if let Some((at, state, now)) = state {
+            if let Some((_, state, open, _)) = state {
                 let state = state.encode().unwrap_or_default();
                 let message = format!(
                     r#"{{"type":"terminal_state","case":{number},"state":{}}}"#,
                     String::from_utf8_lossy(&state)
                 );
                 let _ = tx.send_on_attach(Outbound::Text(message));
-                let session = &self.sessions[index];
-                let to = if attaches { session.end() } else { now.read };
-                let tail = session.history(at, to);
-                if !tail.is_empty() {
-                    let _ = tx.send_on_attach(Outbound::Binary(tail));
+                if !open.is_empty() {
+                    let _ = tx.send_on_attach(Outbound::Binary(open.clone()));
                 }
             }
             for message in after {

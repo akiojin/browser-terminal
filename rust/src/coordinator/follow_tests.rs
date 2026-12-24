@@ -915,3 +915,104 @@ fn a_reset_that_fails_takes_no_later_one_with_it() {
     assert_eq!(held(&mut rig, &id), None);
     assert!(page.types(&mut rig, &id));
 }
+
+/// The fourth audit of #403, 1: more output than the history keeps comes
+/// between the state and the page's turn.
+#[test]
+fn a_page_misses_nothing_of_much_output() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    rig.core.cfg.scrollback_cap = 300;
+    let mut served = Page::opens(&mut rig, &id);
+    served.answers(&mut rig, &id);
+    served.printed.clear();
+    let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+    // One page comes inside a sequence, whose rest comes later.
+    writes(&mut rig, 0, b"\x1b[?1049");
+    let mut page = Page::attaches(&mut rig, &id);
+    writes(&mut rig, 0, b"l\x1b[?1000l\x1b[rSTART\r\n");
+    for n in 0..100 {
+        writes(&mut rig, 0, format!("line {n:03}\r\n").as_bytes());
+    }
+    drop(stuck);
+    page.is_asked(&mut rig, &id);
+    served.reads(&mut rig, &id);
+    let of = |page: &Page| String::from_utf8_lossy(&page.printed).into_owned();
+    let (all, its) = (of(&served), of(&page));
+    assert!(all.starts_with("\x1b[?1049l") && all.ends_with("line 099\r\n"));
+    assert!(its.ends_with(&all), "{its:?}");
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+    let state = |page: &Page| page.terminal.as_ref().unwrap().state().unwrap().1;
+    assert_eq!(state(&page).on_page(), state(&served).on_page());
+}
+
+/// Its recommendations: a page of a new program is not left with nothing when
+/// that one cannot be followed.
+#[test]
+fn a_new_program_that_cannot_be_followed_is_shown() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    resize(&mut rig, &id, 1066, 308);
+    let mut late = Page::attaches(&mut rig, &id);
+    rig.core.session_mut(&id).unwrap().follow_program();
+    writes(&mut rig, 0, b"$ ");
+    for page in [&mut page, &mut late] {
+        let until = Instant::now() + Duration::from_secs(20);
+        while page.holds().last() != Some(&json!("state-too-large")) {
+            assert!(Instant::now() < until, "{:?}", page.all);
+            rig.pump();
+            page.reads(&mut rig, &id);
+        }
+        assert!(page.printed.ends_with(b"$ "));
+        assert!(!page.types(&mut rig, &id));
+    }
+}
+
+/// A reset is not possible inside a sequence: the pages are told what there
+/// is without it.
+#[test]
+fn pages_know_the_terminal_after_a_reset_that_failed() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let mut wrong = Page::opens(&mut rig, &id);
+    let mut other = Page::opens(&mut rig, &id);
+    let mut state = wrong.asked.as_ref().unwrap().1.clone();
+    state["paste"] = json!(false);
+    wrong.answers_with(&mut rig, &id, state);
+    other.answers(&mut rig, &id);
+    wrong.holds();
+    writes(&mut rig, 0, b"\x1b[3");
+    wrong.resets(&mut rig, &id, None);
+    for page in [&mut wrong, &mut other] {
+        page.is_asked(&mut rig, &id);
+        page.answers(&mut rig, &id);
+        assert!(page.types(&mut rig, &id));
+    }
+}
+
+/// The third audit of #403, 2: the program resets the terminal while the
+/// person's reset waits for a page that does not answer.
+#[test]
+fn a_program_that_resets_during_a_reset_is_asked_about() {
+    let p = Persisted::new();
+    let (mut rig, id) = unrecorded(&p);
+    let mut page = Page::opens(&mut rig, &id);
+    page.resets(&mut rig, &id, None);
+    page.asked = None; // (its answer is lost)
+    writes(&mut rig, 0, IMAGE);
+    writes(&mut rig, 0, b"\x1bcnew");
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert_eq!(held(&mut rig, &id), None);
+    assert!(page.types(&mut rig, &id));
+    assert_eq!(page.screen(), "new");
+}
