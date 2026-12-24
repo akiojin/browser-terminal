@@ -421,12 +421,7 @@ impl<'a> Controller<'a> {
             host: ProcessId::current(),
             nonce: self.epoch.to_string(),
         };
-        // Written through to the disk, so not again for every key.
-        let current = load::<Generation>(&dir.join("generation")).ok();
-        if current.as_ref() != Some(&generation) {
-            require(!matches!(action, Action::Detach), "not the current owner")?;
-            save(&dir.join("generation"), &generation)?;
-        }
+        note_owner(dir, &generation, !matches!(action, Action::Detach))?;
         let req = Request {
             generation,
             holder,
@@ -448,6 +443,43 @@ fn ended(seat: &str, reply: &Reply) -> io::Result<()> {
         (why, false) => return Err(io::Error::other(why.clone().unwrap_or_default())),
     }
     Ok(())
+}
+/// One thread of this process at a time writes that file. The others are not
+/// held up: a slow disk would have a holder give its connection up while the
+/// tabs wait for each other.
+struct OneWrites<'a>(&'a Path);
+static WRITTEN: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+impl<'a> OneWrites<'a> {
+    fn to(path: &'a Path) -> Self {
+        let written = WRITTEN.0.lock().unwrap();
+        let mut written = WRITTEN.1.wait_while(written, |all| all.iter().any(|one| one == path)).unwrap();
+        written.push(path.to_owned());
+        Self(path)
+    }
+}
+impl Drop for OneWrites<'_> {
+    fn drop(&mut self) {
+        WRITTEN.0.lock().unwrap().retain(|one| one != self.0);
+        WRITTEN.1.notify_all();
+    }
+}
+/// This host is the seat's writer from here on, if it `may`. Written through
+/// to the disk, so not again for every key.
+fn note_owner(dir: &Path, generation: &Generation, may: bool) -> io::Result<()> {
+    // What is typed and what is printed go their own ways. After a handover
+    // that did not happen both come here at once, and would take the file
+    // from each other before it has its name.
+    let path = dir.join("generation");
+    let noted = || load::<Generation>(&path).is_ok_and(|noted| noted == *generation);
+    if noted() {
+        return Ok(());
+    }
+    let _one = OneWrites::to(&path);
+    if noted() {
+        return Ok(());
+    }
+    require(may, "not the current owner")?;
+    save(&path, generation)
 }
 fn payload(link: &mut impl Read, len: u32, most: usize) -> io::Result<Vec<u8>> {
     let len = len as usize;
@@ -830,6 +862,37 @@ mod tests {
         let said = reply.why.as_deref().unwrap();
         assert!(said.starts_with("PID 8, 9 of another user"), "{said}");
         ended("a1000001", &reply).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_writer_notes_itself_from_several_threads_at_once() {
+        let dir = env::temp_dir().join(format!("bt-owner-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for round in 0..100 {
+            let writer = Generation { host: ProcessId::current(), nonce: round.to_string() };
+            assert!(note_owner(&dir, &writer, false).is_err());
+            let start = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        note_owner(&dir, &writer, true).unwrap();
+                    });
+                }
+            });
+            note_owner(&dir, &writer, false).unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // Another seat does not wait for this one.
+        let (here, there) = (dir.join("generation"), dir.join("other"));
+        let _writing = OneWrites::to(&here);
+        let (tell, done) = mpsc::channel();
+        thread::spawn(move || {
+            drop(OneWrites::to(&there));
+            tell.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
