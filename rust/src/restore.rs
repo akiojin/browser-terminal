@@ -186,6 +186,18 @@ pub fn reopen_suffix(scrollback: &[u8]) -> Vec<u8> {
     marker_suffix(scrollback, REOPEN_BOUNDARY, REOPEN_MARKER_TEXT)
 }
 
+/// Appended after the restore marker of a tab no shell could be started
+/// for (BT-003 FR-91, Issue #254): why, and what its user can do. Plain
+/// text whatever the reason holds.
+pub fn no_shell_note(why: &str) -> Vec<u8> {
+    let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    format!(
+        "\x1b[33m--- could not start a shell for this tab: {why} ---\r\n\
+         --- it takes no input; to try again, close it and reopen it from Past sessions, or restart the server ---\x1b[0m\r\n"
+    )
+    .into_bytes()
+}
+
 fn marker_suffix(scrollback: &[u8], boundary: &str, marker: &str) -> Vec<u8> {
     let mid_line = scrollback.last().is_some_and(|&b| b != b'\n');
     let mut out = Vec::new();

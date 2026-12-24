@@ -31,7 +31,7 @@ use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::restore::{
-    cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
+    cap_persist_scrollback, no_shell_note, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
 };
 use crate::scrollback::History;
@@ -720,7 +720,9 @@ struct Session {
     last_active: Option<chrono::DateTime<chrono::Local>>,
     /// The product ended this session's shell ([`Core::quiesce`]), not the
     /// shell itself and not the user. The tab stays open and is restored
-    /// with a fresh shell (BT-003 FR-33).
+    /// with a fresh shell (BT-003 FR-33). Also set while a tab has no
+    /// shell because none could be started for it: the next start tries
+    /// again (FR-91).
     stopped_by_product: bool,
     /// The shell has reported its working directory at least once (OSC 7).
     /// One that never does is restored where it started (BT-004 FR-15).
@@ -1282,6 +1284,16 @@ impl Core {
                     if session.binding.managed_id().is_some() {
                         session.binding.profile_pending = true;
                         session.binding.profile_pending_reason = Some("spawn_failed".into());
+                    } else {
+                        // Still a tab to start a shell for, and it says so
+                        // (BT-003 FR-91).
+                        session.stopped_by_product = true;
+                        let mut note = restore_suffix(&session.scrollback);
+                        note.extend_from_slice(&no_shell_note(&e.to_string()));
+                        session.scrollback.append_marker(&note);
+                        session.transcript.feed(&note, cap.saturating_mul(4));
+                        session.restored_replay = true;
+                        session.broadcast(&Outbound::Binary(note));
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
                     eprintln!("{line}");
@@ -1595,6 +1607,7 @@ impl Core {
 
         let generation = uuid::Uuid::new_v4();
         let mut pty = None;
+        let mut no_shell = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
             let spawned = if new.restored.is_some() {
@@ -1608,13 +1621,18 @@ impl Core {
                     // A restored session whose cwd vanished gets one retry
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
+                    let mut why = e.to_string();
                     if start_cwd != home {
-                        if let Ok(worker) = self.spawn_shell(&id, generation, &home, shell) {
-                            pty = Some(worker);
-                            cwd = home;
+                        match self.spawn_shell(&id, generation, &home, shell) {
+                            Ok(worker) => {
+                                pty = Some(worker);
+                                cwd = home;
+                            }
+                            Err(e) => why = e.to_string(),
                         }
                     }
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
+                    no_shell = pty.is_none().then_some(why);
                 }
             }
         }
@@ -1629,6 +1647,11 @@ impl Core {
             let reason = self.pending_reason(&binding);
             binding.profile_pending_reason = Some(reason.into());
             self.audit(&id,"server",&format!("profile: start pending ({reason})"));
+        }
+        // (One that waits for its profile is resumed, and shown, as such.)
+        let no_shell = no_shell.filter(|_| !binding.profile_pending);
+        if let Some(why) = &no_shell {
+            self.audit(&id, "server", &format!("could not start a shell: {why}"));
         }
         let mut session = Session {
             binding,
@@ -1671,7 +1694,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: false,
+            stopped_by_product: no_shell.is_some(),
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -1685,13 +1708,16 @@ impl Core {
             session.sized(INITIAL_COLS, INITIAL_ROWS);
         }
         let fresh = new.restored.is_none();
-        if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
-            let suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
+            let mut suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
+            if let Some(why) = &no_shell {
+                suffix.extend_from_slice(&no_shell_note(why));
+            }
             sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
@@ -2963,7 +2989,7 @@ impl Core {
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
                 // A session that was alive and got no shell comes back as
-                // exited — and is saved that way from now on. Say so: the
+                // exited until the next start (BT-003 FR-91). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
                 if alive && !session.alive && !session.binding.profile_pending {
@@ -5181,6 +5207,7 @@ mod tests {
         assert_eq!(
             p.audit_lines(),
             [
+                "session=aaaa1111\tvia=server\tcould not start a shell: File not found".to_string(),
                 "session=server\tvia=server\tsession persistence: could not start a shell for shell-3 (aaaa1111); \
                  restored as exited"
                     .to_string(),
@@ -5604,6 +5631,75 @@ mod tests {
         *rig.backend.fail_all.lock().unwrap() = true;
         assert_eq!(rig.core.execute_restore(RestorePlan { sessions: vec![stored("s1", "shell-1", b"x\r\n", true)], past: vec![] }), 1);
         assert!(!rig.list()[0].alive);
+    }
+
+    /// Issue #254, BT-003 FR-91: a tab that got no shell at one start is
+    /// not without one for ever — the next start tries again.
+    #[test]
+    fn a_tab_that_got_no_shell_is_given_one_at_the_next_start() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"kept\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let mut rig = p.rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 2);
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [false, false]);
+        // Whatever is saved in this run, they are still tabs to start.
+        rig.core.rename("aaaa1111", Some("build".into()));
+        assert_eq!(p.saved().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        drop(rig);
+
+        let mut next = p.started();
+        assert_eq!(next.list().iter().map(|s| (s.id.as_str().to_string(), s.alive)).collect::<Vec<_>>(), [("aaaa1111".into(), true), ("bbbb2222".into(), true)]);
+        next.core.input("aaaa1111", b"claude --resume\r".to_vec(), true);
+        assert_eq!(next.ops(0, 1), [PtyOp::Write(b"claude --resume\r".to_vec())]);
+    }
+
+    /// Issue #254, BT-003 FR-91: the tab says that it has no shell, why,
+    /// and what to do — also one without any history.
+    #[test]
+    fn a_tab_that_got_no_shell_says_so_and_what_to_do() {
+        let mut rig = rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let plan = RestorePlan { sessions: vec![stored("s1", "shell-1", b"kept\r\n", true), stored("s2", "shell-2", b"", true), stored("s3", "shell-3", b"old\r\n", false)], past: vec![] };
+        assert_eq!(rig.core.execute_restore(plan), 3);
+        for (id, history) in [("s1", "kept\r\n"), ("s2", "")] {
+            let got = rig.attach_to(id).drain();
+            let Outbound::Binary(replay) = &got[1] else { panic!("{id}: {got:?}") };
+            let text = String::from_utf8_lossy(replay);
+            assert!(text.starts_with(history), "{id}: {text:?}");
+            assert_eq!(text.matches("could not start a shell for this tab: File not found").count(), 1, "{id}: {text:?}");
+            assert!(text.contains("reopen it from Past sessions, or restart the server"), "{id}: {text:?}");
+        }
+        // One that had no shell to begin with did not fail to get one.
+        let got = rig.attach_to("s3").drain();
+        assert!(!got.iter().any(|m| matches!(m, Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start"))), "{got:?}");
+        // What the text says to do does it.
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close("s1"));
+        assert!(rig.core.reopen("s1").unwrap().alive);
+    }
+
+    /// Issue #254, BT-003 FR-91: the same for a tab that gets no shell
+    /// back when an update was not applied.
+    #[test]
+    fn a_tab_that_got_no_shell_back_after_a_handover_says_so_and_is_tried_again() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let id = rig.attach_new().session();
+        rig.output(0, b"PS> work\r\n");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.list()[0].alive);
+        let got = rig.attach_to(&id).drain();
+        assert!(matches!(&got[1], Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start a shell for this tab: File not found")), "{got:?}");
+        assert!(p.saved()[0].alive);
+        assert!(p.started().list()[0].alive);
     }
 
     // --- input, resize ------------------------------------------------------
