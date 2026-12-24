@@ -1218,6 +1218,24 @@ fn a_page_that_waits_hears_what_becomes_of_the_tab() {
     let sent = page.client.as_mut().unwrap().drain();
     assert!(matches!(&sent[..], [Outbound::Text(t), Outbound::Close] if t.contains("closed")), "{sent:?}");
 
+    let (_p, mut rig, _, mut page) = waits();
+    rig.core.shutdown();
+    let sent = page.client.as_mut().unwrap().drain();
+    assert!(matches!(&sent[..], [Outbound::Binary(_), Outbound::Close]), "{sent:?}");
+
+    // An update that does not come about leaves what follows the output.
+    let (_p, mut rig, id, mut page) = waits();
+    rig.core.handle(Command::UpdateDisconnect { reply: oneshot::channel().0 });
+    let sent = page.client.as_mut().unwrap().drain();
+    assert!(matches!(&sent[..], [Outbound::Text(t), Outbound::Close] if t.contains("updating")), "{sent:?}");
+    let (session, client) = (id.clone(), page.number());
+    rig.core.handle(Command::Detach { session, client });
+    let mut page = Page::attaches(&mut rig, &id);
+    rig.core.session_mut(&id).unwrap().follow_program();
+    page.is_asked(&mut rig, &id);
+    page.answers(&mut rig, &id);
+    assert!(page.types(&mut rig, &id));
+
     let (_p, mut rig, id, mut page) = waits();
     rig.core.session_mut(&id).unwrap().follow_program();
     page.is_asked(&mut rig, &id);

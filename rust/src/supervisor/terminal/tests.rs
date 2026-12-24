@@ -919,3 +919,15 @@ fn speed_and_size() {
         println!("{cols}x{rows}: {empty} bytes empty, {text} plain text, {worst} a colour for every cell ({took:?})");
     }
 }
+
+/// Many resets at the end of what is read again cost no more than they do on
+/// the smallest screen: the next one makes the terminal known.
+#[test]
+fn what_follows_much_that_is_read_again_can_still_become_known() {
+    let recent = b"\x1bc".repeat(32 * 1024);
+    let end = recent.len() as u64;
+    let mut f = Follower::unknown_after(500, 170, &recent, end, Reason::OutputGap);
+    assert_eq!(f.state().unwrap_err().reason, Reason::OutputGap);
+    f.feed(b"\x1bc");
+    assert!(f.state().is_ok(), "{:?}", f.state().unwrap_err().reason);
+}

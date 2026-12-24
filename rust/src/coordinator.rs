@@ -3069,6 +3069,8 @@ impl Core {
         // an update, right before the close (BT-002 FR-32).
         let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
+            // (Saved: a page that waits hears why at once.)
+            session.terminal = None;
             if handing_over {
                 session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
             } else {
@@ -3691,9 +3693,12 @@ impl Core {
             }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
-                    session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
-                    session.broadcast(&Outbound::Close);
-                    session.clients.clear();
+                    // (A page that waits for the terminal hears it too. What
+                    // follows the output stays: the update may still fail.)
+                    for (_, page) in session.clients.drain(..) {
+                        page.send(Outbound::Text(UPDATING_MSG.to_string()));
+                        page.send(Outbound::Close);
+                    }
                 }
                 let _ = reply.send(());
             }
