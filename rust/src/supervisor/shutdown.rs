@@ -368,8 +368,7 @@ pub fn accept(area: &Path, epoch: Uuid, targets: Vec<Target>) -> io::Result<Vec<
     Ok(asked)
 }
 
-/// What is final about a start in one request, for another that names it and
-/// has no such word. Not what a holder could not confirm: it may be saying
+/// What is final about a start in one request, for another that names it. Not what a holder could not confirm: it may be saying
 /// more this very moment. What is not carried over can still be seen by a
 /// writer.
 fn carry(area: &Path, from: &Request, to: &Request) {
