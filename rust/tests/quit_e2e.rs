@@ -727,6 +727,34 @@ fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     product.finish();
 }
 
+/// Its answer comes only after the quit has begun: that is too late as well.
+#[test]
+fn a_holder_that_answers_during_the_quit_gets_no_program() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.print(&tab, "last words");
+    let slow = product.dir.join("slow-reach");
+    fs::write(&slow, "").unwrap();
+    let _ = product.call("POST", "/api/sessions", "{}");
+    let started = |product: &Product| {
+        let seats = fs::read_dir(product.area()).unwrap().flatten();
+        seats.filter(|seat| seat.path().join("startup").exists()).count()
+    };
+    product.wait("no holder came", START, || started(&product) == 2);
+    product.pick("quit");
+    product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
+    thread::sleep(Duration::from_secs(1));
+    fs::remove_file(slow).unwrap();
+    let (code, took) = product.ended();
+    assert_eq!(code, 0);
+    assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    product.nothing_is_left(std::slice::from_ref(&tab));
+    let heard = product.next_start();
+    assert!(!heard.contains("last quit") && !heard.contains("deferred"), "{heard}");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// Several tabs wait for their turn to be launched: none of them has it once
 /// the quit has begun.
 #[test]
@@ -1269,7 +1297,9 @@ fn a_rollback_that_does_not_happen_is_no_bt_that_was_there() {
         thread::sleep(Duration::from_secs(8));
         let _ = fs::remove_file(&new);
         fs::create_dir_all(new.join("taken")).unwrap();
-        assert!(!rollback(&product, answer).0);
+        let (done, said) = rollback(&product, answer);
+        let why = if answer == "no" { "cancelled" } else { "saved" };
+        assert!(!done && said.contains(why), "{said}");
         fs::remove_dir_all(&new).unwrap();
         product.start("");
         product.wait("the time is not told", RECLAIM, || absences(&product).len() > before);
