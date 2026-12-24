@@ -19,6 +19,15 @@ on:
       - '.github/workflows/supervisor-comparison.yml'
 permissions:
   contents: read
+# A newer push to a pull request stops this workflow's run of the push before
+# it: the macOS machines are few, and only the newest head can be merged.
+# Do not re-run the run of an older push: it would stop the newest one.
+# ci.yml has no such group: its jobs are the required checks, and two runs
+# for one head (GitHub makes them at times) would leave a cancelled required
+# check beside the good one, which can keep the pull request blocked.
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 jobs:
   compare:
     strategy:
