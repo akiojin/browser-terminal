@@ -33,7 +33,7 @@ impl Product {
     /// On a store with one tab that had ended (no shell is started for
     /// it) and 3 MiB of history. Developer mode is off.
     fn start() -> Product {
-        let dir = std::env::temp_dir().join(format!("bt-diagnostics-e2e-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("bt-diagnostics-e2e-{}", uuid::Uuid::new_v4()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("history")).unwrap();
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
