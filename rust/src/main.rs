@@ -627,6 +627,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // A trial must refuse an incompatible handover. An owner can instead
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
+    // A quit that was not seen to its end holds the restore only for as long
+    // as a terminal of it is not confirmed to be over (BT-005 FR-21).
+    let last_quit = if on_trial { vec![] } else { last_quit(&writer) };
     let deferred = if on_trial { None } else { supervisor::check(&area).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
@@ -680,6 +683,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         terminals(&writer, cfg.persist_sessions),
     );
 
+    for line in last_quit {
+        eprintln!("{line}");
+        audit.record("server", "server", &line);
+    }
     stages::startup_at("bound");
     println!("browser-terminal v{version} listening on http://{addr}/?token=<redacted>");
     println!("config: {}", cfg_path.display());
@@ -1134,6 +1141,16 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             Served::Exit(1)
         }
+    }
+}
+
+fn last_quit(writer: &supervisor::Writer) -> Vec<String> {
+    #[cfg(any(windows, target_os = "macos"))]
+    return supervisor::host::look_back(writer);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = writer;
+        vec![]
     }
 }
 

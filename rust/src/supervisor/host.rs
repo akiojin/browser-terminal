@@ -4,14 +4,18 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
+mod quit;
+pub use quit::look_back;
+
 use super::holder::{Controller, Typing};
+use super::shutdown::{Save, RECLAIM_WAIT};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
     CwdReader, EndHandle, EventSink, Identity, KillHandle, Pty, PtyBackend, PtyEvent, Retained,
     SpawnSpec, NOT_INHERITED,
 };
-use crate::update::process::ProcessId;
+use crate::update::{build, process::ProcessId};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -28,8 +32,6 @@ const LATEST: Duration = Duration::from_secs(8);
 /// the caller's thread. Where that can take longer, the caller waits first
 /// (`await_gone`).
 const MAKE_WAY: Duration = Duration::from_secs(2);
-/// How long a host that ends waits for its seats to be gone.
-const SETTLE: Duration = Duration::from_secs(15);
 
 type Seats = Mutex<HashMap<String, Arc<Seat>>>;
 
@@ -52,6 +54,7 @@ pub struct Backend {
     /// A trial has the data directory only once it is confirmed.
     host: OnceLock<Arc<Host>>,
     keep: Mutex<Keep>,
+    quit: Mutex<Option<quit::Quit>>,
 }
 
 enum Op {
@@ -91,6 +94,7 @@ impl Backend {
             writer,
             host: OnceLock::new(),
             keep: Mutex::new(keep),
+            quit: Mutex::default(),
         }
     }
 
@@ -193,14 +197,39 @@ impl PtyBackend for Backend {
         }
     }
 
+    fn quit(&self) -> bool {
+        // (Also what an earlier host has left there.)
+        let (Some(area), Ok(host)) = (self.writer.area(), self.host()) else {
+            return false;
+        };
+        let Ok(controller) = host.controller() else {
+            return false;
+        };
+        *self.quit.lock().unwrap() = Some(quit::Quit::begin(&controller, area));
+        true
+    }
+
+    fn quit_saved(&self, how: Save) {
+        if let (Some(area), Some(quit)) = (self.writer.area(), &mut *self.quit.lock().unwrap()) {
+            quit.saved(area, how);
+        }
+    }
+
     fn settle(&self) {
         let Some(host) = self.host.get() else { return };
         let seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
         seats.iter().for_each(|seat| seat.release());
-        let until = Instant::now() + SETTLE;
+        let until = Instant::now() + RECLAIM_WAIT;
         for seat in seats {
-            if !seat.gone_within(until.saturating_duration_since(Instant::now())) {
+            if seat.gone_within(until.saturating_duration_since(Instant::now())) {
+                build::die_at("quit:some-reclaimed");
+            } else {
                 eprintln!("terminal {}: its end could not be confirmed", seat.id);
+            }
+        }
+        if let (Some(area), Some(quit)) = (self.writer.area(), self.quit.lock().unwrap().take()) {
+            if let Ok(controller) = host.controller() {
+                quit.end(&controller, area, until);
             }
         }
     }

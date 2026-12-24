@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use crate::image::Image;
 use crate::supervisor::output::Chunk;
+use crate::supervisor::shutdown::Save;
 use crate::update::process::ProcessId;
 
 #[cfg(windows)]
@@ -152,6 +153,15 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// The server ends, and every program with it (BT-005 FR-21): said after
+    /// the last start of a shell and before the final save. `true`: it is to
+    /// be told what became of that save, before [`PtyBackend::settle`].
+    fn quit(&self) -> bool {
+        false
+    }
+    fn quit_saved(&self, how: Save) {
+        let _ = how;
+    }
     /// The store is not to be written in this run (BT-003 FR-35), and neither
     /// is any output. Said before the first shell starts.
     fn pause_saving(&self) {}

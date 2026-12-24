@@ -477,3 +477,52 @@ fn a_restarted_shell_comes_when_the_one_before_is_gone() {
         (3, births[2])
     );
 }
+
+/// BT-005 FR-21: every program's end is asked for before the final save, and
+/// before any shell is told anything; what became of the save comes before the
+/// wait. Its failure is not hidden.
+#[test]
+fn the_end_of_the_server_says_what_became_of_the_final_save() {
+    let end = |kept: bool, store: bool, broken: bool| {
+        let p = Persisted::new();
+        let mut rig = if store { p.started() } else { rig() };
+        *rig.backend.kept_in.lock().unwrap() = kept.then(|| p.dir.clone());
+        rig.attach_new();
+        p.disk.flush();
+        if kept {
+            writes(&mut rig, 0, b"last words");
+        }
+        if broken {
+            // The place of the index's new file is taken.
+            let new = p.index().with_extension("json.tmp");
+            std::fs::create_dir_all(new.join("taken")).unwrap();
+        }
+        let before = rig.backend.spawns.lock().unwrap()[0].ops.lock().unwrap().len();
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { reply });
+        let ending = rig.backend.ending.lock().unwrap().clone();
+        assert_eq!(ending[0], format!("quit after {before}"));
+        ending[1..].to_vec()
+    };
+    assert_eq!(end(true, true, false), ["Done", "settle"]);
+    assert_eq!(end(true, true, true), ["Failed", "settle"]);
+    assert_eq!(end(true, false, false), ["NotKept", "settle"]);
+    // A server whose shells are its own has nobody to tell.
+    assert_eq!(end(false, true, false), ["settle"]);
+}
+
+/// The end of an update keeps the terminals: nothing is asked of them.
+#[test]
+fn a_handover_asks_for_the_end_of_nothing() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    rig.attach_new();
+    let ticket = rig.core.ticket();
+    let _answer = proceed(&mut rig, &ticket);
+    deliver_final_save(&mut rig, &p);
+    assert!(rig.core.guard.state() == GuardState::Saved);
+    let (reply, _done) = oneshot::channel();
+    rig.core.handle(Command::Shutdown { reply });
+    assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
+}

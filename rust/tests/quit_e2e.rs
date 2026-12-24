@@ -1,0 +1,495 @@
+//! BT-005 FR-21 (AC-14), Issue #383: the product is quit while holders keep
+//! its tabs' terminals. Whatever happens on the way, no shell, no holder and
+//! no folder of a terminal stays, and what was on the tabs is there again at
+//! the next start. Only the comparison build can be told to keep them.
+#![cfg(all(
+    feature = "supervisor-lab",
+    debug_assertions,
+    any(windows, target_os = "macos")
+))]
+use browser_terminal::supervisor::shutdown::{self, Requests, Save, Standing, Word};
+use browser_terminal::update::process::{created_at, ProcessId};
+use bt_install::{
+    layout,
+    selection::{self, Selection, Slot},
+};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+const TOKEN: &str = "quit-e2e-0123456789abcdef0123456789abcdef";
+/// The final save, the wait for the seats, and the rest of the way out.
+const QUIT: Duration = Duration::from_secs(40);
+/// A holder has seen that its host is gone, and has ended its terminal.
+const RECLAIM: Duration = Duration::from_secs(30);
+/// The debug build takes seconds to copy and check itself for each holder.
+const START: Duration = Duration::from_secs(120);
+
+struct Tab {
+    id: String,
+    shell: ProcessId,
+    holder: ProcessId,
+}
+impl Tab {
+    fn over(&self) -> bool {
+        !self.shell.is_running() && !self.holder.is_running()
+    }
+}
+
+struct Product {
+    dir: PathBuf,
+    port: u16,
+    child: Option<Child>,
+    /// Ended at the end of a test, however that comes.
+    seen: Vec<ProcessId>,
+}
+impl Product {
+    /// `die_at`: see [`Product::start`].
+    fn new(die_at: &str) -> Self {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("bt quit {}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let install = dir.join("install");
+        let exe = layout::product_path(&install, Slot::A);
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(env!("CARGO_BIN_EXE_browser-terminal"), &exe).unwrap();
+        selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let shell = if cfg!(windows) {
+            "powershell.exe"
+        } else {
+            "/bin/sh"
+        };
+        fs::write(
+            dir.join("config.toml"),
+            format!(
+                "port = {port}\ntoken = \"{TOKEN}\"\nbind = \"127.0.0.1\"\ntray_enabled = false\n\
+                 persist_sessions = true\napi_enabled = true\nshell = \"{shell}\"\n"
+            ),
+        )
+        .unwrap();
+        let mut product = Self {
+            dir,
+            port,
+            child: None,
+            seen: vec![],
+        };
+        product.start(die_at);
+        product
+    }
+    /// `die_at`: where this run ends as if it had been killed.
+    fn start(&mut self, die_at: &str) {
+        assert!(self.child.is_none());
+        fs::write(self.dir.join("picks"), "").unwrap();
+        let log = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.dir.join("log.txt"))
+            .unwrap();
+        self.child = Some(
+            Command::new(layout::product_path(&self.dir.join("install"), Slot::A))
+                .arg("--config")
+                .arg(self.dir.join("config.toml"))
+                .current_dir(&self.dir)
+                .env("HOME", &self.dir)
+                .env("USERPROFILE", &self.dir)
+                .env("BT_NO_TRAY", "1")
+                .env("BT_DEBUG_KEEP_TERMINALS", "1")
+                .env("BT_DEBUG_TRAY_PICKS", self.dir.join("picks"))
+                .env("BT_DEBUG_UPDATE_DIE_AT", die_at)
+                .stdin(Stdio::null())
+                .stdout(log.try_clone().unwrap())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        self.wait("the product did not start", START, || {
+            self.call("GET", "/sessions", "")
+                .is_some_and(|(s, _)| s == 200)
+        });
+    }
+    fn log(&self) -> String {
+        fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default()
+    }
+    fn wait(&self, what: &str, within: Duration, mut done: impl FnMut() -> bool) {
+        let until = Instant::now() + within;
+        while !done() {
+            assert!(Instant::now() < until, "{what}\n{}", self.log());
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+    fn call(&self, method: &str, path: &str, body: &str) -> Option<(u16, Vec<u8>)> {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .ok()?;
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .ok()?;
+        let mut answer = vec![];
+        stream.read_to_end(&mut answer).ok()?;
+        let split = answer.windows(4).position(|w| w == b"\r\n\r\n")?;
+        let head = String::from_utf8_lossy(&answer[..split]).into_owned();
+        let status = head.split_whitespace().nth(1)?.parse().ok()?;
+        Some((status, answer[split + 4..].to_vec()))
+    }
+    fn json(&self, method: &str, path: &str, body: &str) -> serde_json::Value {
+        let (status, body) = self.call(method, path, body).unwrap();
+        assert!(
+            (200..300).contains(&status),
+            "{method} {path}: {status} {}",
+            String::from_utf8_lossy(&body)
+        );
+        serde_json::from_slice(&body).unwrap()
+    }
+    fn text(&self, id: &str) -> String {
+        let path = format!("/api/transcript?session={id}&since=0");
+        self.json("GET", &path, "").to_string()
+    }
+    fn type_line(&self, id: &str, line: &str) {
+        let all = self.json("GET", "/sessions", "");
+        let all = all.as_array().unwrap();
+        let name = &all.iter().find(|s| s["id"] == id).unwrap()["name"];
+        let body = serde_json::json!({
+            "session": id, "expected_session": id, "expected_name": name, "command": line,
+        });
+        self.json("POST", "/api/exec", &body.to_string());
+    }
+    /// A tab whose shell has answered, and its two processes.
+    fn open(&mut self) -> Tab {
+        let made = self.json("POST", "/api/sessions", "{}");
+        let id = made["id"].as_str().unwrap().to_owned();
+        self.type_line(
+            &id,
+            if cfg!(windows) {
+                "echo ('shell:' + $PID + ':')"
+            } else {
+                "echo shell:$$:"
+            },
+        );
+        let mut pid = None;
+        self.wait("the shell did not answer", RECLAIM, || {
+            // (What was typed is there as well, without a number.)
+            pid = self
+                .text(&id)
+                .split("shell:")
+                .find_map(|t| t.split_once(':')?.0.parse::<u32>().ok());
+            pid.is_some()
+        });
+        let pid = pid.unwrap();
+        let shell = ProcessId {
+            pid,
+            created: created_at(pid).unwrap(),
+        };
+        let started = fs::read(self.area().join(&id).join("startup")).unwrap();
+        let started: serde_json::Value = serde_json::from_slice(&started).unwrap();
+        let holder: ProcessId = serde_json::from_value(started["process"].clone()).unwrap();
+        assert!(shell.is_running() && holder.is_running());
+        self.seen.extend([shell, holder]);
+        Tab { id, shell, holder }
+    }
+    /// The words are only on the tab's screen when the quit begins, or on
+    /// their way there.
+    fn print(&self, tab: &Tab, word: &str) {
+        let (one, two) = word.split_at(3);
+        self.type_line(
+            &tab.id,
+            &if cfg!(windows) {
+                format!("echo ('{one}' + '{two}')")
+            } else {
+                format!("echo {one}''{two}")
+            },
+        );
+        self.wait(word, RECLAIM, || self.text(&tab.id).contains(word));
+    }
+    fn area(&self) -> PathBuf {
+        self.dir.join("pty-supervisor")
+    }
+    fn pick(&self, item: &str) {
+        let mut picks = fs::OpenOptions::new()
+            .append(true)
+            .open(self.dir.join("picks"))
+            .unwrap();
+        writeln!(picks, "{item}").unwrap();
+    }
+    fn ended(&mut self) -> (i32, Duration) {
+        let from = Instant::now();
+        let mut child = self.child.take().unwrap();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                return (status.code().unwrap_or(-1), from.elapsed());
+            }
+            if from.elapsed() > QUIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the product did not end\n{}", self.log());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    fn nothing_is_left(&self, tabs: &[Tab]) {
+        for tab in tabs {
+            assert!(!tab.shell.is_running(), "a shell stayed\n{}", self.log());
+            assert!(!tab.holder.is_running(), "a holder stayed\n{}", self.log());
+        }
+        assert!(!self.area().exists(), "{:?}\n{}", self.files(), self.log());
+    }
+    fn files(&self) -> Vec<PathBuf> {
+        let mut all = vec![];
+        let mut look = vec![self.area()];
+        while let Some(dir) = look.pop() {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    look.push(path.clone());
+                }
+                all.push(path);
+            }
+        }
+        all
+    }
+    /// After the next start each tab is there with its words, and works.
+    fn is_back(&self, tabs: &[Tab], word: &str) {
+        for tab in tabs {
+            self.wait("the words of a tab are lost", RECLAIM, || {
+                self.call("GET", "/sessions", "").is_some_and(|(_, b)| {
+                    String::from_utf8_lossy(&b).contains(&tab.id)
+                }) && self.text(&tab.id).contains(word)
+            });
+            self.print(tab, "after-it");
+        }
+    }
+    fn requests(&self) -> Vec<Standing> {
+        let Requests { readable, unreadable } = shutdown::requests(&self.dir).unwrap();
+        assert!(unreadable.is_empty());
+        readable
+            .iter()
+            .map(|r| shutdown::standing(&self.dir, r))
+            .collect()
+    }
+    fn quit(&mut self) -> Duration {
+        self.pick("quit");
+        let (code, took) = self.ended();
+        assert_eq!(code, 0, "{}", self.log());
+        took
+    }
+    /// Quit, for good: a test leaves nothing either.
+    fn finish(mut self) {
+        self.quit();
+        assert!(!self.area().exists(), "{:?}\n{}", self.files(), self.log());
+    }
+}
+impl Drop for Product {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        for process in &self.seen {
+            #[cfg(unix)]
+            signal(*process, "-CONT");
+            process.kill();
+        }
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn signal(process: ProcessId, which: &str) {
+    if process.is_running() {
+        let sent = Command::new("/bin/kill")
+            .args([which, &process.pid.to_string()])
+            .status();
+        assert!(sent.unwrap().success());
+    }
+}
+
+#[test]
+fn quitting_leaves_nothing_and_the_tabs_come_back() {
+    let mut product = Product::new("");
+    let tabs: Vec<_> = (0..3).map(|_| product.open()).collect();
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    product.quit();
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+/// "Stop server" in the tray keeps the process; Quit after it goes another
+/// way out of it.
+#[test]
+fn quitting_while_the_server_is_stopped_leaves_nothing() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    product.pick("stop");
+    product.wait("the server did not stop", QUIT, || {
+        product.log().contains("stopped; the tray stays")
+    });
+    product.nothing_is_left(&tabs);
+    product.quit();
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+/// A shell that has just ended, one that is started again, and output that
+/// is still coming: the save and the end of a terminal meet here.
+#[test]
+fn quitting_in_the_middle_of_things_leaves_nothing() {
+    let mut product = Product::new("");
+    let tabs: Vec<_> = (0..4).map(|_| product.open()).collect();
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    let many = if cfg!(windows) {
+        "1..100000 | % { 'number ' + $_ }"
+    } else {
+        "i=0; while [ $i -lt 1000000 ]; do i=$((i+1)); echo number $i; done"
+    };
+    product.type_line(&tabs[0].id, many);
+    product.type_line(&tabs[1].id, "exit");
+    let closed = format!("/sessions/{}", tabs[2].id);
+    assert_eq!(product.call("DELETE", &closed, "").unwrap().0 / 100, 2);
+    product.quit();
+    product.nothing_is_left(&tabs);
+    product.start("");
+    product.is_back(&tabs[3..], "last words");
+    product.wait("the busy tab is lost", RECLAIM, || {
+        product.text(&tabs[0].id).contains("last words")
+    });
+    product.finish();
+}
+
+/// The host is killed on its way out. The holders find the request, and
+/// nobody else, and end by themselves.
+fn killed(point: &str, saved: Word<Save>) {
+    let mut product = Product::new(point);
+    let tabs = [product.open(), product.open()];
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    // (The words are on disk by now, or only the holder has them.)
+    product.pick("quit");
+    let (code, _) = product.ended();
+    assert_eq!(code, 97, "not reached\n{}", product.log());
+    product.wait("a terminal stayed", RECLAIM, || tabs.iter().all(Tab::over));
+    let standing = product.requests();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].saved, saved);
+    assert_eq!(standing[0].seats.len(), tabs.len());
+    // What the save did not get is not lost in silence: the next start has
+    // it, or says so.
+    let before = product.log().len();
+    product.start("");
+    let heard = product.log()[before..].to_owned();
+    assert_eq!(heard.contains("cut off before the tabs were saved"), saved == Word::None, "{heard}");
+    for tab in &tabs {
+        let there = product.text(&tab.id).contains("last words");
+        assert!(there || heard.contains("not saved"), "{heard}");
+    }
+    assert!(product.requests().is_empty());
+    product.finish();
+}
+
+#[test]
+fn a_host_that_is_killed_when_the_quit_is_on_record_leaves_no_terminal() {
+    killed("quit:recorded", Word::None);
+}
+
+#[test]
+fn a_host_that_is_killed_in_the_final_save_leaves_no_terminal() {
+    killed("quit:saving", Word::None);
+}
+
+#[test]
+fn a_host_that_is_killed_when_some_seats_are_gone_leaves_no_terminal() {
+    killed("quit:some-reclaimed", Word::Is(Save::Done));
+}
+
+/// One holder does not answer. The others are gone, the wait is over in
+/// time, the next start says which one was not confirmed; and once that
+/// holder runs again it ends by itself.
+#[cfg(unix)]
+#[test]
+fn a_holder_that_does_not_answer_keeps_nobody_waiting_and_is_not_forgotten() {
+    let mut product = Product::new("");
+    let mut tabs: Vec<_> = (0..3).map(|_| product.open()).collect();
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    let silent = tabs.remove(1);
+    signal(silent.holder, "-STOP");
+    let took = product.quit();
+    assert!(took < Duration::from_secs(20), "{took:?}\n{}", product.log());
+    assert!(tabs.iter().all(Tab::over), "{}", product.log());
+    assert!(silent.holder.is_running());
+    let standing = product.requests();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].saved, Word::Is(Save::Done));
+    let open = standing[0].open();
+    assert_eq!(open.len(), 1, "{open:?}");
+    assert_eq!(open[0].seat, silent.id);
+    assert_eq!(standing[0].left, Word::Is([open[0].birth.to_string()].into()));
+    // Its record stays for as long as it is not confirmed.
+    product.start("");
+    assert!(product.log().contains(&silent.id), "{}", product.log());
+    assert_eq!(product.requests().len(), 1);
+    signal(silent.holder, "-CONT");
+    product.wait("the holder stayed", RECLAIM, || silent.over());
+    product.quit();
+    product.start("");
+    product.is_back(&[silent], "last words");
+    product.is_back(&tabs, "last words");
+    product.finish();
+}
+
+/// The final save fails: that is on record and said at the next start, and
+/// no terminal is kept for it.
+#[test]
+fn a_final_save_that_fails_is_said_at_the_next_start() {
+    let mut product = Product::new("");
+    let tabs = [product.open(), product.open()];
+    // The place of the store's new file is taken.
+    let new = product.dir.join("sessions.index.json.tmp");
+    product.wait("the store was busy", RECLAIM, || {
+        fs::create_dir_all(new.join("taken")).is_ok()
+    });
+    for tab in &tabs {
+        product.print(tab, "last words");
+    }
+    product.quit();
+    assert!(tabs.iter().all(Tab::over), "{}", product.log());
+    let standing = product.requests();
+    assert_eq!(standing.len(), 1);
+    assert_eq!(standing[0].saved, Word::Is(Save::Failed));
+    assert!(standing[0].open().is_empty(), "{standing:?}");
+    fs::remove_dir_all(&new).unwrap();
+    let heard = product.log().len();
+    product.start("");
+    assert!(product.log()[heard..].contains("not saved"), "{}", product.log());
+    product.finish();
+}

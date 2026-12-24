@@ -46,9 +46,11 @@ mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
 mod handoff;
+mod held;
 pub(super) use handoff::Ownership;
 mod placement;
 pub mod query;
+mod reclaim;
 mod stream;
 mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
@@ -694,7 +696,9 @@ pub fn run() -> io::Result<()> {
                 std::process::exit(1);
             }
         })?;
-    let mut seat: Option<Seat> = None;
+    // (Never locked while a host is waited for: the end by a request on disk
+    // does not depend on one.)
+    let seat: Arc<Mutex<Option<Seat>>> = Arc::default();
     requests.serve(|link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
@@ -705,19 +709,23 @@ pub fn run() -> io::Result<()> {
             // (it can consume the exit) or dispatch a writer action.
             if let Action::Query { seat: id } = &request.action {
                 require(id == &gate.intent.seat, "wrong seat")?;
-                let active = seat
+                let bytes = seat
+                    .lock()
+                    .unwrap()
                     .as_ref()
+                    .map(|active| active.bytes.load(Ordering::Relaxed))
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
-                query::reply(link, &request, active.bytes.load(Ordering::Relaxed))?;
+                query::reply(link, &request, bytes)?;
                 return link.read_exact(&mut [0]);
             }
             gate.current(&request.generation)?;
             if matches!(request.action, Action::Detach) {
-                gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
+                let kept = seat.lock().unwrap().as_ref().map(|s| s.kept.clone());
+                gate.detach(request.generation.clone(), kept.as_deref())?;
             }
             if let Action::Start(spec, keep) = &request.action {
                 require(
-                    seat.is_none() && gate.intent.host == request.generation.host,
+                    seat.lock().unwrap().is_none() && gate.intent.host == request.generation.host,
                     "duplicate launch",
                 )?;
                 // Disarm before spawning. A failed spawn ends this attempt,
@@ -730,19 +738,24 @@ pub fn run() -> io::Result<()> {
                 let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
                     .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
-                seat = Some(live);
+                *seat.lock().unwrap() = Some(live);
+                reclaim::watch(gate.clone(), birth, seat.clone())?;
                 finished = false;
             }
             let stop = matches!(request.action, Action::Stop);
-            let (reply, payload) = seat
-                .as_mut()
-                .ok_or_else(|| io::Error::other("no active PTY"))?
-                .act(request.action, &gate.intent.birth)?;
-            if stop {
-                drop(seat.take());
-                save(&gate.dir.join("finished"), &reply.status)?;
-                finished = true;
-            }
+            let (reply, payload) = {
+                let mut seat = seat.lock().unwrap();
+                let done = seat
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("no active PTY"))?
+                    .act(request.action, &gate.intent.birth)?;
+                if stop {
+                    drop(seat.take());
+                    save(&gate.dir.join("finished"), &done.0.status)?;
+                    finished = true;
+                }
+                done
+            };
             send(link, &reply)?;
             link.write_all(&payload)?;
             // A named pipe disconnect discards unread bytes.
@@ -751,12 +764,7 @@ pub fn run() -> io::Result<()> {
         let _ = exchange();
         finished
     });
-    #[cfg(unix)]
-    {
-        transport::cleanup(endpoint);
-        transport::cleanup(Endpoint::Output(birth));
-        transport::cleanup(Endpoint::Typing(birth));
-    }
+    reclaim::leave(birth);
     Ok(())
 }
 

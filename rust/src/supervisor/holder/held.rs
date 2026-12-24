@@ -1,0 +1,74 @@
+//! What is held in the data area, by its folders: also seats that this
+//! process never had a connection to.
+use super::{
+    super::{shutdown::Target, STATE},
+    *,
+};
+
+/// Of a request to end them all (BT-005 FR-21).
+#[derive(Debug, Default)]
+pub struct Held {
+    pub targets: Vec<Target>,
+    /// Folders of which nobody can say what runs in them.
+    pub unknown: Vec<String>,
+}
+
+impl Controller<'_> {
+    /// Tells one time of owning the area from another.
+    pub fn epoch(&self) -> Uuid {
+        self.epoch
+    }
+
+    /// Only while no seat is being started.
+    pub fn held(&self) -> io::Result<Held> {
+        let _owner = self.active()?;
+        let mut held = Held::default();
+        let entries = match fs::read_dir(self.area.join(STATE)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(held),
+            other => other?,
+        };
+        for entry in entries {
+            let name = entry?.file_name().to_string_lossy().into_owned();
+            let Ok(dir) = seat_dir(self.area, &name) else {
+                continue; // (not a seat's)
+            };
+            let target = (|| {
+                let intent: Intent = load(&dir.join("intent"))?;
+                Ok::<_, io::Error>(Target {
+                    birth: Uuid::parse_str(&intent.birth).map_err(io::Error::other)?,
+                    holder: identity(&dir)?,
+                    seat: name.clone(),
+                })
+            })();
+            match target {
+                Ok(target) => held.targets.push(target),
+                Err(_) => held.unknown.push(name),
+            }
+        }
+        held.targets.sort_by(|a, b| a.seat.cmp(&b.seat));
+        held.unknown.sort();
+        Ok(held)
+    }
+
+    /// Whether this start of the seat is over, all of it: its holder is gone
+    /// and had confirmed the end of what ran there. What it left goes now, if
+    /// it has not gone before.
+    pub fn over(&self, target: &Target) -> io::Result<()> {
+        require(!target.holder.is_running(), "the holder is still running")?;
+        let dir = seat_dir(self.area, &target.seat)?;
+        let birth = target.birth.to_string();
+        // (A folder goes only after that was confirmed, and another start of
+        // the seat comes only after the folder has gone.)
+        if placement::resume(&self.install, self.area, &target.seat, &birth)?.is_some()
+            || !dir.try_exists()?
+            || load::<Intent>(&dir.join("intent"))?.birth != birth
+        {
+            return Ok(());
+        }
+        require(
+            dir.join("finished").try_exists()?,
+            "the holder ended without a word",
+        )?;
+        self.stop(&target.seat, &birth).map(drop)
+    }
+}

@@ -30,7 +30,7 @@ use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
-use crate::supervisor::replay::{Loss, Point};
+use crate::supervisor::{replay::{Loss, Point}, shutdown::Save};
 use crate::restore::{
     cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
@@ -119,6 +119,8 @@ pub struct StoreTarget {
     /// PTYs to let go with the next save that is written: the disk
     /// thread's.
     over: Arc<Mutex<Vec<split::Link>>>,
+    /// Whether the last save put all of it on disk.
+    whole: Arc<AtomicBool>,
 }
 
 impl StoreTarget {
@@ -132,7 +134,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default(), whole: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -166,7 +168,9 @@ impl StoreTarget {
         });
         // (After a save that failed, or left a history out, they stay, for the
         // next one.)
-        if saved.is_ok() && self.resync.load(Ordering::Acquire) == resync {
+        let whole = saved.is_ok() && self.resync.load(Ordering::Acquire) == resync;
+        self.whole.store(whole, Ordering::Release);
+        if whole {
             for over in self.over.lock().unwrap().drain(..) {
                 over.0.release();
             }
@@ -2723,13 +2727,19 @@ impl Core {
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
         }
+        // The end of every program is asked for before that save, and does not
+        // depend on it (BT-005 FR-21).
+        let handing_over = self.guard.state() == GuardState::Saved;
+        let quitting = !handing_over && self.backend.quit();
         self.persist_now();
+        if quitting {
+            crate::update::build::die_at("quit:saving");
+        }
         self.persist_due = None;
         let mut shells = Vec::new();
         // The end of a handover: the sessions are saved as open tabs and
         // the next version restores them. The pages are told that this is
         // an update, right before the close (BT-002 FR-32).
-        let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
             if handing_over {
                 session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
@@ -2749,6 +2759,9 @@ impl Core {
         if let Some(target) = self.cfg.store.as_ref().filter(|_| shells.iter().any(|pty| pty.retained().is_some())) {
             target.disk.flush();
         }
+        if quitting {
+            self.backend.quit_saved(self.final_save_outcome());
+        }
         // Every shell has been told to go; now wait until each IS gone.
         // The process exits right after this, and where a kill is a
         // request with a forced end after a grace period (POSIX) nothing
@@ -2758,6 +2771,15 @@ impl Core {
             pty.end();
         }
         self.backend.settle();
+    }
+
+    /// What became of the save that was just made. Waits for it.
+    fn final_save_outcome(&self) -> Save {
+        let Some(target) = self.cfg.store.as_ref().filter(|_| self.restore_executed && !self.saves_blocked) else {
+            return Save::NotKept;
+        };
+        target.disk.flush();
+        if target.whole.load(Ordering::Acquire) { Save::Done } else { Save::Failed }
     }
 
     fn list(&mut self) -> Vec<SessionInfo> {
@@ -3564,6 +3586,8 @@ mod tests {
         /// The births that were tried: a holder takes none a second time.
         births: Mutex<Vec<uuid::Uuid>>,
         saving_paused: Mutex<bool>,
+        /// How the end of the server was told, in order.
+        ending: Mutex<Vec<String>>,
     }
 
     struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
@@ -3620,6 +3644,17 @@ mod tests {
         fn pause_saving(&self) {
             assert!(self.spawns.lock().unwrap().is_empty());
             *self.saving_paused.lock().unwrap() = true;
+        }
+        fn quit(&self) -> bool {
+            let ops = self.spawns.lock().unwrap().iter().map(|s| s.ops.lock().unwrap().len()).sum::<usize>();
+            self.ending.lock().unwrap().push(format!("quit after {ops}"));
+            self.kept_in.lock().unwrap().is_some()
+        }
+        fn quit_saved(&self, how: Save) {
+            self.ending.lock().unwrap().push(format!("{how:?}"));
+        }
+        fn settle(&self) {
+            self.ending.lock().unwrap().push("settle".to_owned());
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
