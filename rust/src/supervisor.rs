@@ -178,6 +178,10 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
 pub mod replay;
 
+// BT-005 FR-22. The holder does not watch its login yet.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod login;
+
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
 pub mod holder;
