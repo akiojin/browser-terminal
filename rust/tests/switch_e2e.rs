@@ -182,12 +182,17 @@ impl World {
 
     /// The Node version's command line.
     fn node(&self, words: &[&str]) -> String {
+        self.node_with(words, &[])
+    }
+
+    fn node_with(&self, words: &[&str], extra: &[(&str, &str)]) -> String {
         let ran = Command::new("node")
             .arg(self.node_tree.join("src").join("tray.js"))
             .args(words)
             .arg("--config")
             .arg(self.config())
             .envs(self.env())
+            .envs(extra.iter().copied())
             .stdin(Stdio::null())
             .output()
             .expect("run node (the tests need Node.js on the PATH)");
@@ -446,6 +451,29 @@ fn a_first_install_refuses_where_the_node_version_is_registered_or_serving() {
     assert_eq!(code, Some(1), "{said}");
     assert!(!world.install.exists());
     world.assert_node_as_before(&None);
+}
+
+/// Issue #293: a Node version from v0.4.0-rc.23 on names its process, as
+/// the Rust version does. It is still called what it is, and the way on
+/// is the switch — not another install's `--dir`.
+#[test]
+fn a_first_install_sends_a_serving_node_version_that_reports_its_pid_to_the_switch() {
+    let world = World::with_node_data();
+    world.node_with(&["start"], &[("NODE_STUB_REPORT_PID", "1")]);
+    let pid = world.node_server().expect("the Node version's server").pid;
+    // (The stand-in says it of itself, also to this test.)
+    assert_eq!(world.request("/version").unwrap().json().unwrap()["pid"].as_u64(), Some(pid as u64));
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("the Node version of browser-terminal") && said.contains(&format!("pid {pid}")) && said.contains("--from-node"), "{said}");
+    assert!(!said.contains("another install") && !said.contains("--dir") && said.contains("Nothing was changed."), "{said}");
+    assert!(!world.install.exists(), "nothing was placed");
+    world.assert_node_as_before(&None);
+
+    // And that way on works.
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
 }
 
 // ---- the switch ----
