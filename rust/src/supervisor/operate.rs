@@ -4,7 +4,7 @@
 use super::{
     cli::{Answer, EXIT_FAILED, EXIT_UNSURE},
     holder::absent::{self, Found, State},
-    secret, shutdown, Writer,
+    secret, Writer,
 };
 use crate::{
     audit,
@@ -66,12 +66,9 @@ pub(super) fn list(cfg: &Config, area: &Path) -> Answer {
         Some(plain(session.user_name.as_ref().unwrap_or(&session.name)))
     };
     let (mut lines, mut code) = report(&found, name, SystemTime::now());
-    match shutdown::requests(area) {
-        Ok(open) if open.readable.is_empty() && open.unreadable.is_empty() => {}
-        _ => {
-            lines.push(format!("NOT CONFIRMED: {HELD}. `supervisor quit` looks at it again"));
-            code = EXIT_UNSURE;
-        }
+    if absent::unsettled(area) {
+        lines.push(format!("NOT CONFIRMED: {HELD}. `supervisor quit` looks at it again"));
+        code = EXIT_UNSURE;
     }
     (lines, code)
 }
@@ -341,6 +338,10 @@ fn alone(cfg: &Config, area: &Path, found: &Found) -> Result<Answer, Answer> {
     let writer = own(area)?;
     // All of it once more, now that nobody can change it.
     same(area, found)?;
+    // Its end would not be the server's to show: that quit is about it.
+    if absent::asked(area).iter().any(|asked| asked == birth) {
+        return Err(failed(format!("a quit that {seat} is part of is not settled; nothing was ended. Run `supervisor quit` again")));
+    }
     if let Err(why) = lock_of(cfg, area, seat).allows(key.as_deref()) {
         record(cfg, area, seat, "lock denied supervisor stop");
         return Err(failed(why));
@@ -387,20 +388,23 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
         if found.iter().any(|f| f.state == State::Elsewhere) {
             return Err(failed(format!("{NOT_YOURS}. Nothing was ended")));
         }
-        Ok(to_end(found))
+        Ok(to_end(area, found))
     };
     let found = look()?;
+    let within = found.iter().filter(|f| absent::reachable(f)).count();
+    let mut settled = false;
+    if within == 0 && absent::unsettled(area) {
+        // An earlier quit was cut off when all had ended.
+        settled = settle(cfg, area, &own(area)?);
+        if !settled && found.is_empty() {
+            return Ok((vec![HELD.into()], EXIT_FAILED));
+        }
+    }
     if found.is_empty() {
         let (mut lines, code) = list(cfg, area);
-        if !matches!(shutdown::requests(area), Ok(open) if open.readable.is_empty() && open.unreadable.is_empty()) {
-            // An earlier quit was cut off when all had ended.
-            let writer = own(area)?;
-            return Ok(match absent::settle_requests(&writer) {
-                Ok(true) => (vec!["an earlier quit is confirmed now: all have ended".into()], 0),
-                _ => (vec![HELD.into()], EXIT_FAILED),
-            });
-        }
-        if lines[0] != NONE {
+        if settled {
+            lines.push("an earlier quit is confirmed now: all that it was about have ended".into());
+        } else if lines[0] != NONE {
             lines.push("nothing had to be ended".into());
         }
         return Ok((lines, code));
@@ -408,7 +412,6 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
     if found.iter().any(|f| inside(&f.name)) {
         return Err(failed("this command runs inside one of those sessions. Run it elsewhere; nothing was ended"));
     }
-    let within = found.iter().filter(|f| absent::reachable(f)).count();
     if within == 0 {
         let mut lines = list(cfg, area).0;
         lines.push("nothing was ended: none of them can be told to end from here".into());
@@ -438,14 +441,22 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
 }
 
 /// What a quit is about. One that has ended is not: its holder has the last
-/// output and the end, which the next host shows once (BT-003 FR-86).
-fn to_end(found: Vec<Found>) -> Vec<Found> {
+/// output and the end, which the next host shows once (BT-003 FR-86). But
+/// one that an earlier quit is about would keep that from being settled.
+fn to_end(area: &Path, found: Vec<Found>) -> Vec<Found> {
+    let asked = absent::asked(area);
     let over = |f: &Found| match &f.state {
         State::Released | State::Foreign => true,
-        State::Held { more, .. } => more.exited == Some(true),
+        State::Held { more, .. } => more.exited == Some(true) && !f.birth.as_ref().is_some_and(|birth| asked.contains(birth)),
         _ => false,
     };
     found.into_iter().filter(|f| !over(f)).collect()
+}
+
+fn settle(cfg: &Config, area: &Path, writer: &Writer) -> bool {
+    let settled = absent::settle_requests(writer).unwrap_or(false);
+    record(cfg, area, "server", if settled { "supervisor quit: an earlier one is settled" } else { "supervisor quit: an earlier one is not settled" });
+    settled
 }
 
 fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answer {
@@ -464,10 +475,8 @@ fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answe
     }
     let left = quit.open.iter().map(|seat| plain(seat)).collect::<Vec<_>>().join(", ");
     record(cfg, area, "server", &format!("supervisor quit: not confirmed: {left}"));
-    lines.push(format!("NOT confirmed to have ended: {left}; `supervisor list` shows what is known. The server looks at each again when it starts"));
-    if quit.held {
-        lines.push(HELD.into());
-    }
+    lines.push(format!("NOT confirmed to have ended: {left}; `supervisor list` shows what is known"));
+    lines.push(if quit.held { format!("{HELD}. Run `supervisor quit` again") } else { "The server looks at each again when it starts".into() });
     (lines, EXIT_FAILED)
 }
 
@@ -497,9 +506,12 @@ fn quit_unasked(cfg: &Config, area: &Path) -> Answer {
         Ok(found) => found.unwrap_or_default(),
         Err(e) => return cannot_look(&e),
     };
-    let found = to_end(found);
+    let found = to_end(area, found);
     if found.is_empty() {
-        return (vec![NONE.into()], 0);
+        if absent::unsettled(area) && !settle(cfg, area, &writer) {
+            return failed(HELD);
+        }
+        return (vec!["nothing had to be ended".into()], 0);
     }
     if found.iter().any(|f| f.state == State::Elsewhere) {
         return failed(format!("{NOT_YOURS}. Nothing was ended"));

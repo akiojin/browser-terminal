@@ -982,6 +982,34 @@ fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
     }
 }
 
+/// A program that outlives its holder is not one that has ended.
+#[cfg(unix)]
+#[test]
+fn a_quit_does_not_take_a_program_without_its_holder_for_gone() {
+    let mut product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let id = product.open();
+    product.type_line(&id, "trap '' HUP; echo t$((1 + 1)); exec sleep 600");
+    product.wait("no trap", || product.text(&id).contains("t2"));
+    thread::sleep(Duration::from_secs(1));
+    let [holder, program] = product.pids(&id);
+    product.lose_the_host();
+    end(holder);
+    let program_file = layout::product_path(&product.dir.join("install"), Slot::A);
+    let quit = || {
+        let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
+        terminal::on_a_terminal(&product.dir, program_file.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"))
+    };
+    let shown = quit();
+    assert!(shown.contains("ended: 0") && shown.contains(&format!("NOT confirmed to have ended: {id}")), "{shown}");
+    assert!(product.seat(&id).join("intent").is_file() && !product.dir.join("pty-supervisor/quit").exists());
+    end(program); // (it was still there)
+    let shown = quit();
+    assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed to"), "{shown}");
+    product.start();
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
+}
+
 /// The holder is lost while the host is there: the tab is over, and nothing
 /// of it is left.
 #[test]

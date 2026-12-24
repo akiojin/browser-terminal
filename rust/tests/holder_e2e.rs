@@ -892,28 +892,60 @@ mod operator {
         use browser_terminal::supervisor::shutdown;
         let area = saved(&[]);
         fs::create_dir(area.0.join("pty-supervisor")).unwrap();
-        let mut gone = std::process::Command::new(layout::product_path(&area.install(), Slot::A)).arg("--version").spawn().unwrap();
-        let pid = gone.id();
-        gone.wait().unwrap();
-        let target = |seat: &str| shutdown::Target {
-            seat: seat.into(),
-            birth: uuid::Uuid::new_v4(),
-            holder: browser_terminal::update::process::ProcessId { pid, created: 1 },
+        let me = browser_terminal::update::process::ProcessId::current();
+        let gone = browser_terminal::update::process::ProcessId { created: me.created + 1, ..me };
+        let ask = |holder| {
+            let one = shutdown::Target { seat: SEAT.into(), birth: uuid::Uuid::new_v4(), holder };
+            shutdown::accept(&area.0, uuid::Uuid::new_v4(), vec![one.clone()]).unwrap();
+            one
         };
-        let one = target(SEAT);
-        shutdown::accept(&area.0, uuid::Uuid::new_v4(), vec![one.clone()]).unwrap();
+        // Its holder is there, whatever it does.
+        ask(me);
         for command in ["list", "quit"] {
             let (all, code) = supervisor(&area, &[command]);
             assert!(code != 0 && all.contains("A quit is not settled"), "{all}");
         }
-        shutdown::gone(&area.0, one.birth, "seen by the test").unwrap();
-        // What a server left that was cut off while it cleared a seat away.
+        fs::remove_dir_all(area.0.join("pty-supervisor/quit")).unwrap();
+        // One that was cut off when the seat's place had been cleared away,
+        // with its recovery record.
+        let one = ask(gone);
         let records = area.0.join("pty-supervisor/records");
         fs::create_dir(&records).unwrap();
         fs::write(records.join(format!("{}.json", one.birth)), "{}").unwrap();
         let (all, code) = supervisor(&area, &["quit"]);
         assert!(code == 0 && all.contains("confirmed now"), "{all}");
         assert!(!area.0.join("pty-supervisor").exists());
+        // One of which not even the request is left.
+        let quit = area.0.join("pty-supervisor/quit");
+        fs::create_dir_all(quit.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        fs::write(quit.join(".DS_Store"), "").unwrap();
+        assert_eq!(supervisor(&area, &["list"]).1, 3);
+        assert_eq!(supervisor(&area, &["quit"]).1, 0);
+        assert!(!quit.exists());
+    }
+
+    /// The holder did not answer a quit in time, and goes on after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_that_was_not_confirmed_is_carried_out_by_the_next() {
+        let (area, first) = kept(None);
+        // SAFETY: processes that this test started, and that still run.
+        let signal = |pid: u32, signal| assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+        signal(first.holder.pid, libc::SIGSTOP);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(first.holder.pid, libc::SIGCONT);
+        assert!(shown.contains("NOT confirmed to have ended: a1000001") && shown.contains("Run `supervisor quit` again"), "{shown}");
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("is not settled"), "{all}");
+        // Its program ends by itself: that does not settle it.
+        signal(first.shell.pid, libc::SIGKILL);
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !supervisor(&area, &["list"]).0.contains("ended; its last output") {
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed to"), "{shown}");
+        assert!(!first.holder.is_running() && !area.0.join("pty-supervisor").exists());
     }
 
     /// Whoever is ended while it asks leaves a terminal that can be used.

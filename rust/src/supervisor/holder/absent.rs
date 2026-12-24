@@ -281,16 +281,47 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     })
 }
 
+/// Whether a quit is not settled yet. Whatever is left of one counts, also
+/// without its request: no host restores anything beside it.
+pub fn unsettled(area: &Path) -> bool {
+    let quit = area.join(super::super::STATE).join(shutdown::DIR);
+    !matches!(quit.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+/// The starts that a quit which is not settled is about.
+pub fn asked(area: &Path) -> Vec<String> {
+    let requests = shutdown::requests(area).unwrap_or_default().readable;
+    let targets = requests.into_iter().flat_map(|request| request.targets);
+    targets.map(|target| target.birth.to_string()).collect()
+}
+
 /// Clear the requests of which every seat is confirmed, also those that an
 /// earlier writer did not get to clear. `false`: one is left, or it cannot
-/// be told; until it is settled no host restores anything.
+/// be told.
 fn settle(area: &Path) -> bool {
     for request in shutdown::requests(area).unwrap_or_default().readable {
+        for target in shutdown::standing(area, &request).open() {
+            // Cut off between the two: a seat's place is cleared away only
+            // after its end was confirmed.
+            if cleared(area, &target).unwrap_or(false) {
+                let _ = shutdown::gone(area, target.birth, "its place had been cleared away");
+            }
+        }
         let _ = shutdown::clear(area, &request);
     }
     let _ = forget_all(area);
+    // (The Finder's; it would keep the folder there.)
+    let _ = fs::remove_file(area.join(super::super::STATE).join(shutdown::DIR).join(".DS_Store"));
     let _ = shutdown::sweep(area);
-    shutdown::requests(area).is_ok_and(|left| left.readable.is_empty() && left.unreadable.is_empty())
+    !unsettled(area)
+}
+
+/// Nothing is left of the seat: no folder, no release that has begun, and
+/// not its holder.
+fn cleared(area: &Path, target: &shutdown::Target) -> io::Result<bool> {
+    let place = seat_dir(area, &target.seat)?.symlink_metadata();
+    let none = matches!(place, Err(e) if e.kind() == io::ErrorKind::NotFound);
+    Ok(none && !placement::receipts(area)?.contains(&target.seat) && !target.holder.is_running())
 }
 
 /// A server that ended while it cleared a seat away can have left the
