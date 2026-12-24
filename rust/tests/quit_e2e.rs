@@ -745,6 +745,14 @@ fn a_holder_that_answers_during_the_quit_gets_no_program() {
     product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
     thread::sleep(Duration::from_secs(1));
     fs::remove_file(slow).unwrap();
+    // (The quit on record would end a program as well: none is even asked for.)
+    let until = Instant::now() + RECLAIM;
+    while product.area().exists() && Instant::now() < until {
+        let seats = fs::read_dir(product.area()).into_iter().flatten().flatten();
+        let mut seats = seats.filter(|seat| seat.file_name() != *tab.id);
+        assert!(!seats.any(|seat| seat.path().join("shell").exists()), "it was asked for");
+        thread::sleep(Duration::from_millis(1));
+    }
     let (code, took) = product.ended();
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());

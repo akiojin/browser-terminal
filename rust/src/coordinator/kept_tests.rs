@@ -2051,25 +2051,42 @@ fn a_stop_before_the_handover_ends_the_kept_shells() {
     }
 }
 
-/// The same where the only one is not known to run, and has been typed into.
+/// The same where the only one is not known to run, whether it was typed into
+/// or not, and where nothing more is heard of it.
 #[test]
 fn a_stop_before_the_handover_ends_what_waits_for_its_shell() {
-    let p = Persisted::new();
-    let mut rig = started(&p);
-    let id = rig.attach_new().session();
-    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
-    rig.core.input(&id, b"one".to_vec(), true);
-    let (reply, mut answer) = oneshot::channel();
-    rig.core
-        .handle(Command::UpdateProceed { token: None, reply });
-    p.disk.flush();
-    rig.pump();
-    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
-    rig.core.shutdown();
-    let ending = rig.backend.ending.lock().unwrap().clone();
-    assert!(ending[0].starts_with("quit after"), "{ending:?}");
-    p.disk.flush();
-    assert_eq!(rig.ops(0, 2)[1], PtyOp::Kill);
+    for (typed, heard) in [(true, false), (false, false), (true, true)] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+        if typed {
+            rig.core.input(&id, b"one".to_vec(), true);
+        }
+        let (reply, mut answer) = oneshot::channel();
+        rig.core
+            .handle(Command::UpdateProceed { token: None, reply });
+        p.disk.flush();
+        rig.pump();
+        assert_eq!(answer.try_recv().is_ok(), typed);
+        assert!(rig.core.guard.state() == GuardState::Saved);
+        if heard {
+            rig.emit(0, PtyEvent::NotStarted("it cannot be told".into()));
+        }
+        let mut page = rig.attach_to(&id);
+        page.drain();
+        rig.core.shutdown();
+        let ending = rig.backend.ending.lock().unwrap().clone();
+        assert!(ending[0].starts_with("quit after"), "{ending:?}");
+        let said = format!("{:?}", page.drain());
+        assert!(!said.contains("updating"), "{said}");
+        p.disk.flush();
+        assert_eq!(p.saved().len(), 1);
+        assert_eq!(p.saved()[0].id, id);
+        if !heard {
+            assert!(rig.ops(0, 1 + usize::from(typed)).contains(&PtyOp::Kill));
+        }
+    }
 }
 
 /// A shell that is still being started cannot be handed over.
