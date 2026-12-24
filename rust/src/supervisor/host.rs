@@ -4,7 +4,7 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{left::Now, Controller, Status, Typing};
+use super::holder::{forget_visitors, left::Now, Controller, Status, Typing};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
@@ -25,6 +25,8 @@ use uuid::Uuid;
 /// Between two attempts at a request that failed: it doubles up to `LATEST`.
 const AGAIN: Duration = Duration::from_millis(500);
 const LATEST: Duration = Duration::from_secs(8);
+/// How long what a lost holder had started gets to end by itself.
+const LOST: Duration = Duration::from_secs(2);
 /// How long a new shell may wait for the end of the one before in its tab, on
 /// the caller's thread. Where that can take longer, the caller waits first
 /// (`await_gone`).
@@ -91,6 +93,9 @@ struct State {
     /// Nobody waits for that any more: the tab is open.
     open: bool,
     gone: bool,
+    /// Its holder is lost and something that it had started runs on. The next
+    /// host looks again: there is nothing to wait for.
+    lost: bool,
 }
 
 /// A line of the log, once for as long as it stays the same.
@@ -235,6 +240,7 @@ impl PtyBackend for Backend {
                 let _ = std::fs::remove_file(path);
             }
         }
+        forget_visitors(&host.records);
         let _ = std::fs::remove_dir(&host.records);
         let _ = std::fs::remove_dir(host.records.parent().unwrap());
         let left = found.into_iter().map(|found| {
@@ -255,6 +261,7 @@ impl PtyBackend for Backend {
                             begun: Some(Ok(())),
                             open: true,
                             gone: false,
+                            lost: false,
                         }),
                         changed: Condvar::new(),
                     });
@@ -308,7 +315,7 @@ impl Seat {
     fn gone_within(&self, limit: Duration) -> bool {
         let state = self.state.lock().unwrap();
         self.changed
-            .wait_timeout_while(state, limit, |state| !state.gone)
+            .wait_timeout_while(state, limit, |state| !state.gone && !state.lost)
             .unwrap()
             .0
             .gone
@@ -377,6 +384,7 @@ impl Seat {
         let mut leaving = false;
         let mut pause = AGAIN;
         let mut said = Said::default();
+        let mut lost: Option<Instant> = None;
         loop {
             let op = if saved.is_some() || leaving {
                 match ops.recv_timeout(pause) {
@@ -421,6 +429,14 @@ impl Seat {
                     Ok(()) => return,
                     Err(e) => said.say(&self.id, format!("it is not gone yet: {e}")),
                 }
+                // (What had its terminal may take a moment to end.)
+                if self.who.get().is_some()
+                    && !self.runs()
+                    && lost.get_or_insert_with(Instant::now).elapsed() > LOST
+                {
+                    self.state.lock().unwrap().lost = true;
+                    self.changed.notify_all();
+                }
             } else if let Some((raw, out)) = saved {
                 // (An answer of `false` is one too: it is behind already.)
                 let told = self
@@ -448,6 +464,7 @@ impl Seat {
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
         // (Both only if they are empty. The directory of the records is made
         // again for the next one.)
+        forget_visitors(records);
         let _ = std::fs::remove_dir(records);
         controller.tidy();
         self.host.seats.lock().unwrap().remove(&self.id);

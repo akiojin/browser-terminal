@@ -86,7 +86,7 @@ impl KeptNow {
             _ => false,
         };
         let now = match kept {
-            Ok(_) => Self::continued(&left.id, &link, reading),
+            Ok(ref kept) => Self::continued(&left.id, &link, reading, kept.is_some()),
             Err(e) => Err(format!("its lock cannot be read ({e})")),
         };
         Some(match now {
@@ -102,10 +102,13 @@ impl KeptNow {
         })
     }
 
+    /// `asked`: which lock it has is known already. (The record names the one
+    /// of the last save with a record; a tab on hold gets none.)
     fn continued(
         id: &str,
         link: &Arc<dyn Retained>,
         reading: Option<&StoreReading>,
+        asked: bool,
     ) -> Result<GoOn, String> {
         let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == id));
         let Some((reading, stored)) = reading.zip(stored) else {
@@ -142,7 +145,7 @@ impl KeptNow {
             from: found.point(proof).map_err(|e| e.to_string())?,
             start: found.seat.history_start,
             end: Some(found.history_end),
-            lock_unsure: !found.lock_agrees,
+            lock_unsure: !asked && !found.lock_agrees,
         })
     }
 
@@ -224,7 +227,9 @@ impl Core {
         for (id, now) in kept {
             let past = self.past.iter().any(|p| p.id == id);
             match now {
-                KeptNow::Hold { why, link: None, .. } => {
+                KeptNow::Hold {
+                    why, link: None, ..
+                } => {
                     self.say(&format!(
                         "a terminal of no open tab ({id}) is left alone: {why}"
                     ));

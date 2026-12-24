@@ -81,10 +81,57 @@ pub fn stranger(address: &str) -> String {
     )
 }
 
+/// Which version it is that names its version and process on the port and
+/// is not this install's product. The Rust version and the Node version
+/// from v0.4.0-rc.23 on answer alike; the file the SYSTEM says the
+/// process runs from tells them apart (Issue #293).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Rust,
+    Node,
+    /// The file cannot be seen, or it has neither's name.
+    Unclear,
+}
+
+pub fn kind_of(image: Option<&Path>) -> Kind {
+    let name = image.and_then(Path::file_name).map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match name.strip_suffix(".exe").unwrap_or(&name) {
+        // (Debian's packages call it `nodejs`.)
+        "node" | "nodejs" => Kind::Node,
+        // Also a copy that kept a release's file name.
+        name if name.starts_with("browser-terminal") => Kind::Rust,
+        _ => Kind::Unclear,
+    }
+}
+
+/// What names its version and process on the configured port and is not
+/// the product of the install in `install`: said by what it is (FR-26).
+pub fn not_ours(version: &str, pid: u32, image: Option<&Path>, install: &Path) -> String {
+    match (kind_of(image), image) {
+        (Kind::Rust, _) => elsewhere(version, pid, image, install),
+        (Kind::Node, Some(image)) => format!(
+            "the Node version of browser-terminal ({version}, pid {pid}) serves on the configured port; it runs from {}. \
+             Switch from it with --from-node <its tree>. Nothing was changed.",
+            image.display()
+        ),
+        _ => format!(
+            "browser-terminal {version} (pid {pid}) serves on the configured port, and it is not the product of the install in {}: {}. \
+             If it is the Node version, switch from it with --from-node <its tree>. If it is the Rust version, it belongs to another install or is a copy run by hand: \
+             name its install with --dir, or stop it first. Nothing was changed.",
+            install.display(),
+            runs_from(image)
+        ),
+    }
+}
+
+fn runs_from(image: Option<&Path>) -> String {
+    image.map(|image| format!("it runs from {}", image.display())).unwrap_or_else(|| "where it runs from cannot be seen".to_string())
+}
+
 /// A Rust product answers on the configured port, and it is not the
 /// product of the install in `install`.
-pub fn elsewhere(version: &str, pid: u32, image: Option<&Path>, install: &Path) -> String {
-    let from = image.map(|image| format!("it runs from {}", image.display())).unwrap_or_else(|| "where it runs from cannot be seen".to_string());
+fn elsewhere(version: &str, pid: u32, image: Option<&Path>, install: &Path) -> String {
+    let from = runs_from(image);
     format!(
         "browser-terminal {version} (pid {pid}) serves on the configured port, and it is not the product of the install in {}: {from}. \
          It belongs to another install or is a copy run by hand; name its install with --dir, or stop it first. Nothing was changed.",
@@ -143,8 +190,7 @@ mod tests {
             refusal("0.5.2", "0.5.1", install).unwrap(),
             refusal("0.5.1", "0.5.1", install).unwrap(),
             refusal("?", "0.5.1", install).unwrap(),
-            elsewhere("0.5.0", 42, Some(Path::new("somewhere/browser-terminal")), install),
-            elsewhere("0.5.0", 42, None, install),
+            not_ours("0.5.0", 42, Some(Path::new("somewhere/browser-terminal")), install),
             alive_without_serving(install),
             registered_elsewhere(Path::new("elsewhere/btw.exe"), install),
             on_trial(install),
@@ -159,6 +205,37 @@ mod tests {
         // version named — as one possibility.
         let unknown = stranger("127.0.0.1:17337");
         assert!(unknown.contains("If it is the Node version") && unknown.contains("--from-node") && unknown.contains("127.0.0.1:17337"), "{unknown}");
+    }
+
+    /// Issue #293: the Node version reports its process like the Rust one
+    /// does; it is told by the program it runs from, and where that says
+    /// nothing both ways on are named.
+    #[test]
+    fn what_serves_is_called_what_its_program_file_says_it_is() {
+        for (file, kind) in [
+            ("node", Kind::Node),
+            ("node.exe", Kind::Node),
+            ("Node.EXE", Kind::Node),
+            ("nodejs", Kind::Node),
+            ("browser-terminal", Kind::Rust),
+            ("browser-terminal.exe", Kind::Rust),
+            ("browser-terminal-0.5.6-macos-arm64", Kind::Rust),
+            ("node-something", Kind::Unclear),
+            ("bun", Kind::Unclear),
+        ] {
+            assert_eq!(kind_of(Some(&Path::new("some where").join(file))), kind, "{file}");
+        }
+        assert_eq!(kind_of(None), Kind::Unclear);
+
+        let install = Path::new("the install");
+        let node = not_ours("0.4.0", 42, Some(Path::new("some where/node")), install);
+        assert!(node.contains("the Node version") && node.contains("0.4.0, pid 42") && node.contains("some where") && node.contains("--from-node"), "{node}");
+        assert!(!node.contains("another install") && !node.contains("--dir") && node.ends_with("Nothing was changed."), "{node}");
+        for image in [None, Some(Path::new("some where/renamed"))] {
+            let unclear = not_ours("0.4.0", 42, image, install);
+            assert!(unclear.contains("If it is the Node version") && unclear.contains("--from-node"), "{unclear}");
+            assert!(unclear.contains("If it is the Rust version") && unclear.contains("--dir") && unclear.ends_with("Nothing was changed."), "{unclear}");
+        }
     }
 
     #[test]
