@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3]
+        n: [1]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,19 +38,36 @@ jobs:
       - run: lscpu | grep "Model name"
       - run: |
           for d in base change; do (cd $d/rust && cargo build --locked -q); (cd $d && npm ci --silent); done
+      # When does the page read the list, seen from the moment the test
+      # says that a shell has ended? One line for each run.
       - run: |
-          for turn in 1 2 3 4; do for d in base change; do
-            echo "== $d, turn $turn"
-            (cd $d && npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=20 | grep -E "^ +[0-9]+ (passed|failed)" || true)
-          done; done
-      # The answer of the list that a click asks for takes the test's own
-      # change away again: looked for 100 ms later, it is gone.
-      - run: |
-          cd base; python3 - <<'PY'
+          cat > /tmp/log.py <<'PY'
+          import sys
           p='tests/e2e/tab-groups.spec.js'; s=open(p).read()
+          t='test("a folded group says how many'
+          i=s.index(t); j=s.index('  const [a, b, c, d] = await make(4);', i)
+          s=s[:j]+"""  await page.addInitScript(() => {
+              window.__log = [];
+              const say = (what) => window.__log.push([Math.round(performance.now() * 10) / 10, what]);
+              const real = window.fetch;
+              window.fetch = async (url, o) => { const n = ((o && o.method) || "GET") + " " + String(url).split("?")[0]; say("> " + n); const r = await real(url, o); say("< " + n + " " + r.status); return r; };
+              const WS = window.WebSocket;
+              window.WebSocket = class extends WS { constructor(...a) { super(...a); this.addEventListener("message", (e) => { if (typeof e.data === "string") { let t = ""; try { t = JSON.parse(e.data).type; } catch (x) {} say("ws " + t); } }); } };
+            });
+          """+s[j:]
           a='.alive = false; renderTabs(); }, c);\n'
-          assert s.count(a)==1
-          s=s.replace(a,a+'  await page.waitForTimeout(100);\n')
+          k=s.index(a,i)
+          s=s[:k]+'.alive = false; renderTabs(); window.__log.push([Math.round(performance.now() * 10) / 10, "FAKE"]); }, c);\n'+"""  await page.waitForTimeout(300);
+            {
+              const seen = await page.evaluate(() => ({ log: window.__log, ended: !!document.querySelector(".tgexited") }));
+              const at = seen.log.find((e) => e[1] === "FAKE")[0];
+              console.log("SEEN ended=" + seen.ended + " | " + seen.log.filter((e) => e[0] > at - 400).map((e) => (e[0] - at).toFixed(0) + " " + e[1]).join(" ; "));
+            }
+          """+s[k+len(a):]
           open(p,'w').write(s)
           PY
-          npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=10 | grep -E "^ +[0-9]+ (passed|failed)" || true
+          for d in base change; do (cd $d && python3 /tmp/log.py && node --check tests/e2e/tab-groups.spec.js); done
+          for turn in 1 2; do for d in base change; do
+            echo "== $d, turn $turn"
+            (cd $d && npx playwright test tests/e2e/tab-groups.spec.js -g "a folded group says how many" --repeat-each=30 | grep -E "SEEN|^ +[0-9]+ (passed|failed)" || true)
+          done; done
