@@ -1491,7 +1491,12 @@ impl OtherHolder {
             })
             .unwrap();
         });
-        Self { status, speaks, asked, serving: Some(serving) }
+        let holder = Self { status, speaks, asked, serving: Some(serving) };
+        // An unfinished message: it is there, and has noted nothing.
+        wait_for("the other holder", Duration::from_secs(10), || {
+            transport::connect(holder.endpoint(), me.pid).is_ok()
+        });
+        holder
     }
     fn speak(&self, protocol: u64) {
         self.speaks.store(protocol as usize, Ordering::SeqCst);
@@ -1513,7 +1518,9 @@ impl Drop for OtherHolder {
         let until = Instant::now() + Duration::from_secs(10);
         while self.serving.as_ref().is_some_and(|s| !s.is_finished()) && Instant::now() < until {
             if let Ok(mut link) = transport::connect(self.endpoint(), std::process::id()) {
+                // Closed at once, it could pass for a peer that has gone.
                 let _ = link.write_all(&[0; 4]);
+                let _ = link.read_exact(&mut [0]);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -1544,12 +1551,23 @@ fn product_holder_of_another_version_is_refused_before_ready_and_before_commit()
     };
     let mut stub = Command::new(stub_shell()).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let predecessor = ProcessId { pid: stub.id(), created: browser_terminal::update::process::created_at(stub.id()).unwrap() };
+    // Dropped before `stub`: a candidate that sees its predecessor gone
+    // starts the confirmed version, which nobody would end.
+    struct Killed(Child);
+    impl Drop for Killed {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let start = || {
-        candidate(world, "other-holder", &sha, predecessor)
-            .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
-            .env("BT_DEBUG_TRAY_PICKS", world.picks())
-            .spawn()
-            .unwrap()
+        Killed(
+            candidate(world, "other-holder", &sha, predecessor)
+                .env("BT_DEBUG_SUPERVISOR_RUN", &lab.run)
+                .env("BT_DEBUG_TRAY_PICKS", world.picks())
+                .spawn()
+                .unwrap(),
+        )
     };
     let ended = |child: &mut Child| {
         wait_for("the candidate to end", Duration::from_secs(60), || child.try_wait().unwrap().is_some());
@@ -1558,7 +1576,7 @@ fn product_holder_of_another_version_is_refused_before_ready_and_before_commit()
 
     // No common version from the start: no trial at all.
     holder.speak(common + 1);
-    ended(&mut start());
+    ended(&mut start().0);
     holder.assert_only_queried(common);
     assert_eq!(refused(), 1, "{}", world.trial_log());
     assert_eq!(world.selection(), (Slot::A, None));
@@ -1566,7 +1584,7 @@ fn product_holder_of_another_version_is_refused_before_ready_and_before_commit()
     // The same records, and a holder that answers: on trial.
     holder.speak(common);
     let mut second = start();
-    wait_for("candidate on trial", Duration::from_secs(60), || world.who().is_some_and(|(_, pid)| pid == second.id()));
+    wait_for("candidate on trial", Duration::from_secs(60), || world.who().is_some_and(|(_, pid)| pid == second.0.id()));
     let ready = world.get("/trial").json().unwrap();
     holder.assert_only_queried(common);
 
@@ -1576,10 +1594,10 @@ fn product_holder_of_another_version_is_refused_before_ready_and_before_commit()
     drop(stub.stdin.take());
     stub.wait().unwrap();
     wait_for("the candidate to decide", Duration::from_secs(60), || {
-        second.try_wait().unwrap().is_some() || world.selection().0 == Slot::B
+        second.0.try_wait().unwrap().is_some() || world.selection().0 == Slot::B
     });
     assert_eq!(world.selection(), (Slot::A, None), "unsafe Commit");
-    ended(&mut second);
+    ended(&mut second.0);
     assert_eq!(refused(), 2, "{}", world.trial_log());
     holder.assert_only_queried(common);
     assert!(!generation.exists());
@@ -1593,5 +1611,8 @@ fn product_holder_of_another_version_is_refused_before_ready_and_before_commit()
     assert_eq!(world.shell_starts(), 0);
     world.pick("quit");
     wait_for("the held host to end", Duration::from_secs(30), || !back.is_running());
+    // Nor did it take or end the seat on its way out.
+    holder.assert_only_queried(common);
+    assert!(!generation.exists());
     assert_eq!(world.selection(), (Slot::A, None));
 }
