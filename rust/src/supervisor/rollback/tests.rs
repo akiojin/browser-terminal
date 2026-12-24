@@ -392,6 +392,53 @@ fn a_seat_that_one_request_takes_for_open_is_not_taken_away() {
     assert!(!state(&lab.area).exists());
 }
 
+/// A request that cannot be read for a moment is not none.
+#[test]
+fn an_earlier_request_that_cannot_be_read_keeps_the_seats_remains() {
+    let mut lab = Lab::new(1);
+    lab.obey = |_| false;
+    assert_eq!(left(lab.within(SHORT, true)).0.len(), 1);
+    let first = shutdown::requests(&lab.area).unwrap().readable.remove(0);
+    let file = state(&lab.area).join("quit").join(first.id.to_string()).join("request");
+    let good = fs::read(&file).unwrap();
+    let (holders, spoiled) = (lab.holders.clone(), file.clone());
+    lab.at_save = Some(Box::new(move |seats| {
+        kill(&holders, &seats[0].target);
+        seats[0].ended = true;
+        fs::write(spoiled, "{").unwrap();
+    }));
+    assert!(matches!(lab.go(true), Err(Refused::Remains { shutdowns, .. }) if shutdowns.len() == 1));
+    assert!(!lab.calls.iter().any(|c| c.starts_with("release")), "{:?}", lab.calls);
+    fs::write(file, good).unwrap();
+    assert!(lab.go(true).is_ok());
+    assert!(!state(&lab.area).exists());
+}
+
+/// The newest word on the save is the one told, on record or not.
+#[test]
+fn a_later_word_on_the_save_holds() {
+    let mut lab = Lab::new(1);
+    lab.obey = |_| false;
+    lab.spoil = true;
+    lab.late_save = Some(Save::Failed);
+    let holders = lab.holders.clone();
+    lab.at_save = Some(Box::new(move |seats| {
+        kill(&holders, &seats[0].target);
+        seats[0].ended = true;
+    }));
+    // Not even the later word can be written: nothing goes, and it is told.
+    assert_eq!(left(lab.go(true)).1, [Word::Is(Save::Failed)]);
+    assert!(!lab.calls.iter().any(|c| c.starts_with("release")), "{:?}", lab.calls);
+    // The first word could not be written, and the later one can.
+    let lab = Lab::new(1);
+    let area = lab.area.clone();
+    let targets = vec![lab.seats[0].target.clone()];
+    let asked = shutdown::accept(&area, Uuid::new_v4(), targets).unwrap();
+    let mut way = Way { area: &area, told: [(asked[0].id, Save::Done)].into(), asked, saved: vec![] };
+    way.record(Save::Failed).unwrap();
+    assert_eq!(way.standings(&way.asked)[0].saved, Word::Is(Save::Failed));
+}
+
 #[test]
 fn two_starts_of_one_seat_are_not_taken_for_one() {
     let mut lab = Lab::new(1);

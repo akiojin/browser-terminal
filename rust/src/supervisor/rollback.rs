@@ -40,7 +40,8 @@ pub trait Holders {
     fn save(&mut self, seats: &[Held]) -> Save;
     /// Take away what is left of a start that is confirmed to have ended:
     /// the seat's directory and the copy of the holder. Asked again, also for
-    /// one of which nothing is left, it goes on where it was cut off. Never
+    /// one of which nothing is left, it goes on where it was cut off; until
+    /// it is through, `seats` can still tell that the start has ended. Never
     /// touches another start of the same seat.
     fn release(&mut self, ended: &Target) -> io::Result<()>;
 }
@@ -91,6 +92,7 @@ pub fn make_way(
     area: &Path, epoch: Uuid, holders: &mut impl Holders, limit: Duration, agree: impl FnOnce(&[Held]) -> bool,
 ) -> Result<Ended, Refused> {
     let unknown = |e: io::Error| Refused::Unknown(e.to_string());
+    shutdown::share(area).map_err(unknown)?;
     let earlier = shutdown::requests(area).map_err(unknown)?;
     if !earlier.unreadable.is_empty() {
         return Err(Refused::Unknown("a shutdown record cannot be read".into()));
@@ -117,7 +119,8 @@ pub fn make_way(
         let targets = now.iter().map(|s| s.target.clone()).collect();
         way.asked = shutdown::accept(area, epoch, targets).map_err(|e| Refused::NotAccepted(e.to_string()))?;
         // BT-005 FR-21: accepted first, then saved; the seats do not live on for it.
-        way.record(holders.save(&now));
+        // (Not on record: the holders wait for this process, or their grace.)
+        let _ = way.record(holders.save(&now));
         let _ = shutdown::wait(area, &way.asked, limit);
     }
     way.finish(holders)
@@ -136,19 +139,23 @@ struct Way<'a> {
     area: &'a Path,
     /// The requests of this attempt.
     asked: Vec<Request>,
-    /// How the final save went, where that could not be put on record.
+    /// How the final save went, where the newest word could not be put on record.
     told: BTreeMap<Uuid, Save>,
     /// The seats that had ended before the final save: all of their output is in it.
     saved: Vec<Held>,
 }
 impl Way<'_> {
-    fn record(&mut self, how: Save) {
+    /// Whether it is on record.
+    fn record(&mut self, how: Save) -> io::Result<()> {
+        let mut result = Ok(());
         for request in &self.asked {
-            if shutdown::saved(self.area, request, how).is_err() {
-                // (The holders wait for this process, or their grace.)
-                self.told.insert(request.id, how);
+            self.told.insert(request.id, how);
+            match shutdown::saved(self.area, request, how) {
+                Ok(()) => drop(self.told.remove(&request.id)),
+                other => result = result.and(other),
             }
         }
+        result
     }
 
     fn standings(&self, requests: &[Request]) -> Vec<Standing> {
@@ -171,7 +178,9 @@ impl Way<'_> {
         ended.retain(|s| s.ended && open.contains(&s.target) && !s.target.holder.is_running());
         let late: Vec<_> = ended.iter().filter(|s| !self.saved.iter().any(|b| b.target == s.target)).cloned().collect();
         if !late.is_empty() && holders.save(&late) == Save::Failed {
-            self.record(Save::Failed);
+            // (Not on record: the next attempt would take the first word for
+            // the last. It finds these seats as they are now.)
+            self.record(Save::Failed)?;
         }
         let mut result = Ok(());
         for seat in &ended {
@@ -190,12 +199,20 @@ impl Way<'_> {
                 trouble = Err(e.to_string());
             }
         };
+        note(shutdown::share(self.area));
         let mut requests = self.asked.clone();
+        // One that cannot be read just now may take any seat for open.
+        let mut blind = true;
         match shutdown::requests(self.area) {
-            Ok(found) => requests.extend(found.readable.into_iter().filter(|r| !self.asked.contains(r))),
+            Ok(found) => {
+                blind = !found.unreadable.is_empty() || self.asked.iter().any(|r| !found.readable.contains(r));
+                requests.extend(found.readable.into_iter().filter(|r| !self.asked.contains(r)));
+            }
             Err(e) => note(Err(e)),
         }
-        note(shutdown::share(self.area));
+        if blind {
+            note(Err(io::Error::other("a shutdown record cannot be read")));
+        }
         let open: Vec<_> = self.standings(&requests).iter().flat_map(Standing::open).collect();
         if !open.is_empty() {
             note(self.confirm(holders, &open));
@@ -211,7 +228,7 @@ impl Way<'_> {
         }
         // (Not one that some request still takes for open: its directory is
         // what the next attempt can tell its end by.)
-        for target in ended.iter().filter(|t| !shutdowns.iter().any(|s| s.open().contains(t))) {
+        for target in ended.iter().filter(|t| !blind && !shutdowns.iter().any(|s| s.open().contains(t))) {
             note(holders.release(target));
         }
         if !left.is_empty() {
