@@ -4,13 +4,14 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{Controller, Typing};
+use super::holder::{left::Now, Controller, Typing};
 use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
-    CwdReader, EndHandle, EventSink, Identity, KillHandle, Pty, PtyBackend, PtyEvent, Retained,
-    SpawnSpec, NOT_INHERITED,
+    CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty, PtyBackend,
+    PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
+use crate::session_lock::Lock;
 use crate::update::process::ProcessId;
 use std::collections::HashMap;
 use std::io;
@@ -56,6 +57,7 @@ pub struct Backend {
 
 enum Op {
     Saved(u64, u64),
+    Lock(Option<Lock>),
     End,
     Release,
 }
@@ -67,6 +69,9 @@ struct Seat {
     holder: ProcessId,
     shell: ProcessId,
     ops: mpsc::Sender<Op>,
+    /// A tab of this host has it. (One that was left and could not be gone
+    /// on with is not touched when this host ends.)
+    taken: AtomicBool,
     released: AtomicBool,
     gone: Mutex<bool>,
     changed: Condvar,
@@ -157,6 +162,7 @@ impl PtyBackend for Backend {
             holder: status.holder,
             shell: status.shell,
             ops,
+            taken: AtomicBool::new(true),
             released: AtomicBool::new(false),
             gone: Mutex::new(false),
             changed: Condvar::new(),
@@ -166,15 +172,9 @@ impl PtyBackend for Backend {
             .unwrap()
             .insert(id.to_owned(), seat.clone());
         let served = (|| {
-            let controlled = seat.clone();
-            thread::Builder::new()
-                .name(format!("seat-{id}"))
-                .spawn(move || controlled.serve(&rx))?;
+            seat.control(rx)?;
             let typing = controller.typing(id)?;
-            let followed = seat.clone();
-            thread::Builder::new()
-                .name(format!("seat-output-{id}"))
-                .spawn(move || followed.follow(&sink))?;
+            seat.follow_from(None, sink)?;
             Ok(typing)
         })();
         match served {
@@ -193,9 +193,72 @@ impl PtyBackend for Backend {
         }
     }
 
+    fn left(&self) -> io::Result<Vec<Left>> {
+        let host = self.host()?;
+        let found = host.controller()?.left()?;
+        // Of a seat that is gone the record says nothing any more.
+        let births: Vec<_> = found.iter().filter_map(|f| f.birth).collect();
+        for entry in std::fs::read_dir(&host.records).into_iter().flatten() {
+            let path = entry?.path();
+            let birth = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+            let gone = |f: &super::holder::left::Found| matches!(f.now, Now::Gone);
+            if birth.is_some_and(|birth: Uuid| {
+                !births.contains(&birth) || found.iter().any(|f| f.birth == Some(birth) && gone(f))
+            }) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let _ = std::fs::remove_dir(&host.records);
+        let _ = std::fs::remove_dir(host.records.parent().unwrap());
+        let left = found.into_iter().map(|found| {
+            let now = match (found.now, found.birth) {
+                (Now::Gone, _) => LeftNow::Gone,
+                (Now::Here(status), Some(birth)) => {
+                    let (ops, rx) = mpsc::channel();
+                    let seat = Arc::new(Seat {
+                        host: host.clone(),
+                        id: found.seat.clone(),
+                        birth,
+                        holder: status.holder,
+                        shell: status.shell,
+                        ops,
+                        taken: AtomicBool::new(false),
+                        released: AtomicBool::new(false),
+                        gone: Mutex::new(false),
+                        changed: Condvar::new(),
+                    });
+                    seat.control(rx)?;
+                    let mut seats = host.seats.lock().unwrap();
+                    seats.insert(found.seat.clone(), seat.clone());
+                    LeftNow::Here(seat)
+                }
+                (Now::Here(_), None) => LeftNow::Unsure("it has no identity".into()),
+                (Now::Unsure(why), _) => LeftNow::Unsure(why),
+            };
+            Ok(Left {
+                id: found.seat,
+                now,
+            })
+        });
+        left.collect()
+    }
+
+    fn resume(&self, id: &str, from: Point, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let seat = self.host()?.seats.lock().unwrap().get(id).cloned();
+        let seat = seat.ok_or_else(|| io::Error::other("nothing was left"))?;
+        let controller = seat.host.controller()?;
+        controller.keep(id, *self.keep.lock().unwrap())?;
+        // (After the end of its program there is nothing to type to.)
+        let typing = controller.typing(id).ok();
+        seat.follow_from(Some(from), sink)?;
+        seat.taken.store(true, Ordering::Relaxed);
+        Ok(Box::new(Kept { seat, typing }))
+    }
+
     fn settle(&self) {
         let Some(host) = self.host.get() else { return };
-        let seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        let mut seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
+        seats.retain(|seat| seat.taken.load(Ordering::Relaxed) || seat.released());
         seats.iter().for_each(|seat| seat.release());
         let until = Instant::now() + SETTLE;
         for seat in seats {
@@ -224,6 +287,27 @@ impl Seat {
         self.gone_within(limit)
     }
 
+    fn control(self: &Arc<Self>, ops: mpsc::Receiver<Op>) -> io::Result<()> {
+        let seat = self.clone();
+        thread::Builder::new()
+            .name(format!("seat-{}", self.id))
+            .spawn(move || seat.serve(&ops))
+            .map(drop)
+    }
+
+    /// Returns when the holder has accepted the place.
+    fn follow_from(self: &Arc<Self>, from: Option<Point>, sink: EventSink) -> io::Result<()> {
+        let seat = self.clone();
+        let (tell, accepted) = mpsc::channel();
+        thread::Builder::new()
+            .name(format!("seat-output-{}", self.id))
+            .spawn(move || seat.follow(from, &sink, &tell))?;
+        match accepted.recv() {
+            Ok(answer) => answer,
+            Err(_) => Err(io::Error::other("the output is not followed")),
+        }
+    }
+
     fn serve(&self, ops: &mpsc::Receiver<Op>) {
         // The last place that was saved, until the holder has been told.
         let mut saved = None;
@@ -248,6 +332,16 @@ impl Seat {
                 Some(Op::Saved(raw, out)) => {
                     pause = AGAIN;
                     saved = Some((raw, out));
+                }
+                Some(Op::Lock(lock)) => {
+                    let kept = self
+                        .host
+                        .controller()
+                        .and_then(|c| c.keep_lock(&self.id, self.birth, &lock));
+                    if let Err(e) = kept {
+                        said.say(&self.id, format!("its lock was not kept: {e}"));
+                    }
+                    continue;
                 }
                 Some(Op::End) => {
                     let _ = self.host.controller().and_then(|c| c.end(&self.id));
@@ -279,7 +373,13 @@ impl Seat {
 
     fn stop(&self) -> io::Result<()> {
         let controller = self.host.controller()?;
-        controller.stop(&self.id, &self.birth.to_string())?;
+        if let Err(e) = controller.stop(&self.id, &self.birth.to_string()) {
+            // It may have been killed: nobody else ends its program then.
+            if self.holder.is_running() {
+                return Err(e);
+            }
+            controller.clear(&self.id)?;
+        }
         let records = &self.host.records;
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
         // (Both only if they are empty. The directory of the records is made
@@ -292,8 +392,13 @@ impl Seat {
         Ok(())
     }
 
-    fn follow(&self, sink: &EventSink) {
-        let mut place: Option<Point> = None;
+    fn follow(
+        &self,
+        mut place: Option<Point>,
+        sink: &EventSink,
+        first: &mpsc::Sender<io::Result<()>>,
+    ) {
+        let mut accepted = false;
         let mut said = Said::default();
         loop {
             let ended = (|| -> io::Result<bool> {
@@ -301,6 +406,9 @@ impl Seat {
                 let mut stream = controller
                     .follow(&self.id, place.clone())?
                     .ok_or_else(|| io::Error::other("the place is not known"))?;
+                if !std::mem::replace(&mut accepted, true) {
+                    let _ = first.send(Ok(()));
+                }
                 loop {
                     let message = stream.next()?;
                     if let Some(chunk) = message.chunk {
@@ -312,6 +420,10 @@ impl Seat {
                     }
                 }
             })();
+            if !accepted {
+                let _ = first.send(ended.map(drop));
+                return;
+            }
             // An error: the holder was not answered in time, or it is on its
             // way to another host. Its end is the end of the terminal.
             if matches!(ended, Ok(true)) || !self.holder.is_running() {
@@ -354,6 +466,18 @@ impl Retained for Seat {
     }
     fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>) {
         thread::spawn(move || tell(self.gone_within(limit)));
+    }
+    fn locked(&self, lock: Option<Lock>) {
+        let _ = self.ops.send(Op::Lock(lock));
+    }
+    fn lock(&self) -> io::Result<Option<Option<Lock>>> {
+        self.host.controller()?.kept_lock(&self.id, self.birth)
+    }
+    fn origin(&self) -> io::Result<Point> {
+        self.host.controller()?.origin(&self.id, self.birth)
+    }
+    fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
+        self.host.controller()?.witness(&self.id, raw, out)
     }
 }
 

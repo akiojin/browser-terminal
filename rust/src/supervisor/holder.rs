@@ -47,6 +47,7 @@ mod files;
 mod fixture;
 mod handoff;
 pub(super) use handoff::Ownership;
+pub mod left;
 mod placement;
 pub mod query;
 mod stream;
@@ -98,6 +99,8 @@ struct Intent {
     seat: String,
     birth: String,
     host: ProcessId,
+    /// The start of the computer: after another one nothing of it is left.
+    boot: [u8; 16],
     slot: String,
     launcher: Option<String>,
     digest: String,
@@ -199,6 +202,8 @@ struct Reply {
     witness: Option<[u8; 32]>,
     /// Bytes that no history will hold.
     lost: u64,
+    /// The images of this PTY are numbered after it.
+    images: u64,
     payload: u32,
 }
 
@@ -282,6 +287,15 @@ impl<'a> Controller<'a> {
     pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
     }
+    /// Where the output of the seat began: its first recovery record.
+    pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
+        let reply = self.ask(seat, Action::Inspect)?;
+        require(
+            reply.status.birth == birth.to_string(),
+            "seat was replaced",
+        )?;
+        Ok(Point::origin(birth.into_bytes(), reply.images))
+    }
     /// The output from there on: after the last chunk that this host has, a
     /// record it checked, or the beginning. `None`: the holder cannot prove
     /// that place, and nothing changed.
@@ -323,7 +337,7 @@ impl<'a> Controller<'a> {
     pub fn stop(&self, seat: &str, birth: &str) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
-        if let Some(done) = placement::resume(&self.install, self.area, seat, birth)? {
+        if let Some(done) = placement::resume(&self.install, self.area, seat, Some(birth))? {
             return Ok(done);
         }
         let intent: Intent = load(&dir.join("intent"))?;
@@ -557,11 +571,13 @@ impl Seat {
             },
             Action::End | Action::Stop => self.end()?,
         }
+        let output = kept.output.lock().unwrap();
         let reply = Reply {
             status: self.status(birth),
             done,
             witness,
-            lost: kept.output.lock().unwrap().lost(),
+            lost: output.lost(),
+            images: output.origin().last_id,
             payload: payload.len() as u32,
         };
         Ok((reply, payload))
@@ -729,6 +745,8 @@ pub fn run() -> io::Result<()> {
                     .ok_or_else(|| io::Error::other("no channels"))?;
                 let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
                     .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
+                // For a host that finds the seat without its holder.
+                save(&gate.dir.join(left::SHELL), &live.shell)?;
                 stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;
@@ -780,6 +798,7 @@ mod tests {
                 seat: "a1000001".into(),
                 birth: Uuid::new_v4().to_string(),
                 host: me,
+                boot: [0; 16],
                 slot: "a".into(),
                 launcher: None,
                 digest: "0".repeat(64),

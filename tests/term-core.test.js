@@ -3309,7 +3309,7 @@ else {
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
-  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionTitle, sessionTabParts, sessionOptionLabel, sessionTabTip, sessionMatches };")();
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionTitle, sessionHeld, sessionTabParts, sessionOptionLabel, sessionTabTip, sessionMatches };")();
   const plain = { id: "a", name: "shell-3", user_name: null, alive: true, title: "vim README.md" };
   const named = { id: "b", name: "shell-4", user_name: "Build", alive: true, title: "make -j8", profile: "PowerShell" };
   eq([h.sessionTitle(plain), h.sessionTitle({ title: "  spaced  " }), h.sessionTitle({}), h.sessionTitle({ title: 5 }), h.sessionTitle(null)].join("|"), "vim README.md|spaced|||", "title: a session's title, or none");
@@ -3332,6 +3332,10 @@ else {
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");
+  // On hold after a restart of the server: not over, and the tooltip says why (BT-003 FR-86).
+  const waits = { name: "shell-6", alive: false, held: "its terminal does not answer" };
+  eq([h.sessionOptionLabel(waits), h.sessionHeld(waits), h.sessionHeld({ ...waits, alive: true }), h.sessionHeld({ alive: false }), h.sessionHeld(null)].join("|"), "shell-6 (on hold)|its terminal does not answer|||", "held: a tab on hold has not exited");
+  ok(h.sessionTabTip(waits).startsWith("shell-6 (on hold) — On hold: its terminal does not answer. ") && /Restart the server .* close the tab/.test(h.sessionTabTip(waits)), "held: the tooltip says why, and what can be done");
   // The number and the name are what the tab is called: the title is never in that.
   eq([h.sessionOptionLabel(plain), h.sessionOptionLabel(named)].join("|"), "shell-3|shell-4 · Build", "title: what a tab is called has no title in it");
   eq([h.sessionTabTip(plain), h.sessionTabTip(named), h.sessionTabTip({ name: "shell-5", alive: false, profile: "" })].join("|"),
