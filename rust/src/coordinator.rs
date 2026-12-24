@@ -813,6 +813,11 @@ pub struct CoreConfig {
     pub profiles_path: Option<PathBuf>,
 }
 
+/// As much of what is typed into a new tab is held for the shell that takes
+/// the place of one that nothing can keep (BT-001 FR-16).
+const EARLY_INPUT: usize = 256 * 1024;
+const EARLY_LOST: &str = "\r\n\x1b[33m[what was typed before the shell had started was not passed on]\x1b[0m\r\n";
+
 struct Session {
     id: String,
     name: String,
@@ -824,6 +829,9 @@ struct Session {
     pty: Option<PtyWorker>,
     /// Its PTY is kept by a holder.
     kept: Option<KeptSeat>,
+    /// What was typed before it is known whether its holder has started the
+    /// shell. `None`: it was more than is held for the case that it has not.
+    early: Option<Vec<u8>>,
     /// Why the tab waits: an earlier host's PTY may still be there, and it
     /// is not certain that it can be gone on with (BT-003 FR-86).
     held: Option<String>,
@@ -956,7 +964,24 @@ impl Session {
     fn started(&mut self, worker: PtyWorker) {
         self.kept = worker.retained().map(|link| KeptSeat::started(link.clone()));
         self.pty = Some(worker);
+        self.early = Some(Vec::new());
         self.keep_lock();
+    }
+
+    /// Type into its shell. What a holder that never answers was given is
+    /// gone with it, and nobody has seen that it was: the shell that takes
+    /// its place gets it.
+    fn write(&mut self, data: Vec<u8>) {
+        let Some(pty) = &self.pty else { return };
+        if self.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_none()) {
+            self.early = self.early.take().filter(|held| held.len() + data.len() <= EARLY_INPUT);
+            if let Some(held) = &mut self.early {
+                held.extend_from_slice(&data);
+            }
+        } else {
+            self.early = Some(Vec::new());
+        }
+        pty.send(PtyOp::Write(data));
     }
 
     /// The end of its output in the save that is being made, if a holder
@@ -985,6 +1010,13 @@ impl Session {
                 lost_to: None,
             },
         })
+    }
+
+    /// A line of bt's own in the tab.
+    fn note(&mut self, note: &str, cap: usize) {
+        self.scrollback.append(note.as_bytes());
+        self.transcript.feed(note.as_bytes(), cap.saturating_mul(4));
+        self.broadcast(&Outbound::Binary(note.as_bytes().to_vec()));
     }
 
     fn input_activity(&mut self) {
@@ -1998,6 +2030,7 @@ impl Core {
             alive: pty.is_some(),
             pty: None,
             kept: None,
+            early: None,
             held: None,
             lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
@@ -2135,12 +2168,12 @@ impl Core {
         if session.restarting || id != expected_session || session.user_name.as_deref().unwrap_or(&session.name) != expected_name {
             return ExecOutcome::TargetMismatch;
         }
-        let Some(pty) = session.pty.as_ref().filter(|_| session.alive) else { return ExecOutcome::Exited };
+        if session.pty.is_none() || !session.alive { return ExecOutcome::Exited };
         if !self.allow_input(session, key, "api") { return ExecOutcome::Locked; }
         self.audit(&session.name, "api", command);
-        pty.send(PtyOp::Write(format!("{command}\r").into_bytes()));
         let outcome = ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() };
         if let Some(session) = self.session_mut(id) {
+            session.write(format!("{command}\r").into_bytes());
             session.input_activity();
         }
         self.typed_into(id);
@@ -2195,8 +2228,8 @@ impl Core {
         }
         let Some(session) = self.session_mut(id) else { return };
         if session.restarting { return; }
-        let Some(pty) = session.pty.as_ref() else { return };
-        pty.send(PtyOp::Write(data));
+        if session.pty.is_none() { return; }
+        session.write(data);
         session.input_activity();
         if typed {
             self.typed_into(id);
@@ -2546,9 +2579,7 @@ impl Core {
         session.alive = false;
         session.pty = None;
         session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
-        session.scrollback.append(note.as_bytes());
-        session.transcript.feed(note.as_bytes(), cap.saturating_mul(4));
-        session.broadcast(&Outbound::Binary(note.into_bytes()));
+        session.note(&note, cap);
         let kept = session.kept.take();
         self.release(kept);
         self.guard.process_exited();
@@ -2565,6 +2596,7 @@ impl Core {
         if self.sessions[index].stopped_by_product || !self.guard.accepts_work() {
             return self.pty_exited(id);
         }
+        let cap = self.cfg.scrollback_cap;
         let session = &self.sessions[index];
         let cwd = PathBuf::from(&session.cwd);
         let launch = session.binding.choice(session.profile.as_deref()).and_then(|p| self.resolve_profile(&p));
@@ -2572,7 +2604,9 @@ impl Core {
             return self.pty_not_started(id, "its profile has changed");
         }
         let mut generation = uuid::Uuid::new_v4();
+        let mut there = true;
         let worker = self.spawn_shell(id, generation, &cwd, launch.as_ref()).or_else(|_| {
+            there = false;
             generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
             self.spawn_shell(id, generation, &self.cfg.home, launch.as_ref())
         });
@@ -2584,7 +2618,14 @@ impl Core {
                 session.generation = generation;
                 let (cols, rows) = session.size;
                 worker.send(PtyOp::Resize(cols, rows));
+                // (A command meant for another directory is not typed here.)
+                let early = session.early.take().filter(|held| there || held.is_empty());
                 session.started(worker);
+                match early {
+                    Some(early) if early.is_empty() => {}
+                    Some(early) => session.write(early),
+                    None => session.note(EARLY_LOST, cap),
+                }
                 self.release(kept);
                 self.persist_now();
             }

@@ -1181,6 +1181,59 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
     assert_eq!(holder(&rig, 0).heard(), ["release"]);
 }
 
+/// The second audit of #408: what is typed while the holder does not answer
+/// is typed into the shell that takes its place, or the tab says that it
+/// was not.
+#[test]
+fn what_is_typed_before_there_is_a_shell_is_not_lost_unsaid() {
+    let much = vec![b'x'; EARLY_INPUT];
+    // Typed before, where the directory is gone by then, and what is passed on.
+    let cases = [
+        (&b"one"[..], false, Some(&b"onetwo\r"[..])),
+        (&b"one"[..], true, None),
+        (&much[..], false, None),
+    ];
+    for (first, gone, passed) in cases {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let mut client = rig.attach_new();
+        let id = client.session();
+        holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+        rig.core.input(&id, first.to_vec(), true);
+        let name = rig.core.sessions[0].name.clone();
+        rig.core.exec(&id, &id, &name, "two", None);
+        client.drain();
+        *rig.backend.kept_in.lock().unwrap() = None;
+        if gone {
+            let cwd = PathBuf::from(&rig.core.sessions[0].cwd);
+            rig.core.sessions[0].cwd = cwd.join("gone").display().to_string();
+            let gone = cwd.join("gone");
+            rig.backend.bad_cwds.lock().unwrap().push(gone);
+        }
+        rig.emit(0, PtyEvent::NotKept("it did not answer".into()));
+        let typed = passed.map(|p| PtyOp::Write(p.to_vec()));
+        let size = PtyOp::Resize(INITIAL_COLS, INITIAL_ROWS);
+        let ops: Vec<_> = [Some(size), typed].into_iter().flatten().collect();
+        assert_eq!(rig.ops(1, ops.len()), ops);
+        // From here on it is typed once.
+        rig.core.input(&id, b"on".to_vec(), true);
+        assert_eq!(rig.ops(1, ops.len() + 1)[ops.len()], PtyOp::Write(b"on".to_vec()));
+        let shown = format!("{:?}", client.drain());
+        let text = rig.core.sessions[0].transcript.text_since(0.0);
+        assert_eq!(text.contains("was not passed on"), passed.is_none(), "{shown}");
+    }
+}
+
+/// Once it has started, nothing of what is typed is held any more.
+#[test]
+fn what_a_started_shell_was_given_is_not_held() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    rig.core.input(&id, b"secret\r".to_vec(), true);
+    assert_eq!(rig.core.sessions[0].early.as_deref(), Some(&b""[..]));
+}
+
 /// The holder says neither that the shell has ended nor that it goes.
 #[test]
 fn a_restart_does_not_wait_for_a_holder_that_is_silent() {

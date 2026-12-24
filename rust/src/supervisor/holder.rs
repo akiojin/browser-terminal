@@ -212,6 +212,10 @@ struct Reply {
     away_ms: Option<u64>,
 }
 
+/// So long a new terminal waits for its holder, at the most: the system may
+/// look into a program that it has not seen before it runs.
+const FIRST_ANSWER: Duration = Duration::from_secs(10);
+
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
 
@@ -476,12 +480,20 @@ impl<'a> Controller<'a> {
     ) -> io::Result<(transport::Link, ProcessId, Request)> {
         intent.check(dir)?;
         let holder = identity(dir)?;
-        let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
+        // (A tab waits for a new one, and gets its shell without it.)
+        let new = matches!(action, Action::Start(..));
+        let limit = if new { FIRST_ANSWER } else { spawn::RELAY_TIMEOUT };
+        let deadline = Instant::now() + limit;
         let link = loop {
             require(holder.is_running(), "holder unavailable")?;
             match transport::connect(endpoint, holder.pid) {
                 Ok(link) => break link,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                Err(e) if new => {
+                    return Err(io::Error::other(format!(
+                        "its holder did not answer: {e}"
+                    )));
+                }
                 Err(e) => return Err(e),
             }
         };
