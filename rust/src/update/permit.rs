@@ -142,14 +142,19 @@ pub fn decline(install: &Path, claim: &Claim) -> Result<Option<Permit>, PermitEr
     }
 }
 
-/// The predecessor was asked to end after it had issued the permit: for the
+/// The predecessor was asked to end while it was handing over: for the
 /// candidate, which sees it once this process is gone.
 pub fn leave_quit(install: &Path, run_id: &str) -> io::Result<()> {
     write_atomically(&install.join(UPDATE_DIR).join(QUIT), run_id.as_bytes())
 }
 
 pub fn take_quit(install: &Path, run_id: &str) -> bool {
-    noted(install, QUIT, run_id) && fs::remove_file(install.join(UPDATE_DIR).join(QUIT)).is_ok()
+    let asked = noted(install, QUIT, run_id);
+    if asked {
+        // (It is for this run alone: one that cannot be removed does no harm.)
+        let _ = fs::remove_file(install.join(UPDATE_DIR).join(QUIT));
+    }
+    asked
 }
 
 /// Who asks for the permit.

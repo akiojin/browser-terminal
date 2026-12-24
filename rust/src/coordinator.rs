@@ -1456,12 +1456,12 @@ impl Core {
         }
     }
 
-    /// Whether an update handover is under way, readable from any thread.
     /// Whether tabs get shells.
     fn starts(&self) -> bool {
         self.backend.starts() && !self.ends.load(Ordering::Acquire)
     }
 
+    /// Whether an update handover is under way, readable from any thread.
     pub fn updating_flag(&self) -> Arc<AtomicBool> {
         self.updating.clone()
     }
@@ -1986,7 +1986,7 @@ impl Core {
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
         let starts = self.starts();
         let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
-        let should_start = due && starts;
+        let mut should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -2075,7 +2075,9 @@ impl Core {
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
                     let mut why = e.to_string();
-                    if start_cwd != home {
+                    // (Asked to end only now: it is as if it had been before.)
+                    let ends = new.restored.is_some() && self.ends.load(Ordering::Acquire);
+                    if start_cwd != home && !ends {
                         generation = uuid::Uuid::new_v4();
                         match self.spawn_shell(&id, generation, &home, shell) {
                             Ok(worker) => {
@@ -2086,7 +2088,8 @@ impl Core {
                         }
                     }
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
-                    no_shell = pty.is_none().then_some(why);
+                    no_shell = (pty.is_none() && !ends).then_some(why);
+                    should_start &= !ends;
                 }
             }
         }

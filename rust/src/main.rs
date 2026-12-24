@@ -1234,10 +1234,17 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let installed = installed.as_ref().expect("update requests come from an installed copy");
         log_info!("update: handing over to v{} (run {})", request.to_version, request.run_id);
         resident.tray.applying(&request.to_version);
-        // The answer to the request that asked for this goes out first.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        coordinator.update_disconnect().await;
-        let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
+        // The answer to the request that asked for this goes out first. (Not
+        // where bt is to end: the system may leave it only seconds.)
+        let pages = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            coordinator.update_disconnect().await;
+            let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
+        };
+        tokio::select! {
+            _ = pages => {}
+            _ = heard.clone().asked() => {}
+        }
         // Whatever was saved is on disk before the candidate reads it.
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
@@ -1248,8 +1255,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let tabs = coordinator.update_tabs().await;
         let names = tabs.iter().map(|tab| (tab.id.clone(), tab.name.clone())).collect();
         let leaving = backend.clone();
+        let waits = if heard.is_asked() { std::time::Duration::ZERO } else { INPUT_GOES };
         let left = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + INPUT_GOES;
+            let until = std::time::Instant::now() + waits;
             match tabs.iter().find_map(|tab| tab.keeps_back(until)) {
                 Some(why) => Err(std::io::Error::other(why)),
                 None => leaving.leave(),
@@ -1283,11 +1291,17 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             let ends = quit.load(Ordering::Acquire);
             tokio::select! {
                 handed = &mut handing => break handed.unwrap_or_else(|e| Err(e.to_string())),
-                _ = &mut interrupt, if !ends => quit.store(true, Ordering::Release),
-                Some(pick) = resident.picks.recv() => match pick {
-                    ItemId::Quit => quit.store(true, Ordering::Release),
-                    pick => picked.push_back(pick),
+                _ = &mut interrupt, if !ends => {}
+                Some(pick) = resident.picks.recv() => if pick != ItemId::Quit {
+                    picked.push_back(pick);
+                    continue;
                 },
+            }
+            quit.store(true, Ordering::Release);
+            // At once, also for a candidate that this process will not hear of
+            // any more: it may not have the time to say it at its end.
+            if let Err(e) = browser_terminal::update::permit::leave_quit(&installed.dir, &request.run_id) {
+                log_warn!("update: the next version could not be told to end: {e}");
             }
         };
         let quit = quit.load(Ordering::Acquire);
@@ -1450,8 +1464,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         Stop::GaveUp { why, predecessor_gone } => {
             // Asked to end, and nothing runs on that somebody has to look
             // after: that is all (BT-002 FR-49).
-            let asked = trial_asked.load(Ordering::Acquire);
-            let brings_back = predecessor_gone && !(asked && !supervisor::anything_kept(&area));
+            let mut picked = || std::iter::from_fn(|| resident.picks.try_recv().ok()).any(|pick| pick == ItemId::Quit);
+            let asked = trial_asked.load(Ordering::Acquire) || heard.is_asked() || picked();
+            let brings_back = predecessor_gone && !(asked && !supervisor::anything_goes_on(&area));
             if let Some(installed) = &installed {
                 trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
                 if why == trial::ASKED_TO_END {

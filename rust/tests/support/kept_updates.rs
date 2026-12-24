@@ -449,12 +449,48 @@ fn a_program_prints_on_while_an_update_is_applied() {
     }
 }
 
+/// BT-002 FR-31: the old version has handed over and takes longer to leave
+/// than it may. Whoever would have come next waits for that, so that there is
+/// a bt again for what is kept.
+#[test]
+fn an_old_version_that_leaves_late_does_not_leave_what_is_kept_alone() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let gate = world.root.join("gate");
+    fs::write(&gate, []).unwrap();
+    let (mut host, before) = world.host_with_two_tabs(&[
+        KEEP,
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit"),
+    ]);
+    let shells = kept.shells();
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version to be late", Duration::from_secs(55), || {
+        world.trial_log().contains("to leave all the same")
+    });
+    fs::remove_file(&gate).unwrap();
+    assert!(host.exit_code(Duration::from_secs(30)).is_some());
+    wait_for("the old version again", Duration::from_secs(60), || {
+        world
+            .trial_log()
+            .contains("the confirmed version answers again")
+    });
+    world.wait_serving(OLD);
+    assert_eq!(world.selection(), (Slot::A, None), "{}", world.trial_log());
+    kept.goes_on(&before, &shells, "after that");
+    kept.close();
+}
+
 /// BT-002 FR-49: what is kept is not left without a bt.
 #[test]
 fn a_quit_during_an_update_ends_what_is_kept() {
     for when in [Quit::Trying, Quit::HandedOver, Quit::Alone, Quit::Committed] {
         quits_during_an_update(when, &[KEEP]);
     }
+    #[cfg(unix)]
+    quits_during_an_update(Quit::Starting, &[KEEP]);
 }
 
 /// Only the next version is asked, and nothing is its own yet: the old one

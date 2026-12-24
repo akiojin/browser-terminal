@@ -2544,6 +2544,9 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
 /// When Quit comes (BT-002 FR-49), and who is asked.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Quit {
+    /// The old version, which does not hear whom it has started.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Starting,
     /// The old version, while the next one is being tried.
     Trying,
     /// The old version, which has handed over already.
@@ -2563,6 +2566,7 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
     let gate_name = gate.to_str().unwrap();
     let mut env = vec![("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_GATE", gate_name)];
     let (point, waits) = match when {
+        Quit::Starting => (Some(("BT_DEBUG_UPDATE_DIE_AT", "mediator:after-start")), "on trial"),
         Quit::Trying => (None, "on trial"),
         Quit::HandedOver => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit")), "waiting at predecessor:after-permit"),
         Quit::Alone => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-commit")), "waiting at candidate:before-commit"),
@@ -2577,10 +2581,10 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
     assert_eq!(code, 202, "{answer}");
     wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
     let asked = match when {
-        Quit::Trying | Quit::HandedOver => old,
+        Quit::Starting | Quit::Trying | Quit::HandedOver => old,
         Quit::Alone | Quit::Committed => world.who().unwrap().1,
     };
-    assert_eq!(asked == old, matches!(when, Quit::Trying | Quit::HandedOver));
+    assert_eq!(asked == old, matches!(when, Quit::Starting | Quit::Trying | Quit::HandedOver));
     world.pick(&format!("quit@{asked}"));
     // (Until it has been read.)
     std::thread::sleep(Duration::from_millis(500));
@@ -2596,7 +2600,7 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
     assert_eq!(shells().len(), 2, "{}", said());
     assert!(!world.config_dir.join("pty-supervisor").exists(), "{}", said());
     let (slots, version, headline) = match when {
-        Quit::Trying => ((Slot::A, None), OLD, "no update applied; service stopped as before"),
+        Quit::Starting | Quit::Trying => ((Slot::A, None), OLD, "no update applied; service stopped as before"),
         _ => ((Slot::B, Some(Slot::A)), "0.5.1", "updated to 0.5.1"),
     };
     assert_eq!(world.selection(), slots, "{}", said());
@@ -2620,6 +2624,13 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
 #[test]
 fn a_quit_while_an_update_is_being_tried_comes_first() {
     quits_during_an_update(Quit::Trying, &[]);
+}
+/// The one that starts the next version was hit too, and could not say whom it
+/// had started: nobody brings bt back.
+#[cfg(unix)]
+#[test]
+fn a_quit_while_the_next_version_is_started_is_not_undone() {
+    quits_during_an_update(Quit::Starting, &[]);
 }
 #[test]
 fn a_quit_after_the_handover_is_for_the_next_version() {

@@ -76,6 +76,11 @@ pub fn hand_over(plan: &Plan, journal: &mut Journal, asked: &dyn Fn() -> bool) -
             process.kill();
         }
         permit::withdraw(&plan.install);
+        if asked() {
+            // There may be one that this process was never told of: it is not
+            // to bring bt back.
+            let _ = permit::leave_quit(&plan.install, &plan.run_id);
+        }
         let _ = std::fs::remove_file(trial::order_path(&plan.install));
         return Err(refused(plan, journal, why));
     }
@@ -148,7 +153,8 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
     };
     let mediator = std::env::current_exe().map_err(|e| e.to_string())?;
     let spec_file = plan.install.join(UPDATE_DIR).join("candidate.spec.json");
-    let started = spawn::start_successor(&mediator, &spec, &spec_file).map_err(|e| format!("the candidate could not be started: {e}"))?;
+    let started = spawn::start_successor_unless(&mediator, &spec, &spec_file, asked);
+    let started = started.map_err(|e| if asked() { ASKED_TO_END.to_string() } else { format!("the candidate could not be started: {e}") })?;
     let process = started.started.ok_or_else(|| "the candidate could not be started".to_string())?;
     *candidate = Some(process);
     build::die_at("predecessor:after-start");

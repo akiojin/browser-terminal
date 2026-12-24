@@ -89,6 +89,13 @@ pub fn anything_kept(area: &Path) -> bool {
     area.join(STATE).exists()
 }
 
+/// The same, and nobody has asked them to end either: with a quit on record
+/// they end by themselves (BT-005 FR-21).
+pub fn anything_goes_on(area: &Path) -> bool {
+    let quit = || shutdown::requests(area).is_ok_and(|found| !found.readable.is_empty());
+    anything_kept(area) && !quit()
+}
+
 /// Ready and Commit must both reject unknown state in the real store. Who
 /// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {

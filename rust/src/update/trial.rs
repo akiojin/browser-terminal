@@ -31,6 +31,10 @@ pub const ORDER_FORMAT: u64 = 1;
 pub const PERMIT_WAIT: Duration = Duration::from_secs(60);
 /// How long the predecessor may take to leave once it issued the permit.
 pub const PREDECESSOR_EXIT_WAIT: Duration = Duration::from_secs(30);
+/// One that takes longer is not succeeded. But it has handed everything over
+/// and is still about to leave: the candidate stays for so long, so that
+/// somebody is there then (FR-31).
+pub const PREDECESSOR_LATE_WAIT: Duration = Duration::from_secs(600);
 
 /// After a commit whose rename is not known to be on disk (Windows: the
 /// POSIX-semantics rename cannot be written through): flush the record
@@ -269,6 +273,7 @@ pub struct Candidate {
     pub timing: Timing,
     pub permit_wait: Duration,
     pub predecessor_exit_wait: Duration,
+    pub predecessor_late_wait: Duration,
     /// bt is to end (FR-49): said to this process, or left by its predecessor.
     pub asked: Arc<AtomicBool>,
 }
@@ -283,6 +288,7 @@ impl Candidate {
             timing: super::verdict::TIMING,
             permit_wait: PERMIT_WAIT,
             predecessor_exit_wait: PREDECESSOR_EXIT_WAIT,
+            predecessor_late_wait: PREDECESSOR_LATE_WAIT,
             asked: Arc::default(),
         }
     }
@@ -291,7 +297,23 @@ impl Candidate {
     /// it on a thread of its own.
     pub fn run(&self, data_dir: &Path) -> Ending {
         let pause = Duration::from_millis(50);
-        let gave_up = |why: String, predecessor_gone: bool| Ending::GaveUp { why, predecessor_gone };
+        // A predecessor that is gone may have been asked to end (FR-49).
+        let quit_left = || {
+            let left = permit::take_quit(&self.install, &self.order.run_id);
+            if left {
+                self.asked.store(true, Ordering::Release);
+            }
+            left
+        };
+        let gave_up = |why: String, predecessor_gone: bool| {
+            let why = if predecessor_gone && quit_left() {
+                log(&self.install, &why);
+                ASKED_TO_END.to_string()
+            } else {
+                why
+            };
+            Ending::GaveUp { why, predecessor_gone }
+        };
 
         // The permit (FR-26, FR-27). Only the predecessor issues it, as
         // its last act; it names exactly this process.
@@ -341,14 +363,21 @@ impl Candidate {
                 }
                 Ok(None) => {}
                 Err(Failed::PredecessorStillRunning) if Instant::now() < deadline => {}
-                Err(why) => return gave_up(format!("not confirmed: {why}"), !self.order.predecessor.is_running()),
+                Err(why) => {
+                    let until = deadline + self.predecessor_late_wait;
+                    if self.order.predecessor.is_running() {
+                        log(&self.install, &format!("not confirmed: {why}; waiting for it to leave all the same"));
+                    }
+                    while self.order.predecessor.is_running() && Instant::now() < until {
+                        std::thread::sleep(pause);
+                    }
+                    return gave_up(format!("not confirmed: {why}"), !self.order.predecessor.is_running());
+                }
             }
             std::thread::sleep(pause);
         }
         wait_at(&self.install, "candidate:before-commit");
-        if permit::take_quit(&self.install, &self.order.run_id) {
-            self.asked.store(true, Ordering::Release);
-        }
+        quit_left();
         build::die_at("candidate:before-commit");
 
         // Ready was a read-only snapshot. A different writer can have
@@ -435,6 +464,7 @@ mod tests {
             timing: Timing { confirmed_after_ms: 150, ..super::super::verdict::TIMING },
             permit_wait: Duration::from_millis(400),
             predecessor_exit_wait: Duration::from_millis(400),
+            predecessor_late_wait: Duration::from_millis(300),
             ..Candidate::new(install.0.clone(), Slot::C, order(predecessor))
         }
     }
@@ -505,6 +535,45 @@ mod tests {
             Ending::GaveUp { why, predecessor_gone: false } => assert!(why.contains("the predecessor is still running"), "{why}"),
             other => panic!("{other:?}"),
         }
+        assert_eq!(selection_of(&install), before);
+    }
+
+    /// FR-31: one that needs longer than it may is not succeeded, and when it
+    /// has left at last somebody has to be there.
+    #[cfg(unix)]
+    #[test]
+    fn a_predecessor_that_leaves_late_is_waited_for() {
+        let install = Install::new();
+        let before = selection_of(&install);
+        let mut late = std::process::Command::new("sleep").arg("1").spawn().unwrap();
+        let predecessor = ProcessId { pid: late.id(), created: super::super::process::created_at(late.id()).unwrap() };
+        std::thread::spawn(move || late.wait());
+        let candidate = Candidate { predecessor_late_wait: Duration::from_secs(20), ..candidate(&install, predecessor) };
+        permit::issue(&install.0, &permit_for(&candidate, &before)).unwrap();
+        match candidate.run(&install.0) {
+            Ending::GaveUp { why, predecessor_gone: true } => assert!(why.contains("the predecessor is still running"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(selection_of(&install), before);
+    }
+
+    /// FR-49: the predecessor was asked before it could hand over, and ended
+    /// without being able to tell this one. Nothing is brought back for that.
+    #[test]
+    fn a_candidate_that_was_left_over_sees_that_bt_is_to_end() {
+        let install = Install::new();
+        let before = selection_of(&install);
+        let candidate = candidate(&install, gone());
+        // (That of another run says nothing.)
+        permit::leave_quit(&install.0, "run-0").unwrap();
+        assert!(matches!(candidate.run(&install.0), Ending::GaveUp { why, .. } if why != ASKED_TO_END));
+        assert!(!candidate.asked.load(Ordering::Acquire));
+        permit::leave_quit(&install.0, &candidate.order.run_id).unwrap();
+        match candidate.run(&install.0) {
+            Ending::GaveUp { why, predecessor_gone: true } => assert_eq!(why, ASKED_TO_END),
+            other => panic!("{other:?}"),
+        }
+        assert!(candidate.asked.load(Ordering::Acquire));
         assert_eq!(selection_of(&install), before);
     }
 

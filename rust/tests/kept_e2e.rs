@@ -505,14 +505,15 @@ fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
         product.lose_the_host();
         product.start();
         let new = product.made();
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        // (Only now: the tab is answered before its shell has started.)
         assert_eq!(
             product.seat(&new).exists(),
             kept,
             "{answer}\n{}",
             product.log()
         );
-        product.type_line(&new, "echo he''re");
-        product.wait("no shell", || product.text(&new).contains("here"));
         assert_eq!(product.pids(&old), pids);
         let page = Page::open(&product, &new);
         product.wait("no hello", || told(&page));
