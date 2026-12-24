@@ -187,6 +187,9 @@ pub mod replay;
 pub mod output;
 // Files and decisions only (BT-005 FR-21).
 pub mod shutdown;
+// What a manual rollback asks and ends first (BT-002 FR-48). Nothing calls it yet.
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod rollback;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
