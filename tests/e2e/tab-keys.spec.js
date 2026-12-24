@@ -14,6 +14,8 @@ const path = require("path");
 
 const TOKEN = "e2e-" + require("crypto").randomBytes(16).toString("hex");
 const AUTH = { Authorization: `Bearer ${TOKEN}` };
+// The name of that key on the keyboard of the machine the browser runs on (Issue #246).
+const ALT = process.platform === "darwin" ? "Option" : "Alt";
 let server, tmp, base, cfg, program, work;
 
 function freePort() {
@@ -139,7 +141,7 @@ test("Alt+Shift+Right and Left go round the tabs, and the program does not get t
 
 test("Alt+Shift+T opens a tab, as + does, and the keys are said where they can be found", async ({ page }) => {
   const ids = await open(page);
-  await expect(page.locator("#new")).toHaveAttribute("title", "New session (Alt+Shift+T)");
+  await expect(page.locator("#new")).toHaveAttribute("title", `New session (${ALT}+Shift+T)`);
   await page.keyboard.press("Alt+Shift+T");
   await expect(page.locator("#tabs .tab")).toHaveCount(4);
   const list = await (await fetch(`${base}/sessions`, { headers: AUTH })).json();
@@ -154,7 +156,7 @@ test("Alt+Shift+T opens a tab, as + does, and the keys are said where they can b
   await expect(page.locator("#setkeys")).toContainText("New tab");
   await expect(page.locator("#setkeys")).toContainText("Previous tab");
   await expect(page.locator("#setkeys")).toContainText("Next tab");
-  await expect(page.locator('#keylist .keyset[data-action="new"]')).toHaveText("Alt+Shift+T");
+  await expect(page.locator('#keylist .keyset[data-action="new"]')).toHaveText(`${ALT}+Shift+T`);
   await page.screenshot({ path: test.info().outputPath("keys-in-settings.png") });
 });
 

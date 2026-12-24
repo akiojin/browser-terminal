@@ -5261,7 +5261,7 @@ function paintView() {
   viewPicker.title = "Profile view and new session default: " + viewPicker.selectedOptions[0].text;
   const plus = document.getElementById("new");
   plus.disabled = unavailable;
-  plus.title = unavailable ? "Select an available profile first" : "New session (Alt+Shift+T)";
+  plus.title = unavailable ? "Select an available profile first" : keyHint("New session", "new");
   const hidden = sessionList.filter(s => !inView(s) && s.id !== sessionId);
   const alerts = hidden.filter(s => tabSays(s));
   hiddenTabs.hidden = !hidden.length;
@@ -5873,6 +5873,11 @@ function setPageKeys(keys) {
   storeSetting("bt.keys", JSON.stringify(keysStored(keys)));
   paintKeyHints();
 }
+// What a button does, and the key that is set for it.
+function keyHint(said, action) {
+  const keys = keysOf(pageKeys, action);
+  return said + (keys.length ? " (" + keyShown(keys[0]) + ")" : "");
+}
 // The buttons that name their key say the one that is set.
 function paintKeyHints() {
   for (const [id, action, said, aria] of [
@@ -5884,7 +5889,7 @@ function paintKeyHints() {
     const el = document.getElementById(id);
     if (!el) continue;
     const keys = keysOf(pageKeys, action);
-    el.title = said + (keys.length ? " (" + keyShown(keys[0]) + ")" : "");
+    if (!el.disabled) el.title = keyHint(said, action); // (one that is off says why: paintView)
     if (!aria) continue;
     // (aria-keyshortcuts takes the names of the keydown event: "Alt" on every keyboard.)
     if (keys.length) el.setAttribute("aria-keyshortcuts", keys[0].replace(/^Ctrl\+/, "Control+"));
