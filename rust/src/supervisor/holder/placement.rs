@@ -307,7 +307,12 @@ pub(super) fn tidy(root: &Path, state: &Path) {
 
 /// Whoever looks into a folder with the Finder or the Explorer leaves files
 /// there. They are not what keeps it.
+///
+/// A link is not followed: what is behind it is somebody's (BT-001 FR-17).
 pub(in super::super) fn forget_visitors(dir: &Path) {
+    if !dir.symlink_metadata().is_ok_and(|there| there.is_dir()) {
+        return;
+    }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
@@ -445,6 +450,21 @@ mod tests {
         remove_released(&path, fs::remove_file).unwrap();
         closer.join().unwrap();
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_removed_behind_a_link() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let (theirs, link) = (root.join("photos"), root.join("records"));
+        fs::create_dir_all(&theirs).unwrap();
+        fs::write(theirs.join("._photo.jpg"), b"").unwrap();
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        forget_visitors(&link);
+        assert!(theirs.join("._photo.jpg").exists());
+        forget_visitors(&theirs);
+        assert!(!theirs.join("._photo.jpg").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

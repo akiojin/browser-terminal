@@ -5,6 +5,8 @@ use super::*;
 
 /// How long the save may take.
 const WITHIN: Duration = Duration::from_secs(5);
+/// How long after a failure it is tried again, for as long as the tab is open.
+const AGAIN: Duration = Duration::from_secs(10);
 /// To the page that opened the tab.
 const NOT_SAVED_MSG: &str = r#"{"type":"not_saved"}"#;
 
@@ -62,21 +64,41 @@ impl Core {
             self.persist_now();
             return self.answer(waiting, true);
         }
-        let (events, tab) = (self.events.clone(), id.to_owned());
-        let done: Saved = Box::new(move |saved| {
-            let _ = events.send(Command::Opened { id: tab, saved });
-        });
-        match self.persist(Some((id.to_owned(), done))) {
+        match self.save_opened(id) {
             true => self.waiting.push(waiting),
             // Nothing is saved in this run.
             false => self.answer(waiting, true),
         }
     }
 
+    fn save_opened(&mut self, id: &str) -> bool {
+        let (events, tab) = (self.events.clone(), id.to_owned());
+        let done: Saved = Box::new(move |saved| {
+            let _ = events.send(Command::Opened { id: tab, saved });
+        });
+        self.persist(Some((id.to_owned(), done)))
+    }
+
     pub(super) fn opened_saved(&mut self, id: &str, saved: bool) {
+        self.unsaved.retain(|tab| tab != id);
+        if !saved && self.sessions.iter().any(|s| s.id == id) {
+            self.unsaved.push(id.to_owned());
+        }
+        if !self.unsaved.is_empty() && self.persist_due.is_none() {
+            self.persist_due = Some(Instant::now() + AGAIN);
+        }
         if let Some(at) = self.waiting.iter().position(|w| w.info.id == id) {
             let waiting = self.waiting.remove(at);
             self.answer(waiting, saved);
+        }
+    }
+
+    /// The delayed save. Whoever waits for a tab of [`Core::unsaved`] was told
+    /// that the server goes on trying: that one's is asked about again.
+    pub(super) fn save_again(&mut self) {
+        match self.unsaved.first().cloned() {
+            Some(id) => drop(self.save_opened(&id)),
+            None => self.persist_now(),
         }
     }
 
@@ -87,8 +109,8 @@ impl Core {
     pub(super) fn opened_overdue(&mut self) {
         let now = Instant::now();
         while let Some(at) = self.waiting.iter().position(|w| w.until <= now) {
-            let waiting = self.waiting.remove(at);
-            self.answer(waiting, false);
+            let id = self.waiting[at].info.id.clone();
+            self.opened_saved(&id, false);
         }
     }
 
@@ -110,7 +132,6 @@ impl Core {
         if !saved {
             let line = "the new tab is open, but it is not saved yet";
             self.audit(&info.name, "server", line);
-            self.schedule_persist();
         }
         let now = self.sessions.iter().find(|s| s.id == info.id);
         let mut info = now.map_or(info, Session::info);

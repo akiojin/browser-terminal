@@ -108,8 +108,11 @@ pub struct StoreTarget {
     pub disk: DiskQueue,
     /// The snapshot waiting to be written, if any. A newer snapshot takes
     /// one the disk thread has not got to yet into itself, so a slow disk
-    /// holds back at most one — they do not pile up.
-    pending: Arc<Mutex<Option<Snapshot>>>,
+    /// holds back at most one — they do not pile up. With the number of
+    /// the write that is queued for it: another one leaves it alone.
+    pending: Arc<Mutex<Option<(u64, Snapshot)>>>,
+    /// The number the next write is queued under.
+    next_write: Arc<AtomicU64>,
     /// What is on disk: the disk thread's.
     writer: Arc<Mutex<split::Writer>>,
     /// Counted up when what a save brought did not fit what is on disk:
@@ -146,7 +149,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -259,20 +262,25 @@ impl StoreTarget {
     /// Hand a snapshot to the disk thread. One that is still waiting is
     /// older: what it brought goes into this one.
     fn save(&self, mut snapshot: Snapshot) {
-        {
+        let number = {
             let mut pending = self.pending.lock().unwrap();
-            if let Some(earlier) = pending.take() {
+            if let Some((number, earlier)) = pending.take() {
                 if snapshot.take_over(&earlier) > 0 {
                     self.resync.fetch_add(1, Ordering::AcqRel);
                 }
-                *pending = Some(snapshot);
+                *pending = Some((number, snapshot));
                 return; // a write is already queued: it will take this one
             }
-            *pending = Some(snapshot);
-        }
+            let number = self.next_write.fetch_add(1, Ordering::AcqRel);
+            *pending = Some((number, snapshot));
+            number
+        };
         let target = self.clone();
         self.disk.run(move || {
-            let Some(mut snapshot) = target.pending.lock().unwrap().take() else { return };
+            // Its own only: what is waiting now may have been handed over
+            // after a snapshot that is queued behind this write
+            // ([`StoreTarget::save_and_report`]) and be newer than it.
+            let Some((_, mut snapshot)) = target.pending.lock().unwrap().take_if(|(waiting, _)| *waiting == number) else { return };
             target.write(&mut snapshot);
         });
     }
@@ -292,7 +300,7 @@ impl StoreTarget {
         // A snapshot still waiting is older than this one: the write
         // queued for it finds nothing and this one is written after it,
         // with what that one brought.
-        if let Some(earlier) = self.pending.lock().unwrap().take() {
+        if let Some((_, earlier)) = self.pending.lock().unwrap().take() {
             if snapshot.take_over(&earlier) > 0 {
                 self.resync.fetch_add(1, Ordering::AcqRel);
             }
@@ -1216,6 +1224,8 @@ pub struct Core {
     opening: Option<bool>,
     /// New tabs whose first save is under way.
     waiting: Vec<created::Waiting>,
+    /// Those that are open and not in the store.
+    unsaved: Vec<String>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1273,6 +1283,7 @@ impl Core {
             over: Vec::new(),
             opening: None,
             waiting: Vec::new(),
+            unsaved: Vec::new(),
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1626,7 +1637,7 @@ impl Core {
     /// The delayed save is due.
     pub fn persist_timer_fired(&mut self) {
         self.persist_due = None;
-        self.persist_now();
+        self.save_again();
     }
 
     fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
@@ -6646,6 +6657,39 @@ mod tests {
     fn deliver_final_save(rig: &mut Rig, p: &Persisted) {
         p.disk.flush();
         rig.pump();
+    }
+
+    /// Issue #391: a save that is waiting for a busy disk, one that reports
+    /// (a restart of another tab) and one more after it are written in the
+    /// order they were asked for. The last one is of a tab that ended: its
+    /// last words are kept, and it is not open again.
+    #[test]
+    fn a_save_after_one_that_reports_is_not_written_before_it() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.attach_new();
+        rig.output(0, b"first ");
+        rig.core.persist_now();
+        let release = p.hold_writes();
+        rig.output(0, b"second ");
+        rig.core.persist_now();
+        let snapshot = rig.core.snapshot();
+        let (tx, reported) = std::sync::mpsc::channel();
+        rig.core.cfg.store.as_ref().unwrap().save_and_report(snapshot, None, move |saved| tx.send(saved).unwrap());
+        rig.output(0, b"third");
+        rig.emit(0, PtyEvent::Exited);
+        drop(release);
+        for next in [false, true] {
+            if next {
+                rig.core.persist_now();
+            }
+            p.disk.flush();
+            let plan = store::read_store(&p.store()).plan;
+            assert_eq!(plan.sessions.len(), 0, "after the next save: {next}");
+            let past: Vec<_> = plan.past.iter().map(|s| String::from_utf8(s.history().unwrap().to_vec()).unwrap()).collect();
+            assert!(past.len() == 1 && past[0].starts_with("first second third\r\n"), "after the next save: {next}: {past:?}");
+        }
+        assert!(reported.recv().unwrap());
     }
 
     /// BT-004 AC-1, AC-4, FR-13; Issue #81: the ticket lists the sessions,

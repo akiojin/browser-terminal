@@ -722,7 +722,7 @@ fn refused(rig: &mut Rig, p: &Persisted, step: usize, many: usize) -> usize {
     let target = rig.core.cfg.store.clone().unwrap();
     let release = p.hold_writes();
     rig.core.persist_now();
-    let mut waiting = target.pending.lock().unwrap().take().unwrap();
+    let (_, mut waiting) = target.pending.lock().unwrap().take().unwrap();
     drop(release);
     p.disk.flush();
     fault::at(step, fault::Stop::Full(many), || target.write(&mut waiting)).1
@@ -892,7 +892,7 @@ fn a_history_that_was_left_out_holds_back_only_its_own_tab() {
     rig.emit(0, PtyEvent::Exited);
     // The save that was asked for is written by hand, with something of the
     // other tab missing, and a PTY that was before in it.
-    let mut waiting = target.pending.lock().unwrap().take().unwrap();
+    let (_, mut waiting) = target.pending.lock().unwrap().take().unwrap();
     waiting.open[0].from += 100;
     waiting.over.push(split::Link(stays.clone()));
     drop(release);
@@ -1358,6 +1358,86 @@ fn a_new_tab_does_not_wait_for_ever_or_after_its_end() {
     assert!(answer.try_recv().unwrap().is_some());
     assert!(text(&mut sent).contains("replay_bytes"));
     assert_eq!(rig.core.opened_due(), None);
+}
+
+/// The audit of #399: "the server goes on trying" is what it does.
+#[test]
+fn a_new_tab_that_is_not_saved_is_tried_until_it_is() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut new = p.index().into_os_string();
+    new.push(".tmp");
+    let new = PathBuf::from(new);
+    std::fs::create_dir_all(new.join("taken")).unwrap();
+    let answers: Vec<_> = (0..2)
+        .map(|_| {
+            let (reply, answer) = oneshot::channel();
+            rig.core.handle(Command::Create {
+                name: None,
+                subtitle: None,
+                profile: None,
+                cwd_of: None,
+                group: None,
+                reply,
+            });
+            answer
+        })
+        .collect();
+    let written = |rig: &mut Rig| {
+        p.disk.flush();
+        while let Ok(command) = rig.rx.try_recv() {
+            rig.core.handle(command);
+        }
+    };
+    written(&mut rig);
+    for mut answer in answers {
+        assert_eq!(answer.try_recv().unwrap().unwrap().saved, Some(false));
+    }
+    for _ in 0..3 {
+        assert!(rig.core.persist_due().is_some());
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+    }
+    std::fs::remove_dir_all(&new).unwrap();
+    for _ in 0..2 {
+        assert!(rig.core.persist_due().is_some());
+        rig.core.persist_timer_fired();
+        written(&mut rig);
+    }
+    assert_eq!(p.saved().len(), 2);
+    assert!(rig.core.unsaved.is_empty() && rig.core.persist_due().is_none());
+}
+
+/// The audit of #399, R1: a save that waits, then a new tab, then the end of
+/// another one. Its last words are not lost to the older save.
+#[test]
+fn opening_a_tab_puts_no_older_save_over_a_newer_one() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"first ");
+    save(&mut rig, &p);
+    let hold = p.hold_writes();
+    writes(&mut rig, 0, b"second ");
+    rig.core.persist_now();
+    let (reply, _answer) = oneshot::channel();
+    rig.core.handle(Command::Create {
+        name: None,
+        subtitle: None,
+        profile: None,
+        cwd_of: None,
+        group: None,
+        reply,
+    });
+    writes(&mut rig, 0, b"third");
+    rig.emit(0, PtyEvent::Exited);
+    drop(hold);
+    p.disk.flush();
+    let read = store::read_store(&p.store());
+    assert!(read.plan.sessions.iter().all(|s| s.id != id));
+    let last = read.plan.past[0].history().unwrap();
+    assert!(last.starts_with(b"first second third"));
+    assert!(holder(&rig, 0).released());
 }
 
 /// Without a holder nothing is waited for: as ever.
