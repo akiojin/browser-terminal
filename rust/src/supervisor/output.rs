@@ -29,6 +29,10 @@ pub const CHUNK: usize = 256 * 1024;
 const SPACING: u64 = 16 * 1024;
 /// Without a save (persistence off) the ends of chunks would pile up.
 const GIVEN: usize = 4096;
+/// The string terminator. The chunk before a loss can end inside a sequence
+/// or a character, whose rest is gone: it must not swallow what follows.
+/// Without one open, a terminal ignores it.
+const CLOSED: &[u8] = b"\x1b\\";
 
 /// Where the output could be cut without splitting an image sequence.
 struct Mark {
@@ -47,7 +51,7 @@ struct Given {
 }
 
 /// `bytes` follow the previous chunk in the history. If something was lost
-/// between the two, `loss` says what.
+/// between the two, `loss` says what, and `bytes` begin with `CLOSED`.
 #[derive(Serialize, Deserialize)]
 pub struct Chunk {
     pub after: Point,
@@ -55,6 +59,14 @@ pub struct Chunk {
     pub proof: [u8; 32],
     #[serde(skip)]
     pub bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct Seek {
+    /// The parser's state at `at`.
+    head: Head,
+    at: u64,
+    found: Option<u64>,
 }
 
 pub struct Output {
@@ -66,6 +78,9 @@ pub struct Output {
     start: u64,
     /// The parser's state at `start`.
     head: Head,
+    /// The search for a place to go on after a loss. It follows the output
+    /// once, however often it is asked for.
+    seek: Seek,
     marks: VecDeque<Mark>,
     origin: Point,
     /// The end of the last chunk, where the next one begins.
@@ -88,6 +103,7 @@ impl Output {
             bytes: VecDeque::new(),
             start: 0,
             head: Head::default(),
+            seek: Seek::default(),
             marks: VecDeque::new(),
             cursor: origin.clone(),
             cursor_at: 0,
@@ -157,17 +173,38 @@ impl Output {
         });
     }
 
+    /// The first place from `start` on where a sequence or a character can
+    /// begin. A program that has ended inside a control string leaves no
+    /// other place than the end.
+    fn resume(&mut self) -> Option<u64> {
+        if let Some(found) = self.seek.found.filter(|&at| at >= self.start) {
+            return Some(found);
+        }
+        if self.seek.at < self.start {
+            self.seek.at = self.start;
+            self.seek.head = self.head.clone();
+        }
+        let skip = (self.seek.at - self.start) as usize;
+        for &b in self.bytes.range(skip..) {
+            if self.seek.head.starts(b) {
+                self.seek.found = Some(self.seek.at);
+                return self.seek.found;
+            }
+            self.seek.head.consume([b].into_iter());
+            self.seek.at += 1;
+        }
+        // Not kept as found: the next byte can still belong to this one.
+        (self.finished || self.seek.head.complete()).then_some(self.seek.at)
+    }
+
     /// Lost after the last chunk, as far as it is known. `resume` is unknown
     /// while the output that remains begins inside a sequence.
-    pub fn notice(&self) -> Option<Notice> {
-        let from = self.cursor_at;
-        (self.start > from).then(|| Notice {
+    pub fn notice(&mut self) -> Option<Notice> {
+        let (from, evicted_to) = (self.cursor_at, self.start);
+        (evicted_to > from).then(|| Notice {
             from,
-            evicted_to: self.start,
-            resume: self
-                .head
-                .safe_offset(self.bytes.iter().copied())
-                .map(|n| self.start + n as u64),
+            evicted_to,
+            resume: self.resume(),
         })
     }
 
@@ -184,7 +221,7 @@ impl Output {
             Some(Loss {
                 from: self.cursor_at,
                 evicted_to: self.start,
-                resume: self.start + self.head.safe_offset(self.bytes.iter().copied())? as u64,
+                resume: self.resume()?,
             })
         } else {
             None
@@ -202,7 +239,12 @@ impl Output {
         }
         let to = to?;
         let range = (from - self.start) as usize..(to.at - self.start) as usize;
-        let bytes: Vec<u8> = self.bytes.range(range).copied().collect();
+        let closed = if loss.is_some() { CLOSED } else { &[] };
+        let bytes: Vec<u8> = closed
+            .iter()
+            .chain(self.bytes.range(range))
+            .copied()
+            .collect();
         let after = self.cursor.append(to.raw, to.last_id, &bytes);
         let chunk = Chunk {
             proof: self.cursor.proof(self.cursor.out, &bytes),

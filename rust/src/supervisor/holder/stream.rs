@@ -20,11 +20,15 @@ pub struct Message {
     payload: u32,
 }
 
-pub(super) fn serve(gate: Arc<Gate>, birth: Uuid, kept: Arc<Kept>) -> io::Result<()> {
+pub(super) fn serve(
+    gate: Arc<Gate>,
+    listener: transport::Listener,
+    kept: Arc<Kept>,
+) -> io::Result<()> {
     thread::Builder::new()
         .name("holder-output".into())
         .spawn(move || {
-            let _ = transport::serve(Endpoint::Output(birth), |link, peer| {
+            listener.serve(|link, peer| {
                 let _ = follow(link, peer, &gate, &kept);
                 false
             });
@@ -39,19 +43,22 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
         return Err(io::Error::other("wrong channel"));
     };
     let attached = {
-        let mut output = kept.output.lock().unwrap();
         gate.current(&request.generation)?;
+        let mut output = kept.output.lock().unwrap();
+        gate.attached(&request.generation)?;
         output.attach(from)
     };
     send(link, &attached)?;
     link.read_exact(&mut [0])?;
     while attached {
+        // The reader of the PTY must not wait for a disk.
+        gate.current(&request.generation)?;
         let deadline = Instant::now() + IDLE;
         let mut output = kept.output.lock().unwrap();
         let mut chunk;
         loop {
             // Under the lock that a handoff takes: after it, nothing.
-            gate.current(&request.generation)?;
+            gate.attached(&request.generation)?;
             chunk = output.next(CHUNK);
             let left = deadline.saturating_duration_since(Instant::now());
             if chunk.is_some() || left.is_zero() || output.over() {

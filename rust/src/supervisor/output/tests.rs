@@ -21,6 +21,7 @@ fn osc() -> Vec<u8> {
 /// what is in here survives it.
 #[derive(Clone)]
 struct Host {
+    /// Without what the holder puts after a loss.
     history: Vec<u8>,
     record: Point,
     lost: u64,
@@ -38,7 +39,7 @@ impl Host {
             .after
             .verify_append(&self.record, &chunk.bytes, &chunk.proof)
             .unwrap();
-        self.history.extend(&chunk.bytes);
+        self.history.extend(program(chunk));
         self.lost += chunk.loss.map_or(0, |l| l.resume - l.from);
         self.record = chunk.after.clone();
     }
@@ -53,6 +54,14 @@ impl Host {
             self.save(&chunk);
             assert!(o.saved(chunk.after.raw, chunk.after.out));
         }
+    }
+}
+
+/// What the program wrote of it.
+fn program(chunk: &Chunk) -> &[u8] {
+    match chunk.loss {
+        Some(_) => chunk.bytes.strip_prefix(CLOSED).unwrap(),
+        None => &chunk.bytes,
     }
 }
 
@@ -182,7 +191,8 @@ fn the_limit_is_exact_and_what_was_lost_is_counted_once() {
         assert_eq!(host.history.len(), 1000);
         assert_eq!((host.lost, o.lost()), (gone, gone));
         assert_eq!(host.record.raw, 1000 + extra as u64);
-        assert_eq!(host.record.out, 1000);
+        let closed = if gone > 0 { CLOSED.len() } else { 0 };
+        assert_eq!(host.record.out as usize, 1000 + closed);
         // Saved room can be used again, and nothing more was lost.
         o.push(&[b'z'; 1000]);
         host.drain(&mut o, CHUNK);
@@ -277,6 +287,78 @@ fn an_unfinished_sequence_holds_back_the_chunk_but_not_the_reader() {
 }
 
 #[test]
+fn a_control_string_without_an_end_does_not_keep_the_output_for_ever() {
+    // The program ended in it. After it there is nothing to go on with.
+    for open in [&b"\x1bP"[..], b"\x1b]52;c;", b"\x1b_"] {
+        let mut o = output(1000);
+        o.push(b"before");
+        let mut host = Host::new();
+        host.drain(&mut o, CHUNK);
+        o.push(open);
+        o.push(&[b'q'; 5000]);
+        assert!(o.next(CHUNK).is_none() && !o.over());
+        o.finish();
+        assert!(!o.over(), "over before the loss was told");
+        host.drain(&mut o, CHUNK);
+        assert!(o.over() && o.notice().is_none());
+        assert_eq!(host.history, b"before");
+        assert_eq!(host.lost as usize, open.len() + 5000);
+        assert_eq!((o.lost(), host.record.raw), (host.lost, o.raw));
+        // Another host is told the same.
+        host.attach(&mut o);
+        assert!(o.over());
+    }
+    // It goes on, for longer than an image can be.
+    let mut o = output(100_000);
+    let mut host = Host::new();
+    o.push(b"\x1bP");
+    let block = [b'q'; 64 * 1024];
+    let mut n = 2;
+    while n <= crate::image::STRING_MAX + 2 * block.len() {
+        o.push(&block);
+        n += block.len();
+    }
+    o.push(b"after");
+    host.drain(&mut o, CHUNK);
+    assert!(host.history.ends_with(b"after"));
+    assert_eq!(host.history.len() + host.lost as usize, n + 5);
+    assert!(host.lost as usize >= crate::image::STRING_MAX);
+}
+
+#[test]
+fn the_search_for_a_place_after_a_loss_follows_the_output_once() {
+    let mut o = output(MEMORY);
+    o.push(b"\x1bP");
+    o.push(&vec![b'q'; MEMORY]);
+    assert_eq!(o.notice().unwrap().resume, None);
+    let at = o.seek.at;
+    for _ in 0..1000 {
+        o.push(b"q");
+        assert!(o.next(CHUNK).is_none());
+        assert_eq!(o.seek.at, o.end());
+    }
+    assert_eq!(o.seek.at, at + 1000);
+}
+
+#[test]
+fn what_was_cut_off_by_a_loss_does_not_swallow_what_follows() {
+    for cut in [&b"\x1b[38;5;1"[..], b"\x1b(", b"\xe5\xbd", b"\x1b[?"] {
+        let mut o = output(20);
+        o.push(b"text");
+        o.push(cut);
+        let first = o.next(CHUNK).unwrap();
+        o.push(&[b'x'; 40]);
+        o.push(b"ABC");
+        let next = o.next(CHUNK).unwrap();
+        assert!(first.bytes.ends_with(cut) && next.loss.is_some());
+        let mut head = Head::default();
+        head.consume(first.bytes.iter().chain(CLOSED).copied());
+        assert!(head.complete() && next.bytes.starts_with(CLOSED));
+        assert!(next.bytes.ends_with(b"ABC"));
+    }
+}
+
+#[test]
 fn chunks_keep_to_the_size_asked_for_except_inside_one_sequence() {
     let mut o = output(MEMORY);
     let mut all = vec![];
@@ -359,7 +441,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
                             assert_eq!((l.from, l.evicted_to), (from, l.resume));
                             l.resume
                         });
-                        from = start + chunk.bytes.len() as u64;
+                        from = start + program(&chunk).len() as u64;
                         place.push_back(start as usize..from as usize);
                         under_way.push_back(chunk);
                     }
@@ -387,7 +469,7 @@ fn random_failures_never_lose_or_repeat_a_byte_silently() {
         host.attach(&mut o);
         while let Some(chunk) = o.next(CHUNK) {
             let start = chunk.loss.map_or(from, |l| l.resume);
-            from = start + chunk.bytes.len() as u64;
+            from = start + program(&chunk).len() as u64;
             kept.push(start as usize..from as usize);
             host.save(&chunk);
             assert!(o.saved(chunk.after.raw, chunk.after.out));

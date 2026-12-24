@@ -39,3 +39,16 @@ mod os;
 #[path = "windows.rs"]
 mod os;
 pub use os::*;
+
+/// After a peer that could not be taken in (no free handle, gone again).
+/// It costs that peer its answer, never the holder its PTY.
+const AFTER_FAILURE: Duration = Duration::from_millis(100);
+
+/// `session` answers whether it was the last one.
+pub fn serve(
+    endpoint: Endpoint,
+    session: impl FnMut(&mut Link, u32) -> bool,
+) -> std::io::Result<()> {
+    Listener::bind(endpoint)?.serve(session);
+    Ok(())
+}

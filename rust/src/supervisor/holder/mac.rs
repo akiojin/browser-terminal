@@ -1,4 +1,4 @@
-use super::{require, Endpoint, HOLDER_WAITS, HOST_WAITS};
+use super::{require, Endpoint, AFTER_FAILURE, HOLDER_WAITS, HOST_WAITS};
 use std::os::{
     fd::AsRawFd,
     unix::{
@@ -47,29 +47,34 @@ pub fn connect(endpoint: Endpoint, pid: u32) -> io::Result<Link> {
     Ok(link)
 }
 
-pub fn serve(
-    endpoint: Endpoint,
-    mut session: impl FnMut(&mut Link, u32) -> bool,
-) -> io::Result<()> {
-    let path = folder(endpoint);
-    fs::DirBuilder::new().mode(0o700).create(&path)?;
-    let listener = UnixListener::bind(path.join("socket"))?;
-    for link in listener.incoming() {
-        let mut link = link?;
-        // A candidate can exit immediately after connecting. A closed
-        // peer must not end the listener or its retained PTY.
-        if link.set_read_timeout(Some(HOLDER_WAITS)).is_err()
-            || link.set_write_timeout(Some(HOLDER_WAITS)).is_err()
-        {
-            continue;
-        }
-        if let Ok(pid) = peer(&link) {
-            if session(&mut link, pid) {
-                return Ok(());
+pub struct Listener(UnixListener);
+impl Listener {
+    /// Fails if anybody else has the place already.
+    pub fn bind(endpoint: Endpoint) -> io::Result<Self> {
+        let path = folder(endpoint);
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        UnixListener::bind(path.join("socket")).map(Self)
+    }
+    pub fn serve(self, mut session: impl FnMut(&mut Link, u32) -> bool) {
+        loop {
+            let Ok((mut link, _)) = self.0.accept() else {
+                std::thread::sleep(AFTER_FAILURE);
+                continue;
+            };
+            // A candidate can exit immediately after connecting. A closed
+            // peer must not end the listener or its retained PTY.
+            if link.set_read_timeout(Some(HOLDER_WAITS)).is_err()
+                || link.set_write_timeout(Some(HOLDER_WAITS)).is_err()
+            {
+                continue;
+            }
+            if let Ok(pid) = peer(&link) {
+                if session(&mut link, pid) {
+                    return;
+                }
             }
         }
     }
-    Ok(())
 }
 pub fn cleanup(endpoint: Endpoint) {
     let path = folder(endpoint);

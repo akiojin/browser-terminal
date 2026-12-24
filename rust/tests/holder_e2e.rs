@@ -488,6 +488,15 @@ fn the_output_waits_for_the_next_host_and_the_input_arrives() {
     assert!(!first.holder.is_running());
 }
 
+/// A seat whose output nobody could fetch must not start.
+#[test]
+fn no_program_starts_when_the_place_of_its_output_is_taken() {
+    let area = Area::new();
+    let out = area.invoke(Slot::A, "a1000001", "taken", "");
+    let error = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{error}");
+}
+
 /// #358. A peer that connects and says nothing.
 #[test]
 fn a_silent_peer_does_not_keep_the_writer_out() {

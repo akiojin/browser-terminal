@@ -1,4 +1,4 @@
-use super::{require, Endpoint, HOLDER_WAITS, HOST_WAITS};
+use super::{require, Endpoint, AFTER_FAILURE, HOLDER_WAITS, HOST_WAITS};
 use std::{
     fs, io,
     mem::size_of,
@@ -215,73 +215,78 @@ pub fn connect(endpoint: Endpoint, pid: u32) -> io::Result<Link> {
     })
 }
 
-pub fn serve(
-    endpoint: Endpoint,
-    mut session: impl FnMut(&mut Link, u32) -> bool,
-) -> io::Result<()> {
-    let name: Vec<_> = pipe(endpoint).encode_utf16().chain([0]).collect();
-    let dacl: Vec<_> = format!("D:P(A;;GA;;;{})", logon_sid()?)
-        .encode_utf16()
-        .chain([0])
-        .collect();
-    // SAFETY: nul-terminated strings and live local buffers. The descriptor
-    // is needed only for CreateNamedPipeW. File then owns the pipe handle.
-    unsafe {
-        let mut sd = null_mut();
-        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            dacl.as_ptr(),
-            SDDL_REVISION_1,
-            &mut sd,
-            null_mut(),
-        ) == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
+/// The one instance of the pipe, for one peer after the other.
+pub struct Listener(Link);
+impl Listener {
+    /// Fails if anybody else has the name already.
+    pub fn bind(endpoint: Endpoint) -> io::Result<Self> {
+        let name: Vec<_> = pipe(endpoint).encode_utf16().chain([0]).collect();
+        let dacl: Vec<_> = format!("D:P(A;;GA;;;{})", logon_sid()?)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        // SAFETY: nul-terminated strings and live local buffers. The descriptor
+        // is needed only for CreateNamedPipeW. File then owns the pipe handle.
+        let file = unsafe {
+            let mut sd = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                dacl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            let h = CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                131072,
+                4096,
+                1000,
+                &sa,
+            );
+            let err = io::Error::last_os_error();
+            LocalFree(sd);
+            if h == INVALID_HANDLE_VALUE {
+                return Err(err);
+            }
+            fs::File::from_raw_handle(h)
         };
-        let h = CreateNamedPipeW(
-            name.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            131072,
-            4096,
-            1000,
-            &sa,
-        );
-        let err = io::Error::last_os_error();
-        LocalFree(sd);
-        if h == INVALID_HANDLE_VALUE {
-            return Err(err);
-        }
         // A peer that connects and says nothing would keep the writer out
         // for as long as it lives (#358).
-        let mut link = Link {
-            file: fs::File::from_raw_handle(h),
+        Ok(Self(Link {
+            file,
             waits: endpoint.limited().then_some(HOLDER_WAITS),
-        };
+        }))
+    }
+    pub fn serve(mut self, mut session: impl FnMut(&mut Link, u32) -> bool) {
+        let h = self.0.file.as_raw_handle();
         loop {
-            if ConnectNamedPipe(h, null_mut()) == 0 {
-                let err = io::Error::last_os_error();
-                match err.raw_os_error().map(|n| n as u32) {
-                    Some(ERROR_NO_DATA) => {
-                        DisconnectNamedPipe(h);
-                        continue;
-                    }
-                    Some(ERROR_PIPE_CONNECTED) => {}
-                    _ => return Err(err),
-                }
-            }
+            // SAFETY: the pipe is open for as long as `self`.
+            let err = unsafe { ConnectNamedPipe(h, null_mut()) == 0 }
+                .then(|| io::Error::last_os_error().raw_os_error().unwrap_or(0) as u32);
+            let connected = matches!(err, None | Some(ERROR_PIPE_CONNECTED));
             let mut peer = 0;
-            if GetNamedPipeClientProcessId(h, &mut peer) != 0 {
-                if session(&mut link, peer) {
-                    return Ok(());
+            // SAFETY: as above, and a writable PID.
+            if connected && unsafe { GetNamedPipeClientProcessId(h, &mut peer) } != 0 {
+                if session(&mut self.0, peer) {
+                    return;
                 }
             }
-            DisconnectNamedPipe(h);
+            // SAFETY: as above.
+            unsafe { DisconnectNamedPipe(h) };
+            // ERROR_NO_DATA: a peer that was gone before it was taken in.
+            if !connected && err != Some(ERROR_NO_DATA) {
+                std::thread::sleep(AFTER_FAILURE);
+            }
         }
     }
 }

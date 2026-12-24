@@ -71,6 +71,17 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             host.reconnect(seat)?
         }
         Some("listen") => start_program(&host, seat, true)?,
+        // Somebody else has the place of the output already.
+        Some("taken") => {
+            let birth = Uuid::new_v4();
+            let taken = transport::Listener::bind(Endpoint::Output(birth))?;
+            let started = start_as(&host, seat, birth, false);
+            drop(taken);
+            #[cfg(unix)]
+            transport::cleanup(Endpoint::Output(birth));
+            require(started.is_err(), "started without a place for its output")?;
+            return Ok(());
+        }
         // Each step is a host of its own, and ends without a farewell.
         Some("first" | "gone" | "second" | "stuck" | "last") => {
             exercise_output(&host, seat, args[0].to_str().unwrap())?
@@ -169,6 +180,10 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
         }
         "stuck" => {
             // Nobody reads this input. The seat has to end all the same.
+            // The program has ended the line mode of the terminal, which
+            // would throw away what no line can hold instead of waiting.
+            // (The console of Windows takes in any amount.)
+            read_until(&mut stream, &mut kept, "<raw>")?;
             host.input(seat, &vec![b'x'; 2 * INPUT])?;
             let done = host.end(seat)?;
             require(done.exited, "not ended")?;
@@ -183,13 +198,17 @@ fn start(host: &Controller<'_>, seat: &str) -> io::Result<Status> {
 }
 
 fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<Status> {
+    start_as(host, seat, Uuid::new_v4(), listen)
+}
+
+fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io::Result<Status> {
     #[cfg(unix)]
     let (program, args) = (
         "/bin/sh",
         vec![
             "-c",
             if listen {
-                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; sleep 600"
+                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
             } else {
                 "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
             },
@@ -207,7 +226,7 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
             // Avoid pipeline formatting and cmdlet discovery in the relay's
             // intentionally minimal environment.
             if listen {
-                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Threading.Thread]::Sleep(600000)"
+                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
             } else {
                 "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
             },
@@ -215,7 +234,7 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
     );
     host.start(
         seat,
-        Uuid::new_v4(),
+        birth,
         SpawnSpec {
             program: program.into(),
             args: args.into_iter().map(str::to_owned).collect(),

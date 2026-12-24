@@ -538,8 +538,32 @@ struct Gate {
     intent: Intent,
     secret: String,
     me: ProcessId,
+    /// The writer that has given the seats up, from before the record says
+    /// so. Read and changed under the lock of the output.
+    detached: Mutex<Option<Generation>>,
 }
 impl Gate {
+    fn attached(&self, generation: &Generation) -> io::Result<()> {
+        require(
+            self.detached.lock().unwrap().as_ref() != Some(generation),
+            "stale writer",
+        )
+    }
+    /// Fences delayed messages, and the output channel, before the handoff
+    /// is acknowledged. The query of a trial intentionally accepts no owner.
+    fn detach(&self, generation: Generation, kept: Option<&Kept>) -> io::Result<()> {
+        let put = |value| {
+            let held = kept.map(|kept| kept.output.lock().unwrap());
+            *self.detached.lock().unwrap() = value;
+            drop(held);
+        };
+        put(Some(generation));
+        let saved = save(&self.dir.join("generation"), &Option::<Generation>::None);
+        if saved.is_err() {
+            put(None);
+        }
+        saved
+    }
     fn admit(&self, request: &Request, peer: u32) -> io::Result<()> {
         require(
             request.protocol == PROTOCOL
@@ -590,9 +614,17 @@ pub fn run() -> io::Result<()> {
     let gate = Arc::new(Gate {
         secret: load(&dir.join("secret"))?,
         me: startup.process,
+        detached: Mutex::new(None),
         intent,
         dir,
     });
+    // Both places are taken before there is a PTY, or there will be none: a
+    // seat whose output nobody can fetch must not start.
+    let mut output = Some(transport::Listener::bind(Endpoint::Output(birth))?);
+    let requests = transport::Listener::bind(endpoint).inspect_err(|_| {
+        #[cfg(unix)]
+        transport::cleanup(Endpoint::Output(birth));
+    })?;
     // If the initiating host disappears before sending Start, there is
     // no PTY to retain. Once Start is accepted, host absence has no limit.
     let (started, pending) = mpsc::sync_channel(0);
@@ -604,12 +636,15 @@ pub fn run() -> io::Result<()> {
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
                 #[cfg(unix)]
-                transport::cleanup(endpoint);
+                {
+                    transport::cleanup(endpoint);
+                    transport::cleanup(Endpoint::Output(birth));
+                }
                 std::process::exit(1);
             }
         })?;
     let mut seat: Option<Seat> = None;
-    let result = transport::serve(endpoint, |link, peer| {
+    requests.serve(|link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
             let request: Request = receive(link)?;
@@ -627,12 +662,7 @@ pub fn run() -> io::Result<()> {
             }
             gate.current(&request.generation)?;
             if matches!(request.action, Action::Detach) {
-                // Fence delayed messages, and the output channel, before
-                // acknowledging the handoff. The read-only query path
-                // intentionally accepts no owner.
-                let held = seat.as_ref().map(|s| s.kept.output.lock().unwrap());
-                save(&gate.dir.join("generation"), &Option::<Generation>::None)?;
-                drop(held);
+                gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
             }
             if let Action::Start(spec) = &request.action {
                 require(
@@ -644,7 +674,8 @@ pub fn run() -> io::Result<()> {
                 finished = true;
                 started.send(()).map_err(io::Error::other)?;
                 let live = Seat::start(spec.clone(), birth)?;
-                stream::serve(gate.clone(), birth, live.kept.clone())?;
+                let output = output.take().ok_or_else(|| io::Error::other("no output"))?;
+                stream::serve(gate.clone(), output, live.kept.clone())?;
                 seat = Some(live);
                 finished = false;
             }
@@ -671,5 +702,5 @@ pub fn run() -> io::Result<()> {
         transport::cleanup(endpoint);
         transport::cleanup(Endpoint::Output(birth));
     }
-    result
+    Ok(())
 }

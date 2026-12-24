@@ -32,7 +32,7 @@ const PREFIX: &[u8] = b"\x1b]1337;File=";
 /// The most bytes of a control string that is followed to its end: one
 /// that goes on longer is taken to be over (a string that never ends
 /// must not keep every later image from being shown).
-const STRING_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const STRING_MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
