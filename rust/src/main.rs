@@ -92,6 +92,10 @@ mod comparison;
 /// How long a handover waits until what was typed has reached the terminals.
 const INPUT_GOES: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long an end waits for the record of an update that was committed just
+/// before it. The user's tabs are saved by then.
+const RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 struct Args {
     config: Option<PathBuf>,
     ui: Option<PathBuf>,
@@ -988,6 +992,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let mut trial_state = None;
     // bt is to end, and this process is (or was) on trial.
     let mut trial_asked = Arc::new(AtomicBool::new(false));
+    // What follows a commit, up to its last line on record.
+    let mut settles = None;
     if let Some(candidate) = candidate.clone() {
         // On trial (BT-002 FR-16 – FR-21): the restore stays a plan, no
         // shell is started, nothing of the user's is written. What this
@@ -1030,7 +1036,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let writer = writer.clone();
         let pending = pending.clone();
         let (token, developer) = (cfg.token.clone(), cfg.developer_mode());
-        tokio::spawn(async move {
+        settles = Some(tokio::spawn(async move {
             let trial_run = candidate.clone();
             let trial_dir = data_dir.clone();
             let ending = tokio::task::spawn_blocking(move || trial_run.run(&trial_dir)).await;
@@ -1101,8 +1107,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                         state.open_service();
                         // The trial is over: the next one can begin.
                         drop(trial_lock.lock().unwrap().take());
-                        let _ = handover::record_committed(&install_dir, &run_id, &stamp());
-                        trial::log(&install_dir, &format!("restored; now serving as v{}", build::version()));
+                        let recorded = tokio::task::spawn_blocking(move || {
+                            trial::wait_at(&install_dir, "candidate:before-record");
+                            if let Err(e) = handover::record_committed(&install_dir, &run_id, &stamp()) {
+                                trial::log(&install_dir, &format!("the update could not be put on record as done: {e}"));
+                            }
+                            trial::log(&install_dir, &format!("restored; now serving as v{}", build::version()));
+                        });
+                        let _ = recorded.await;
                         keep_house();
                     }
                 }
@@ -1113,7 +1125,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     let _ = gave_up_tx.send((e.to_string(), false)).await;
                 }
             }
-        });
+        }));
     } else if went_on {
         log_info!("the terminals that went on are served again");
     } else if pending.sessions().is_none() {
@@ -1540,6 +1552,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
     );
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
+    // An update that has just been committed is on record before the process
+    // ends: the next start would take it for one whose service failed (BT-002
+    // FR-36).
+    let on_record = async {
+        if let Some(settles) = settles.filter(|_| !still_on_trial) {
+            let _ = tokio::time::timeout(RECORD_TIMEOUT, settles).await;
+        }
+    };
     tray_task.abort();
     experiments_task.abort();
     measure_task.abort();
@@ -1562,6 +1582,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
+        on_record.await;
         backlog.remove_own();
         drop(port_hold);
         resident.kept = Some(KeptOn { coordinator, backend, disk, audit, persist: cfg.persist_sessions, restored });
@@ -1592,6 +1613,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
+    on_record.await;
     #[cfg(all(feature = "supervisor-lab", debug_assertions, windows))]
     comparison::witness_window_exit();
     // This server's backlog files go with it: the connections they were
