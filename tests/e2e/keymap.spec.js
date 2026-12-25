@@ -2,7 +2,7 @@
 // real browser. The "shell" is a Node script that writes down every key it
 // gets, so a key the page took is told from one the program got.
 //
-// Not in CI (as the other browser tests): run with
+// In CI by the workflow Page E2E (as the other browser tests); by hand,
 //   npx playwright test tests/e2e/keymap.spec.js
 // after `cargo build` in rust/.
 const { test, expect } = require("@playwright/test");
