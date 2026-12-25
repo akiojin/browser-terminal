@@ -1,0 +1,436 @@
+// #291: one sign-out for all that BT-008 FR-19 asks about it.
+//
+// Nine throwaway installs of a build for the tests (`supervisor-lab`, debug):
+// three ways to be started, each serving, stopped, and with its host killed.
+// One more belongs to the logon that counts, and has to go on.
+//
+//   node logout.cjs prepare <folder> <product>  the logon that counts
+//   node logout.cjs arm <folder>                the test logon; then sign out
+//   node logout.cjs start <folder>              the test logon, signed in again
+//   node logout.cjs count <folder>              the logon that counts, meanwhile
+//   node logout.cjs disarm <folder>             the test logon, if it is broken off
+//   node logout.cjs clean <folder>              the logon that counts, at the end
+//
+// The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
+// that first.
+//
+// `start --rehearse` signs nobody out: it takes only what it can start itself
+// and lets the holders hear of an end that is none. It proves nothing but this
+// script.
+//
+// Nothing of the usual bt is read or touched: every install has a folder, a
+// config, a port, a token and a place for "start at login" of its own. What is
+// registered for the test logon goes by names of its own and is taken back by
+// `start`.
+'use strict';
+const { spawn, spawnSync } = require('child_process');
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+
+const WINDOWS = process.platform === 'win32';
+const MAC = process.platform === 'darwin';
+const ROUTES = ['login', 'explorer', 'console'];
+const STATES = ['serving', 'stopped', 'killed'];
+const PREFIX = 'bt291-out-';
+const LAB = { BT_DEBUG_KEEP_TERMINALS: '1', BT_DEBUG_WATCH_LOGIN: '1' };
+// When it is looked who is left, in seconds after the logon has gone.
+const LOOKS = [2, 5, 10, 20, 30, 45, 60];
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+const write = (file, value) => {
+  fs.writeFileSync(`${file}.new`, JSON.stringify(value, null, 1));
+  fs.renameSync(`${file}.new`, file);
+};
+function run(program, args, options = {}) {
+  const said = spawnSync(program, args, { encoding: 'utf8', windowsHide: true, maxBuffer: 1 << 26, ...options });
+  if (said.error || said.status !== 0) throw new Error(`${path.basename(program)}: ${said.error?.message ?? (said.stderr ?? '').trim()}`);
+  return said.stdout;
+}
+const powershell = (text) => run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `$ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; ${text}`]);
+const quoted = (text) => `'${text.replaceAll("'", "''")}'`;
+
+// --- processes ---------------------------------------------------------------
+// A number is given again: with the time of its creation it is one process.
+function processes() {
+  const all = new Map();
+  if (WINDOWS) {
+    const rows = JSON.parse(powershell("ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | ForEach-Object { ,@([long]$_.ProcessId, [long]$_.ParentProcessId, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks.ToString() } else { '' }), $_.Name) })"));
+    for (const [pid, parent, created, name] of rows) all.set(pid, { pid, parent, created, name });
+    return all;
+  }
+  for (const line of run('ps', ['-axo', 'pid=,ppid=,uid=,stat=,lstart=,comm='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n')) {
+    const found = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\w+\s+\w+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/.exec(line);
+    // (A zombie is one that is gone and was not asked after.)
+    if (found && !found[4].startsWith('Z')) all.set(+found[1], { pid: +found[1], parent: +found[2], uid: +found[3], created: found[5], name: path.basename(found[6]) });
+  }
+  return all;
+}
+const runs = (all, one) => all.get(one.pid)?.created === one.created;
+// (Windows keeps the number of a parent that is gone, for another to get.)
+const older = (parent, child) => (WINDOWS ? BigInt(parent.created || 0) <= BigInt(child.created || 0) : Date.parse(parent.created) <= Date.parse(child.created));
+function withChildren(all, pids) {
+  const found = new Set(pids.filter((pid) => all.has(pid)));
+  for (let more = true; more;) {
+    more = false;
+    for (const one of all.values()) if (!found.has(one.pid) && found.has(one.parent) && older(all.get(one.parent), one)) { found.add(one.pid); more = true; }
+  }
+  return [...found].map((pid) => all.get(pid));
+}
+
+// --- the installs ------------------------------------------------------------
+const place = (folder, name) => {
+  const dir = path.join(folder, name);
+  return { name, dir, install: path.join(dir, 'app'), data: path.join(dir, 'data'), config: path.join(dir, 'data', 'config.toml') };
+};
+const entry = (one, console) => path.join(one.install, WINDOWS ? (console ? 'bt.exe' : 'btw.exe') : 'bt');
+const picks = (folder) => path.join(folder, 'picks.txt');
+// (Where "start at login" is looked for and written: never the usual place.)
+const apart = (folder) => ({
+  BT_DEBUG_AUTOSTART_KEY: WINDOWS ? 'Software\\bt291-none' : path.join(folder, 'nobody', 'agents'),
+  BT_DEBUG_NODE_TASK: 'bt291-none',
+});
+const settings = (folder) => ({ ...LAB, ...apart(folder), BT_DEBUG_TRAY_PICKS: picks(folder) });
+const setup = (folder) => read(path.join(folder, 'setup.json'));
+// The install of the logon that counts: the test logon can't write there.
+const beside = (folder) => `${folder}-counts`;
+const armed = (folder) => path.join(folder, 'armed.json');
+// Node, as both logons find it.
+const node = (folder) => (WINDOWS ? path.join(folder, 'node.exe') : process.execPath);
+
+function ask(one, method, route, body) {
+  return new Promise((done) => {
+    const data = body && JSON.stringify(body);
+    const asked = http.request({ host: '127.0.0.1', port: one.port, path: route, method, agent: false, timeout: 20000,
+      headers: { Authorization: `Bearer ${one.token}`, ...(data && { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) }) } }, (reply) => {
+      let text = '';
+      reply.setEncoding('utf8').on('data', (part) => { text += part; }).on('end', () => {
+        try { done({ status: reply.statusCode, body: JSON.parse(text) }); } catch { done({ status: reply.statusCode, body: null }); }
+      }).on('error', () => done(null));
+    });
+    asked.on('error', () => done(null)).on('timeout', () => asked.destroy());
+    asked.end(data);
+  });
+}
+const host = async (one) => (await ask(one, 'GET', '/version'))?.body?.pid;
+async function until(what, seconds, look) {
+  for (const end = Date.now() + seconds * 1000; ;) {
+    const seen = await look();
+    if (seen) return seen;
+    if (Date.now() > end) throw new Error(`not within ${seconds} s: ${what}`);
+    await pause(250);
+  }
+}
+
+function prepare(folder, product) {
+  if (!product || !fs.statSync(product).isFile()) throw new Error('which product?');
+  for (const dir of [folder, beside(folder)]) if (fs.existsSync(dir) && fs.readdirSync(dir).length) throw new Error(`${dir} is not empty`);
+  // (A `Run` value has 260 characters.)
+  if (folder.length > 40) throw new Error(`${folder}: a shorter one`);
+  if (!WINDOWS && process.execPath.startsWith(os.homedir() + path.sep)) throw new Error(`${process.execPath} is nothing that the test logon can start`);
+  fs.mkdirSync(folder, { recursive: true });
+  if (WINDOWS) fs.copyFileSync(process.execPath, node(folder));
+  const names = ROUTES.flatMap((route) => STATES.map((state) => `${route}-${state}`)).concat('counts');
+  // Not in the range from which the system gives ports away.
+  const first = 18411;
+  const all = names.map((name, i) => {
+    const one = { ...place(name === 'counts' ? beside(folder) : folder, name), port: first + i, token: crypto.randomBytes(24).toString('hex') };
+    fs.mkdirSync(one.data, { recursive: true });
+    // (The installer looks at the usual config: it gets one that is none.)
+    const nobody = path.join(folder, 'nobody');
+    fs.mkdirSync(nobody, { recursive: true });
+    run(product, ['install', '--dir', one.install, '--no-autostart', '--no-start', '--yes'], {
+      env: { ...process.env, ...apart(folder), APPDATA: nobody, LOCALAPPDATA: nobody, HOME: nobody, XDG_CONFIG_HOME: nobody } });
+    fs.writeFileSync(one.config, `port = ${one.port}\ntoken = "${one.token}"\nbind = "127.0.0.1"\napi_enabled = true\npersist_sessions = true\n${name === 'counts' ? 'tray_enabled = false\n' : ''}`);
+    return one;
+  });
+  fs.writeFileSync(picks(folder), '');
+  fs.copyFileSync(__filename, path.join(folder, 'logout.cjs'));
+  // Stands for a CLI at work, and one that waits: each with a child.
+  fs.writeFileSync(path.join(folder, 'work.cjs'), `'use strict';
+const { spawn } = require('child_process');
+const fs = require('fs');
+const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+fs.writeFileSync(process.argv[2] + '.new', JSON.stringify([process.pid, child.pid]));
+fs.renameSync(process.argv[2] + '.new', process.argv[2]);
+let n = 0;
+if (process.argv[3] === 'prints') setInterval(() => console.log('line ' + ++n), 100);
+process.stdin.resume();
+`);
+  const double = path.join(folder, 'double-click');
+  fs.mkdirSync(double);
+  for (const one of all.filter((one) => one.name.startsWith('explorer-'))) {
+    if (WINDOWS) {
+      powershell(`$l=(New-Object -ComObject WScript.Shell).CreateShortcut(${quoted(path.join(double, `${one.name}.lnk`))}); $l.TargetPath=${quoted(entry(one))}; $l.Arguments=${quoted(`--config "${one.config}"`)}; $l.WorkingDirectory=${quoted(one.dir)}; $l.Save()`);
+    } else {
+      const set = Object.entries(settings(folder)).map(([name, value]) => `export ${name}='${value}'\n`).join('');
+      // (Not in the window: Terminal would ask before it closes it, and the
+      // hang-up would end bt before the logout does.)
+      fs.writeFileSync(path.join(double, `${one.name}.command`), `#!/bin/sh\n${set}nohup '${entry(one)}' --config '${one.config}' > '${path.join(one.dir, 'said.txt')}' 2>&1 < /dev/null &\n`, { mode: 0o755 });
+    }
+  }
+  for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm']]) {
+    if (WINDOWS) fs.writeFileSync(path.join(folder, `${file}.cmd`), `@echo off\r\n"%~dp0node.exe" "%~dp0logout.cjs" ${step} "%~dp0."\r\npause\r\n`);
+    else fs.writeFileSync(path.join(folder, `${file}.command`), `#!/bin/sh\ncd "$(dirname "$0")" && '${node(folder)}' logout.cjs ${step} .\n`, { mode: 0o755 });
+  }
+  write(path.join(folder, 'setup.json'), { all, product: crypto.createHash('sha256').update(fs.readFileSync(product)).digest('hex'), made_by: os.userInfo().username });
+  console.log(`用意ができました: ${all.length} 個の使い捨ての bt（${folder}）。試験用のログオンが、このフォルダーに書けるようにしてください。`);
+}
+
+// --- what the test logon is told to start -------------------------------------
+const RUN = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+const ENVIRONMENT = 'HKCU\\Environment';
+const value = (key, name) => spawnSync('reg.exe', ['query', key, '/v', name], { windowsHide: true }).status === 0;
+const agent = (one) => path.join(os.homedir(), 'Library', 'LaunchAgents', `${PREFIX}${one.name}.plist`);
+const byLogin = (all) => all.filter((one) => one.name.startsWith('login-'));
+
+function arm(folder) {
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username === made_by) throw new Error('この手順は、試験用のユーザーで行います。何も変えていません。');
+  if (!WINDOWS && !MAC) throw new Error('only on Windows and macOS');
+  if (WINDOWS) {
+    const wanted = [...Object.keys(settings(folder)).map((name) => [ENVIRONMENT, name]), ...byLogin(all).map((one) => [RUN, PREFIX + one.name])];
+    const there = wanted.filter(([key, name]) => value(key, name)).map(([, name]) => name);
+    if (there.length) throw new Error(`もう登録があります: ${there.join(', ')}。何も変えていません。`);
+    write(armed(folder), { by: os.userInfo().username });
+    // (Also tells the desktop, so that it is so without another sign-in.)
+    for (const [name, text] of Object.entries(settings(folder))) powershell(`[Environment]::SetEnvironmentVariable(${quoted(name)}, ${quoted(text)}, 'User')`);
+    for (const one of byLogin(all)) run('reg.exe', ['add', RUN, '/v', PREFIX + one.name, '/t', 'REG_SZ', '/d', `"${entry(one)}" --config "${one.config}"`]);
+  } else {
+    if (byLogin(all).some((one) => fs.existsSync(agent(one)))) throw new Error('もう登録があります。何も変えていません。');
+    write(armed(folder), { by: os.userInfo().username });
+    fs.mkdirSync(path.dirname(agent(all[0])), { recursive: true });
+    const text = (what) => `<string>${what.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
+    for (const one of byLogin(all)) {
+      const set = Object.entries(settings(folder)).map(([name, what]) => `<key>${name}</key>${text(what)}`).join('');
+      fs.writeFileSync(agent(one), `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key>${text(PREFIX + one.name)}<key>ProgramArguments</key><array>${text(entry(one))}${text('--config')}${text(one.config)}</array><key>EnvironmentVariables</key><dict>${set}</dict><key>RunAtLoad</key><true/></dict></plist>\n`);
+    }
+  }
+  console.log('登録しました。いったんサインアウトして、同じ試験用のユーザーで入り直してください。');
+}
+
+/// Only what `arm` has put there. First what a login starts; the variables stay
+/// until the last bt has them from the desktop.
+function disarmLogin(all) {
+  if (WINDOWS) for (const one of byLogin(all)) { if (value(RUN, PREFIX + one.name)) run('reg.exe', ['delete', RUN, '/v', PREFIX + one.name, '/f']); }
+  else for (const one of byLogin(all)) fs.rmSync(agent(one), { force: true });
+}
+function disarm(folder) {
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username === made_by) throw new Error('この手順は、試験用のユーザーで行います。');
+  disarmLogin(all);
+  if (WINDOWS) for (const [name, text] of Object.entries(settings(folder))) powershell(`if ([Environment]::GetEnvironmentVariable(${quoted(name)}, 'User') -ceq ${quoted(text)}) { [Environment]::SetEnvironmentVariable(${quoted(name)}, $null, 'User') }`);
+  fs.rmSync(armed(folder), { force: true });
+  console.log('登録を取り消しました。');
+}
+
+function begin(folder, one) {
+  // A console of its own, as a person would open it.
+  const env = { ...process.env, ...settings(folder) };
+  for (const name of ['BROWSER_TERMINAL_SESSION', 'BT_LAUNCH_INSTALL', 'BT_LAUNCH_SLOT']) delete env[name];
+  if (WINDOWS) run('cmd.exe', ['/d', '/s', '/c', `"start "${one.name}" /min "${entry(one, true)}" --config "${one.config}""`], { env, windowsVerbatimArguments: true, stdio: 'ignore' });
+  else spawn(entry(one), ['--config', one.config], { env, detached: true, stdio: ['ignore', fs.openSync(path.join(one.dir, 'said.txt'), 'a'), 'inherit'] }).unref();
+}
+
+/// Two tabs, one of which prints. Answers with every process of it.
+async function fill(folder, one) {
+  const files = [];
+  for (const kind of ['prints', 'waits']) {
+    const tab = (await ask(one, 'POST', '/api/sessions', { name: kind }))?.body;
+    if (!tab?.id) throw new Error(`${one.name}: no tab`);
+    const file = path.join(one.dir, `${kind}.json`);
+    const line = `${WINDOWS ? '& ' : ''}'${node(folder)}' '${path.join(folder, 'work.cjs')}' '${file}' ${kind}`;
+    await until(`${one.name}: the program of a tab`, 60, async () => {
+      if (!fs.existsSync(file)) {
+        await ask(one, 'POST', '/api/exec', { session: tab.id, expected_session: tab.id, expected_name: tab.user_name ?? tab.name ?? kind, command: line });
+        for (let i = 0; i < 24 && !fs.existsSync(file); i++) await pause(250);
+      }
+      return fs.existsSync(file);
+    });
+    files.push(file);
+  }
+  const seats = path.join(one.data, 'pty-supervisor');
+  const holders = fs.readdirSync(seats).map((seat) => path.join(seats, seat, 'startup')).filter((file) => fs.existsSync(file)).map((file) => read(file).process.pid);
+  if (holders.length !== 2) throw new Error(`${one.name}: ${holders.length} terminals are kept, not 2`);
+  return { host: await host(one), holders, programs: files.flatMap(read) };
+}
+
+function snapshot(all, one, found) {
+  const shells = found.programs.map((pid) => all.get(pid)?.parent).filter((pid) => !found.programs.includes(pid));
+  const role = (pid) => (pid === found.host ? 'host' : found.holders.includes(pid) ? 'holder' : found.programs.includes(pid) ? 'program' : shells.includes(pid) ? 'shell' : 'other');
+  // (The one that started the host is the system's or a console's.)
+  return withChildren(all, [found.host, ...found.holders, ...shells, ...found.programs]).map((process) => ({ ...process, role: role(process.pid), of: one.name }));
+}
+// What has to be there until the sign-out. The rest (a console's own process,
+// a prompt's helper) may come and go; if it is there, it has to go as well.
+const strict = (one) => one.role !== 'other';
+
+async function start(folder, rehearse) {
+  const { all, made_by } = setup(folder);
+  const mine = os.userInfo().username === made_by;
+  if (mine !== rehearse) throw new Error(mine ? 'この手順は、試験用のユーザーで行います。' : 'the rehearsal is for the logon that counts');
+  const ready = path.join(folder, 'ready.json');
+  if (fs.existsSync(ready) || all.some((one) => one.name !== 'counts' && fs.existsSync(path.join(one.dir, 'prints.json')))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  let used = all.filter((one) => one.name !== 'counts');
+  if (rehearse) used = used.filter((one) => one.name.startsWith('console-'));
+  else {
+    console.log('ログイン時に始まる 3 つを待っています。');
+    try {
+      await until('what the login starts', 120, async () => (await Promise.all(byLogin(all).map(host))).every(Boolean));
+    } finally {
+      disarmLogin(all);
+    }
+  }
+  for (const one of used.filter((one) => one.name.startsWith('console-'))) begin(folder, one);
+  if (!rehearse) {
+    const double = path.join(folder, 'double-click');
+    spawnSync(WINDOWS ? 'explorer.exe' : 'open', [double], { stdio: 'ignore' });
+    console.log('\n開いたフォルダーの 3 つを、1 つずつダブルクリックしてください。\n');
+  }
+  try {
+    await until('every bt', 600, async () => (await Promise.all(used.map(host))).every(Boolean));
+  } finally {
+    if (!rehearse) disarm(folder);
+  }
+  console.log(`${used.length} つとも始まりました。用意しています。触らずにお待ちください。`);
+  const found = [];
+  for (const one of used) found.push([one, await fill(folder, one)]);
+  let now = processes();
+  const first = found.flatMap(([one, its]) => snapshot(now, one, its));
+  for (const [one, its] of found) {
+    if (one.name.endsWith('-stopped')) fs.appendFileSync(picks(folder), `stop@${its.host}\n`);
+    if (one.name.endsWith('-killed')) process.kill(its.host, 'SIGKILL');
+  }
+  await until('those that are stopped or killed', 60, async () => {
+    const answers = await Promise.all(used.map(host));
+    return used.every((one, i) => Boolean(answers[i]) === one.name.endsWith('-serving'));
+  });
+  await pause(3000);
+  now = processes();
+  const wrong = first.filter((one) => strict(one) && !runs(now, one) && !(one.role === 'host' && one.of.endsWith('-killed')));
+  if (wrong.length) throw new Error(`ended too early: ${wrong.map((one) => `${one.of} ${one.role}`).join(', ')}`);
+  // With what has come since.
+  const targets = first.filter((one) => runs(now, one));
+  const known = new Set(targets.map((one) => one.pid));
+  for (const [one, its] of found) targets.push(...snapshot(now, one, its).filter((more) => !known.has(more.pid)));
+  // Until this one is gone, the logon is there. (On a Mac a program can stay
+  // behind a logout, which is what this is about: there it is the Dock.)
+  const witness = MAC && !rehearse ? [...now.values()].find((one) => one.name === 'Dock' && one.uid === process.getuid()) : now.get(process.pid);
+  if (!witness) throw new Error('no Dock of this user');
+  write(ready, { witness, rehearse, targets });
+  if (rehearse) {
+    for (const one of used) fs.writeFileSync(path.join(one.data, 'login-ends'), '');
+    const serving = found.filter(([one]) => !one.name.endsWith('-killed')).map(([, its]) => `quit@${its.host}\n`);
+    fs.appendFileSync(picks(folder), serving.join(''));
+    return console.log('rehearsed');
+  }
+  await until('the count', 120, () => fs.existsSync(path.join(folder, 'counting.json')));
+  if (MAC) return console.log('\n準備ができました。開いたターミナルの窓を閉じて、ログアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
+  console.log('\n準備ができました。サインアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
+  setInterval(() => {}, 1000);
+}
+
+/// What every holder of an install has written in `name`, if it has.
+function notesOf(one, name) {
+  const seats = path.join(one.data, 'pty-supervisor');
+  return (fs.existsSync(seats) ? fs.readdirSync(seats) : []).map((seat) => {
+    fs.readdirSync(path.join(seats, seat));
+    return path.join(seats, seat, name);
+  }).filter((file) => fs.existsSync(file)).map(read);
+}
+
+// --- the other logon ----------------------------------------------------------
+async function count(folder) {
+  const { all, product, made_by } = setup(folder);
+  if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
+  const own = all.find((one) => one.name === 'counts');
+  for (const file of ['counting.json', 'result.json']) fs.rmSync(path.join(folder, file), { force: true });
+  if (await host(own)) throw new Error('its bt serves already: is another count at work?');
+  // Does this build end on a line that is for it alone?
+  begin(folder, own);
+  const tried = await until('the bt of this logon', 60, () => host(own));
+  fs.appendFileSync(picks(folder), `quit@${tried}\n`);
+  await until('quit@<pid>, which this build has to know', 30, () => !processes().has(tried));
+  begin(folder, own);
+  await until('the bt of this logon', 60, () => host(own));
+  const stays = snapshot(processes(), own, await fill(folder, own));
+  console.log('数える側の用意ができました。試験用のログオンの準備を待っています（最長 60 分）。');
+  const { witness, targets: told, rehearse } = await until('the test logon', 3600, () => {
+    try { return read(path.join(folder, 'ready.json')); } catch { return null; }
+  });
+  const there = processes();
+  const unseen = told.filter((one) => strict(one) && !runs(there, one));
+  // Who can't be seen from here can't be missed either.
+  if (unseen.length && !rehearse) throw new Error(`cannot be seen from this logon, or has gone: ${unseen.map((one) => `${one.of} ${one.role}`).join(', ')}`);
+  const targets = told.filter((one) => runs(there, one));
+  if (!rehearse && !runs(there, witness)) throw new Error('the test logon cannot be seen');
+  // What the holders write down has to be readable from here, or it is lost
+  // with the only sign-out.
+  if (!rehearse) for (const of of new Set(told.map((one) => one.of))) notesOf(all.find((one) => one.name === of), 'startup');
+  write(path.join(folder, 'counting.json'), { pid: process.pid });
+  await until('the sign-out', 3600, () => !runs(processes(), witness));
+  const from = Date.now();
+  const looks = [];
+  for (const second of LOOKS) {
+    await pause(Math.max(0, from + second * 1000 - Date.now()));
+    try {
+      const now = processes();
+      looks.push({ second, left: targets.filter((one) => runs(now, one)).map(({ pid, role, of, name }) => ({ pid, role, of, name })) });
+    } catch (e) {
+      // (Not seen is not gone.)
+      looks.push({ second, left: targets.map(({ pid, role, of, name }) => ({ pid, role, of, name })), not_seen: e.message });
+    }
+    write(path.join(folder, 'looks.json'), { witness, targets, looks });
+  }
+  const back = [];
+  for (const one of all) if (one !== own && await host(one)) back.push(one.name);
+  const now = processes();
+  const goesOn = stays.every((one) => !strict(one) || runs(now, one)) && Boolean(await host(own));
+  const rows = [...new Set(targets.map((one) => one.of))].map((of) => {
+    const one = all.find((one) => one.name === of);
+    // (Where the host had time to end everything, the folder has gone.)
+    let notes;
+    try { notes = notesOf(one, 'login-end'); } catch (e) { notes = [{ unreadable: e.message }]; }
+    const none = looks.find((look, i) => looks.slice(i).every((later) => !later.left.some((one) => one.of === of)));
+    const heard = !of.endsWith('-killed') || (notes.length === 2 && notes.every((note) => note.ended));
+    return { of, processes: targets.filter((one) => one.of === of).length, nothing_left_after: none?.second ?? null, came_back: back.includes(of), notes, passed: Boolean(none) && !back.includes(of) && heard };
+  });
+  const passed = rows.length === (rehearse ? 3 : 9) && rows.every((row) => row.passed) && goesOn;
+  const result = { rehearse, passed, the_other_logon_goes_on: goesOn, product, system: `${process.platform} ${os.release()}`, at: new Date().toISOString(), rows, looks };
+  write(path.join(folder, 'result.json'), result);
+  for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  残り 0 になるまで ${row.nothing_left_after ?? '60 秒を超えた'} 秒以内${row.came_back ? '  bt が戻った' : ''}`);
+  console.log(`別のログオンの席: ${goesOn ? '続いている' : '続いていない'}\n全体: ${rehearse ? '（予行）' : ''}${passed ? '合格' : '不合格'}`);
+  fs.appendFileSync(picks(folder), `quit@${await host(own)}\n`);
+  await until('the bt of this logon to end', 60, () => !stays.some((one) => runs(processes(), one)));
+  process.exitCode = passed ? 0 : 1;
+}
+
+async function clean(folder) {
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
+  if (fs.existsSync(armed(folder))) throw new Error('試験用のユーザーの登録が残っています。そちらで stop を開いてください。何も消していません。');
+  for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
+  const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
+  const now = processes();
+  const left = targets.filter((one) => runs(now, one));
+  // (It ends nothing: that is for a person to decide.)
+  if (left.length) throw new Error(`still there: ${left.map((one) => `${one.of} ${one.role} ${one.pid}`).join(', ')}`);
+  const kept = path.join(path.dirname(folder), `${path.basename(folder)}-result.json`);
+  const result = path.join(folder, 'result.json');
+  if (fs.existsSync(result)) fs.copyFileSync(result, kept);
+  for (const dir of [folder, beside(folder)]) fs.rmSync(dir, { recursive: true });
+  console.log(`片付けました。${fs.existsSync(kept) ? `結果は ${kept}` : '結果はありません。'}`);
+}
+
+const [step, where, more] = process.argv.slice(2);
+const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean };
+if (!steps[step] || !where) {
+  console.error('node logout.cjs prepare|arm|start|disarm|count|clean <folder>');
+  process.exit(2);
+}
+Promise.resolve().then(() => steps[step](path.resolve(where))).catch((e) => {
+  console.error(`止まりました: ${e.message}`);
+  process.exitCode = 1;
+});
