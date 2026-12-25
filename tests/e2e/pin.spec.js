@@ -45,7 +45,8 @@ async function start() {
 
 async function stop() {
   const gone = new Promise((resolve) => server.once("exit", resolve));
-  // Killed, not asked to end: what is kept was saved when it was changed.
+  // Killed, not asked to end: what is kept is what the store has by now
+  // (it is written behind the answer: `written`).
   server.kill("SIGKILL");
   await gone;
   server = null;
@@ -135,6 +136,10 @@ async function down(el, part) {
 
 
 const marks = async () => (await sessions()).map((s) => [s.id, s.pinned, s.color]);
+// The same as the index of the store has them, on disk; null while it is being replaced.
+function written() {
+  try { return JSON.parse(fs.readFileSync(path.join(tmp, "sessions.index.json"), "utf8")).sessions.map((s) => [s.id, !!s.pinned, s.color || null]); } catch (e) { return null; }
+}
 const colorOf = (page, id) => tab(page, id).evaluate((el) => [el.classList.contains("tinted"), el.dataset.color || null, el.style.getPropertyValue("--gcolor")]);
 
 test("a tab is pinned and coloured from its menu; both are kept over a reload and a restart; it is closed from its menu", async ({ page }) => {
@@ -176,6 +181,7 @@ test("a tab is pinned and coloured from its menu; both are kept over a reload an
   expect(await pageOrder(page)).toEqual([c, a, b]);
   await expect(tab(page, c)).toHaveClass(/pinned/);
   expect(await colorOf(page, b)).toEqual([true, "green", "#81c995"]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([[c, true, "red"], [a, false, null], [b, false, "green"]]);
   await stop();
   await start();
   await expect.poll(() => marks(), { timeout: 30000 }).toEqual([[c, true, "red"], [a, false, null], [b, false, "green"]]);
