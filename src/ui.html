@@ -7413,6 +7413,7 @@ let seatBack = false;  // it came back, and the user has not gone on in it yet
 let seatSlow = false;  // the quick tries are used up: looked at with each poll of the list
 let seatTurn = 0;      // counts the looks: one that was overtaken is void
 let seatDropped = false; // something was typed while it was lost
+let seatSaid = "";     // what was said as this tab came back, if anything
 let seatAsking = false; // the past sessions are being asked for
 const SEAT_QUICK = 5;  // tries with growing delays (15.5 s in all)
 function seatSet(next) {
@@ -7440,8 +7441,14 @@ function seatTrying() { return (seatState === "lost" ? SEAT_KEPT : "") + "Trying
 function seatUnsent() {
   // The notice went with the break. When something was typed during it, that
   // it was not sent is said once more.
-  if (seatDropped) tabNote("What was typed while the connection was gone was not sent.", true);
+  seatSaid = seatDropped ? "What was typed while the connection was gone was not sent." : "";
+  if (seatSaid) tabNote(seatSaid, true);
   seatDropped = false;
+}
+function tabNoteToo(text) {
+  // What the server has to say of the tab that is on show now. As the page
+  // comes back it does not take the place of what the page itself has said.
+  tabNote((seatSaid && seatSaid + " ") + text, !!seatSaid);
 }
 function seatLost() {
   // Its connection broke, or was refused.
@@ -7455,6 +7462,7 @@ function seatLost() {
 function seatHello(msg) {
   // The tab is on show (again).
   const back = seatState === "lost" && seat.id === msg.id && seat.shown;
+  seatSaid = "";
   seatSet({ id: msg.id, shown: true, alive: msg.alive !== false, run: msg.run, assignment: msg.assignment, kept: msg.kept === true, any: false });
   if (back) { seatBack = true; seatSay("", ""); seatUnsent(); }
   seatDropped = false;
@@ -9515,12 +9523,6 @@ function tabNote(text, own) {
   document.getElementById("tabnotepast").hidden = !pastSupported || !!own;
   tabNoteEl.hidden = !text;
   if (text) tabNoteTimer = setTimeout(() => tabNote(""), 12000);
-}
-// What the server has to say as the page comes back does not take the place of
-// what the page itself has just said about its connection (BT-009 FR-50).
-function tabNoteToo(text) {
-  const own = !tabNoteEl.hidden && tabNoteEl.classList.contains("own");
-  tabNote((own ? document.getElementById("tabnotetext").textContent + " " : "") + text, own);
 }
 document.getElementById("tabnoteclose").onclick = () => { tabNote(""); ime.focus({ preventScroll: true }); };
 document.getElementById("tabnotepast").onclick = () => { tabNote(""); pastBtn.click(); };

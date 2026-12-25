@@ -152,7 +152,7 @@ async function open(options = {}) {
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
     "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
-    "tabNoteToo", "noteKeeps", "noteAbsence", "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
+    "noteKeeps", "noteAbsence", "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatHeld, seatNotice, SEAT_KEPT, sessionHeld, heldNote };")();
   Object.assign(page, helpers);
   if (options.note) {
@@ -160,9 +160,9 @@ async function open(options = {}) {
     const made = (id) => options.note[id] || (options.note[id] = { hidden: true, textContent: "",
       classList: { own: false, toggle(_, on) { this.own = on; }, contains() { return this.own; } } });
     const told = new Map();
-    Object.assign(page, new Function("document", "settingStored", "storeSetting", "setTimeout", "clearTimeout", "pastSupported",
-      NOTES + "\nreturn { tabNote, tabNoteToo, noteKeeps, noteAbsence };")({ hidden: false, getElementById: made },
-      (key) => told.get(key) ?? null, (key, value) => told.set(key, value), page.setTimeout, page.clearTimeout, true));
+    Object.assign(page, new Function("document", "settingStored", "storeSetting", "setTimeout", "clearTimeout", "pastSupported", "tabNoteToo",
+      NOTES + "\nreturn { tabNote, noteKeeps, noteAbsence };")({ hidden: false, getElementById: made },
+      (key) => told.get(key) ?? null, (key, value) => told.set(key, value), page.setTimeout, page.clearTimeout, true, (text) => api.tabNoteToo(text)));
   }
   const scope = new Proxy(page, {
     has: (_, name) => name !== Symbol.unscopables,
@@ -175,7 +175,7 @@ async function open(options = {}) {
     set(target, name, value) { target[name] = value; return true; },
   });
   const api = new Function("scope", "with (scope) { " + PAGE +
-    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }," +
+    "\nreturn { connect, retryNow, tabNoteToo, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }," +
     " get seat() { return seat; }, get state() { return seatState; }, get why() { return seatWhy; }, get back() { return seatBack; }, get slow() { return seatSlow; }, get updating() { return serverUpdating(); } }; }")(scope);
   // The page polls the list every five seconds, seen or not.
   timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { api.refreshSessions(); } });
@@ -488,6 +488,25 @@ async function open(options = {}) {
       await t.wait(13000);
       eq(!note.tabnote || note.tabnote.hidden, true, "and the note goes");
     }
+  }
+  {
+    // It is said of the tab that came back, and of no other after it.
+    const note = {};
+    const t = await open({ note });
+    t.server.tabs.push({ id: "cccc0003", name: "three", alive: false, run: "", assignment: 0, held: "THREE" });
+    Object.assign(t.server.tabs[1], { alive: false, held: "TWO" });
+    t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.type("rm x");
+    t.server.refuse = false;
+    await t.wait(3000);
+    const said = [];
+    for (const id of ["bbbb0002", "cccc0003", "bbbb0002"]) {
+      t.choose(id);
+      await t.wait(100);
+      said.push(note.tabnotetext.textContent.match(/not sent|TWO|THREE/g).join(), note.tabnote.classList.own);
+    }
+    eq(said, ["TWO", false, "THREE", false, "TWO", false], "typed while away, then tabs on hold: each says its own");
   }
   {
     // A quit: the tab is there again with the next server, and its shell is another.
