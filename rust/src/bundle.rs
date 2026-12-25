@@ -306,6 +306,8 @@ fn session(info: &SessionInfo, secrets: &Secrets) -> Value {
         "pending"
     } else if info.alive {
         "alive"
+    } else if info.held.is_some() {
+        "held"
     } else {
         "exited"
     };
@@ -621,6 +623,8 @@ mod tests {
             lock: None,
             created_at: "T".into(),
             alive: true,
+            held: None,
+            saved: None,
             cwd: cwd.into(),
             unseen: false,
             bell: false,
@@ -683,6 +687,7 @@ mod tests {
         let mut locked = info("bbbb2222", "席 2", "/srv/private-value-marker/x");
         locked.lock = Some(crate::session_lock::Lock::issue("owner-marker".into()).0.info);
         locked.alive = false;
+        locked.held = Some("why".into());
         let mut pending = info("cccc3333", "三", "C:\\作業");
         pending.binding.profile_pending = true;
         pending.binding.profile_pending_reason = Some("spawn_failed".into());
@@ -702,7 +707,7 @@ mod tests {
             file["sessions"],
             json!([
                 { "id": "aaaa1111", "name": "作業 1", "state": "alive", "pending_reason": null, "cwd": "/home/利用者/仕事", "locked": false },
-                { "id": "bbbb2222", "name": "席 2", "state": "exited", "pending_reason": null, "cwd": "/srv/<redacted>/x", "locked": true },
+                { "id": "bbbb2222", "name": "席 2", "state": "held", "pending_reason": null, "cwd": "/srv/<redacted>/x", "locked": true },
                 { "id": "cccc3333", "name": "三", "state": "pending", "pending_reason": "spawn_failed", "cwd": "C:\\作業", "locked": false },
             ])
         );

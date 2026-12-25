@@ -11,6 +11,13 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::time::Duration;
+
+use crate::image::Image;
+use crate::session_lock::Lock;
+use crate::supervisor::output::Chunk;
+use crate::supervisor::replay::Point;
+use crate::update::process::ProcessId;
 
 #[cfg(windows)]
 pub mod conpty;
@@ -50,10 +57,16 @@ impl std::fmt::Debug for SpawnSpec {
 pub enum PtyEvent {
     /// Bytes read from the terminal, in stream order.
     Output(Vec<u8>),
+    /// The same from a PTY that another process keeps ([`Retained`]): its
+    /// images are lifted out already, and it says where it ends.
+    Kept(Box<Chunk>),
     /// The program ended and the stream reached EOF. Sent exactly once,
     /// after every `Output` — including the tail that only arrives once the
     /// pseudo console is closed (spike S5).
     Exited,
+    /// In place of all of it: the program could not be started, and why.
+    /// Only where the start took longer than the caller waited.
+    NotStarted(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;
@@ -87,6 +100,70 @@ pub trait Pty: Send {
         None
     }
     fn pid(&self) -> u32;
+    /// The PTY is in another process, and outlives this one.
+    fn retained(&self) -> Option<Arc<dyn Retained>> {
+        None
+    }
+}
+
+/// Which PTY it is, for a host that comes later (BT-003 FR-87).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identity {
+    /// The data directory, and the start of the computer.
+    pub area: [u8; 16],
+    pub boot: [u8; 16],
+    pub holder: ProcessId,
+    pub birth: uuid::Uuid,
+}
+
+/// A PTY that a process of its own keeps (BT-001 FR-14). It keeps the output
+/// too, until it is told that it was saved.
+pub trait Retained: Send + Sync {
+    /// The seat: the session's id.
+    fn id(&self) -> &str;
+    /// The program's. `None`: it has not started yet.
+    fn pid(&self) -> Option<u32>;
+    fn identity(&self) -> Identity;
+    /// The directory of the recovery records.
+    fn records(&self) -> PathBuf;
+    /// The history, the index and the record are on disk up to there. Does
+    /// not block.
+    fn saved(&self, raw: u64, out: u64);
+    /// An image its output refers to. Blocks.
+    fn image(&self, id: u64) -> Option<Image>;
+    /// The program has ended or is to end, and what it wrote is saved or
+    /// nobody wants it: the PTY and whatever it left go. Does not block.
+    fn release(&self);
+    /// That was asked for: nothing is saved of it any more.
+    fn released(&self) -> bool;
+    /// `tell` hears once whether it is gone: as soon as it is, or after
+    /// `limit`. Releases nothing. Does not block.
+    fn await_gone(self: Arc<Self>, limit: Duration, tell: Box<dyn FnOnce(bool) + Send>);
+    /// The lock of its tab as it is now (BT-010 FR-18): it is kept beside the
+    /// PTY. Does not block.
+    fn locked(&self, lock: Option<Lock>);
+    /// What was kept there last. `None`: nothing yet. Blocks.
+    fn lock(&self) -> io::Result<Option<Option<Lock>>>;
+    /// Where its output began. Blocks.
+    fn origin(&self) -> io::Result<Point>;
+    /// The proof of a place that a recovery record names. `None`: the output
+    /// cannot be gone on with from there. Blocks.
+    fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>>;
+}
+
+/// A PTY that an earlier host left (BT-003 FR-86).
+pub struct Left {
+    /// The seat: the session's id.
+    pub id: String,
+    pub now: LeftNow,
+}
+pub enum LeftNow {
+    /// It is there, or its end is: [`PtyBackend::resume`].
+    Here(Arc<dyn Retained>),
+    /// Nothing of it is there any more.
+    Gone,
+    /// Why nothing may be started in its place.
+    Unsure(String),
 }
 
 pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
@@ -100,6 +177,29 @@ pub type CwdReader = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
 
 pub trait PtyBackend: Send + Sync {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>>;
+    /// [`PtyBackend::spawn`] for the tab `id`. `birth` names this start of its
+    /// shell and no other.
+    fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let _ = (id, birth);
+        self.spawn(spec, sink)
+    }
+    /// What an earlier host left. Asked once, before the first shell. An
+    /// error: that cannot be said, and nothing may be started.
+    fn left(&self) -> io::Result<Vec<Left>> {
+        Ok(Vec::new())
+    }
+    /// Takes the PTY of a tab up where `from` ends; its output goes on from
+    /// there. After an error nothing has changed.
+    fn resume(&self, id: &str, from: Point, sink: EventSink) -> io::Result<Box<dyn Pty>> {
+        let _ = (id, from, sink);
+        Err(io::Error::other("nothing was left"))
+    }
+    /// For a server about to exit that leaves no program behind: returns when
+    /// what was released is gone, or cannot be confirmed to be.
+    fn settle(&self) {}
+    /// The store is not to be written in this run (BT-003 FR-35), and neither
+    /// is any output. Said before the first shell starts.
+    fn pause_saving(&self) {}
 }
 
 /// The backend for this platform.
@@ -149,6 +249,7 @@ pub struct PtyWorker {
     end: EndHandle,
     cwd: Option<CwdReader>,
     pid: u32,
+    retained: Option<Arc<dyn Retained>>,
 }
 
 impl PtyWorker {
@@ -157,6 +258,7 @@ impl PtyWorker {
         let kill = pty.kill_handle();
         let end = pty.end_handle();
         let cwd = pty.cwd_reader();
+        let retained = pty.retained();
         let (tx, rx) = mpsc::channel::<PtyOp>();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
@@ -173,7 +275,7 @@ impl PtyWorker {
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, kill, end, cwd, pid }
+        PtyWorker { tx, kill, end, cwd, pid, retained }
     }
 
     /// The shell's working directory as the operating system has it now;
@@ -200,8 +302,13 @@ impl PtyWorker {
         let _ = self.tx.send(op);
     }
 
+    /// (No process has the number that stands for one still to come.)
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.retained.as_ref().map_or(self.pid, |kept| kept.pid().unwrap_or(u32::MAX))
+    }
+
+    pub fn retained(&self) -> Option<&Arc<dyn Retained>> {
+        self.retained.as_ref()
     }
 }
 

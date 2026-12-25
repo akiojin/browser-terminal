@@ -32,6 +32,11 @@ impl Lock {
         format!("{:x}", Sha256::digest(key.as_bytes()))
     }
 
+    /// The same key opens both.
+    pub fn agrees(&self, other: &Self) -> bool {
+        self.info.revision == other.info.revision && self.key_hash == other.key_hash
+    }
+
     pub fn accepts(&self, key: Option<&str>) -> bool {
         key.is_some_and(|k| Self::hash(k) == self.key_hash)
     }

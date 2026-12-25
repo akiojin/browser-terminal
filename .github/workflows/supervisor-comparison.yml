@@ -54,7 +54,7 @@ jobs:
         run: ./rust/spikes/291/cycles.tests.ps1
       - name: Check isolated per-seat holder lifecycle
         working-directory: rust
-        run: cargo test --locked --features supervisor-lab --test holder_e2e
+        run: cargo test --locked --features supervisor-lab --test holder_e2e --test kept_e2e
       - name: Check holder reconnect after host loss and two updates
         working-directory: rust
         run: >-

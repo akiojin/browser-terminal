@@ -1,8 +1,9 @@
 //! BT-002 FR-47. The writer lock outlives a failed trial, but the old
-//! generation must not. Serialize all controller operations with transfer.
+//! generation must not. No operation of a controller overlaps a transfer;
+//! they do not wait for each other, and least of all for a slow seat.
 use super::*;
 use query::Target;
-use std::sync::MutexGuard;
+use std::sync::RwLockReadGuard;
 
 #[derive(Default)]
 pub(in crate::supervisor) enum Ownership {
@@ -13,6 +14,9 @@ pub(in crate::supervisor) enum Ownership {
 }
 
 impl Ownership {
+    fn is(&self, epoch: Uuid) -> bool {
+        matches!(self, Self::Active(active) if *active == epoch)
+    }
     pub(super) fn current(&mut self) -> io::Result<Uuid> {
         if matches!(self, Self::Fresh) {
             *self = Self::Active(Uuid::new_v4());
@@ -25,9 +29,9 @@ impl Ownership {
 }
 
 impl<'a> Controller<'a> {
-    pub(super) fn active(&self) -> io::Result<MutexGuard<'a, Ownership>> {
-        let mut gate = self.writer.ownership.lock().unwrap();
-        require(gate.current()? == self.epoch, "superseded writer")?;
+    pub(super) fn active(&self) -> io::Result<RwLockReadGuard<'a, Ownership>> {
+        let gate = self.writer.ownership.read().unwrap();
+        require(gate.is(self.epoch), "superseded writer")?;
         Ok(gate)
     }
 
@@ -47,7 +51,8 @@ impl<'a> Controller<'a> {
     /// Called with the final save complete, before yielding the port.
     /// Even a partial detach leaves this controller suspended.
     pub fn surrender(&self, targets: &[Target]) -> io::Result<()> {
-        let mut gate = self.active()?;
+        let mut gate = self.writer.ownership.write().unwrap();
+        require(gate.is(self.epoch), "superseded writer")?;
         require(!targets.is_empty(), "missing surrender targets")?;
         *gate = Ownership::Paused(targets.to_vec());
         for target in targets {
@@ -70,7 +75,7 @@ impl<'a> Controller<'a> {
             .held
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
-        let mut gate = writer.ownership.lock().unwrap();
+        let mut gate = writer.ownership.write().unwrap();
         require(!targets.is_empty(), "missing takeover targets")?;
         match &*gate {
             Ownership::Active(_) => return Err(io::Error::other("writer still active")),

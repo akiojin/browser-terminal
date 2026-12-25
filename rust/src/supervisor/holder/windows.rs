@@ -1,6 +1,7 @@
 use super::{require, Endpoint, AFTER_FAILURE, HOLDER_WAITS, HOST_WAITS};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Read},
     mem::size_of,
     os::windows::io::{AsRawHandle, FromRawHandle},
     ptr::null_mut,
@@ -213,6 +214,20 @@ pub fn connect(endpoint: Endpoint, pid: u32) -> io::Result<Link> {
         file,
         waits: endpoint.limited().then_some(HOST_WAITS),
     })
+}
+
+/// The next byte, when it comes. `None`: not within `waits`. Without `waits`
+/// it is waited for as long as the peer is there.
+pub fn first_byte(link: &mut Link, waits: Option<Duration>) -> io::Result<Option<u8>> {
+    let limit = std::mem::replace(&mut link.waits, waits);
+    let mut byte = [0];
+    let read = link.read_exact(&mut byte);
+    link.waits = limit;
+    match read {
+        Ok(()) => Ok(Some(byte[0])),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The one instance of the pipe, for one peer after the other.

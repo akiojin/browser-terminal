@@ -18,7 +18,7 @@ fn hash(path: &Path) -> io::Result<String> {
     io::copy(&mut File::open(path)?, &mut digest)?;
     Ok(format!("{:x}", digest.finalize()))
 }
-fn directory(dir: &Path) -> io::Result<()> {
+pub(super) fn directory(dir: &Path) -> io::Result<()> {
     let builder = fs::DirBuilder::new();
     #[cfg(unix)]
     let builder = {
@@ -59,7 +59,17 @@ fn publish(source: &Path, parent: &Path, digest: &str) -> io::Result<PathBuf> {
         published?;
     }
     require(hash(&target)? == digest, "holder digest mismatch")?;
-    let probe = std::process::Command::new(&target).arg(PROBE).output()?;
+    // (Another terminal that is being started has the copy open for a moment,
+    // as its child inherits what was open. Some systems do not run it then.)
+    let until = Instant::now() + Duration::from_secs(2);
+    let probe = loop {
+        let probe = std::process::Command::new(&target).arg(PROBE).output();
+        let busy = matches!(&probe, Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy);
+        if !busy || Instant::now() > until {
+            break probe?;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
     require(
         probe.status.success()
             && String::from_utf8_lossy(&probe.stdout).trim()
@@ -120,6 +130,7 @@ pub(super) fn launch(
         seat: seat.to_string(),
         birth: birth.clone(),
         host: ProcessId::current(),
+        boot: super::super::identity::boot()?,
         slot: slot.name().into(),
         launcher: install::LaunchInfo::from_env().map(|i| i.launcher_version),
         digest,
@@ -205,14 +216,28 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
 // Only a verified shutdown and reservation may create this record. It
 // fences reuse of this seat until the very last removal succeeds.
 fn receipt(area: &Path, seat: &str) -> PathBuf {
-    area.join(format!(".pty-supervisor-release-{seat}"))
+    area.join(format!("{RECEIPT}{seat}"))
+}
+const RECEIPT: &str = ".pty-supervisor-release-";
+/// The seats whose removal was interrupted.
+pub(super) fn receipts(area: &Path) -> io::Result<Vec<String>> {
+    let mut seats = vec![];
+    for entry in fs::read_dir(area)? {
+        let name = entry?.file_name();
+        if let Some(seat) = name.to_str().and_then(|n| n.strip_prefix(RECEIPT)) {
+            if seat_dir(area, seat).is_ok() {
+                seats.push(seat.to_owned());
+            }
+        }
+    }
+    Ok(seats)
 }
 
 pub(super) fn resume(
     root: &Path,
     area: &Path,
     seat: &str,
-    birth: &str,
+    birth: Option<&str>,
 ) -> io::Result<Option<Status>> {
     let path = receipt(area, seat);
     if !path.try_exists()? {
@@ -223,7 +248,10 @@ pub(super) fn resume(
     let dir = seat_dir(area, seat)?;
     intent.check(&dir)?;
     require(
-        install == root && intent.birth == birth && done.birth == birth && done.exited,
+        install == root
+            && done.birth == intent.birth
+            && birth.is_none_or(|birth| birth == intent.birth)
+            && done.exited,
         "wrong release receipt",
     )?;
     finish_release(root, &dir, &intent, &path)?;
@@ -241,11 +269,111 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -
     finish_release(root, dir, intent, &path)
 }
 
+/// Of a seat whose holder is gone, or never came, and of which nothing runs:
+/// the caller has made sure of that.
+pub(super) fn abandon(
+    root: &Path,
+    dir: &Path,
+    intent: &Intent,
+    holder: ProcessId,
+    shell: ProcessId,
+) -> io::Result<()> {
+    let _guard = guard(root)?;
+    let path = receipt(&intent.area, &intent.seat);
+    let done = Status {
+        holder,
+        shell,
+        birth: intent.birth.clone(),
+        bytes: 0,
+        exited: true,
+    };
+    save(&path, &(root, intent, done))?;
+    #[cfg(unix)]
+    {
+        let birth = Uuid::parse_str(&intent.birth).map_err(io::Error::other)?;
+        transport::cleanup(Endpoint::Seat(birth));
+        transport::cleanup(Endpoint::Output(birth));
+        transport::cleanup(Endpoint::Typing(birth));
+    }
+    finish_release(root, dir, intent, &path)
+}
+
+/// Not while a seat is being made in it.
+pub(super) fn tidy(root: &Path, state: &Path) {
+    if let Ok(_guard) = guard(root) {
+        let _ = remove_if_empty(state);
+    }
+}
+
+/// Whoever looks into a folder with the Finder or the Explorer leaves files
+/// there. They are not what keeps it.
+///
+/// A link is not followed: what is behind it is somebody's (BT-001 FR-17).
+pub(in super::super) fn forget_visitors(dir: &Path) {
+    if !dir.symlink_metadata().is_ok_and(|there| there.is_dir()) {
+        return;
+    }
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&&*name) || name.starts_with("._") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Files that bt does not know hold up nothing, and are not bt's to remove.
+fn put_aside(dir: &Path, intent: &Intent) -> io::Result<()> {
+    if fs::read_dir(dir)?.next().is_some() {
+        let name = format!("{}-other-files-{}", super::super::STATE, intent.birth);
+        let to = intent.area.join(name);
+        fs::rename(dir, &to)?;
+        crate::log_warn!(
+            "terminal {}: files that are not of it were put into {}",
+            intent.seat,
+            to.display()
+        );
+    }
+    Ok(())
+}
+
 fn remove_if_empty(dir: &Path) -> io::Result<()> {
+    forget_visitors(dir);
     if dir.try_exists()? && fs::read_dir(dir)?.next().transpose()?.is_none() {
         remove_released(dir, fs::remove_dir)?;
     }
     Ok(())
+}
+
+/// What a seat's folder holds beside the unsaved output, in the order in which
+/// it goes.
+const FILES: [&str; 9] = [
+    "secret",
+    "generation",
+    "startup",
+    NOT_STARTED,
+    left::SHELL,
+    left::LOCK,
+    "finished",
+    "result",
+    "intent",
+];
+/// What a writer that ended in the middle of its work left in a seat's folder:
+/// a file before it got its name, or the errand of the mediator.
+pub(super) fn cut_off(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut found = vec![];
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let text = name.to_string_lossy();
+        let relay = |name: &str| ["relay", "relay.result"].contains(&name);
+        if match text.split_once(".tmp.") {
+            Some((of, _)) => FILES.contains(&of) || relay(of),
+            None => relay(&text),
+        } {
+            found.push(dir.join(name));
+        }
+    }
+    Ok(found)
 }
 
 fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::Result<()> {
@@ -255,6 +383,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
         // While interrupted another seat may have acquired or released
         // the same copy. Re-evaluate only while we still own a lease.
+        forget_visitors(&parent);
         let exe = parent.join(layout::PRODUCT_FILE);
         let mut last = true;
         for entry in fs::read_dir(&parent)? {
@@ -271,18 +400,23 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
         remove_released(&lease, fs::remove_file)?;
     }
     remove_if_empty(&parent)?;
-    for name in [
-        "secret",
-        "generation",
-        "startup",
-        "finished",
-        "result",
-        "intent",
-    ] {
+    for name in FILES {
         let entry = dir.join(name);
         if entry.try_exists()? {
             remove_released(&entry, fs::remove_file)?;
         }
+    }
+    // The holder is gone, and with it whatever these were kept for.
+    let output = dir.join(super::files::DIR);
+    if output.try_exists()? {
+        remove_released(&output, fs::remove_dir_all)?;
+    }
+    if dir.try_exists()? {
+        for entry in cut_off(dir)? {
+            remove_released(&entry, fs::remove_file)?;
+        }
+        forget_visitors(dir);
+        put_aside(dir, intent)?;
     }
     if dir.try_exists()? {
         remove_released(dir, fs::remove_dir)?;
@@ -316,6 +450,21 @@ mod tests {
         remove_released(&path, fs::remove_file).unwrap();
         closer.join().unwrap();
         assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_removed_behind_a_link() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let (theirs, link) = (root.join("photos"), root.join("records"));
+        fs::create_dir_all(&theirs).unwrap();
+        fs::write(theirs.join("._photo.jpg"), b"").unwrap();
+        std::os::unix::fs::symlink(&theirs, &link).unwrap();
+        forget_visitors(&link);
+        assert!(theirs.join("._photo.jpg").exists());
+        forget_visitors(&theirs);
+        assert!(!theirs.join("._photo.jpg").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -355,6 +504,7 @@ mod tests {
                 seat: seat.into(),
                 birth: Uuid::new_v4().to_string(),
                 host: ProcessId::current(),
+                boot: [0; 16],
                 slot: "a".into(),
                 launcher: None,
                 digest: digest.clone(),
@@ -399,12 +549,12 @@ mod tests {
         let (third, three) = reserve("00000003");
         finish(&third);
         FAIL_REMOVE.with(|p| p.replace(Some(parent.join(&two.birth))));
-        assert!(resume(&root, &root, &two.seat, &two.birth).is_err());
+        assert!(resume(&root, &root, &two.seat, Some(&two.birth)).is_err());
         FAIL_REMOVE.with(|p| p.replace(None));
         assert!(exe.is_file());
         release(&root, &third, &three, &done(&three)).unwrap();
         assert!(exe.is_file());
-        assert!(resume(&root, &root, &two.seat, &two.birth)
+        assert!(resume(&root, &root, &two.seat, Some(&two.birth))
             .unwrap()
             .is_some());
         assert!(!parent.exists());
@@ -415,9 +565,12 @@ mod tests {
     fn stop_resumes_after_every_interrupted_removal() {
         let mut failures = Vec::new();
         for step in [
+            "output",
             "secret",
             "generation",
             "startup",
+            left::SHELL,
+            left::LOCK,
             "finished",
             "result",
             "intent",
@@ -453,6 +606,7 @@ mod tests {
                     seat: seat.into(),
                     birth: birth.clone(),
                     host: dead,
+                    boot: [0; 16],
                     slot: "a".into(),
                     launcher: None,
                     digest,
@@ -482,9 +636,22 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup"] {
+            for name in ["secret", "generation", "startup", left::SHELL, left::LOCK] {
                 fs::write(dir.join(name), []).unwrap();
             }
+            for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {
+                fs::write(dir.join(name), b"half").unwrap();
+            }
+            let state = dir.parent().unwrap();
+            for place in [&dir, state, &parent] {
+                fs::write(place.join(".DS_Store"), b"the Finder's").unwrap();
+            }
+            let other = step == "secret";
+            if other {
+                fs::write(dir.join("notes.txt"), b"somebody's").unwrap();
+            }
+            fs::create_dir(dir.join(super::super::files::DIR)).unwrap();
+            fs::write(dir.join(super::super::files::DIR).join("0"), b"unsaved").unwrap();
             let target = match step {
                 "binary" => exe,
                 "lease" => lease,
@@ -497,7 +664,7 @@ mod tests {
             let stop = |id: &str| {
                 let writer = Writer::default();
                 writer.acquire(&root).unwrap();
-                let epoch = writer.ownership.lock().unwrap().current().unwrap();
+                let epoch = writer.ownership.write().unwrap().current().unwrap();
                 Controller {
                     epoch,
                     writer: &writer,
@@ -520,6 +687,9 @@ mod tests {
                     assert_eq!(done.bytes, 123);
                     assert_eq!(done.birth, birth);
                     assert!(!parent.exists() && !dir.parent().unwrap().exists());
+                    let aside = root.join(format!("pty-supervisor-other-files-{birth}"));
+                    let kept = fs::read(aside.join("notes.txt"));
+                    assert_eq!(kept.is_ok_and(|text| text == b"somebody's"), other);
                 }
                 Err(e) => failures.push(format!("{step}: {e}")),
             }
