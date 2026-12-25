@@ -612,7 +612,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         }
         if method == Method::POST && (path == "/update/check" || path == "/update/apply" || path == "/update/cancel") {
             let Some(host) = host else {
-                return send_json(StatusCode::CONFLICT, &json!({ "state": "error", "error": "not an installed copy: there is nothing to update" }));
+                return send_json(StatusCode::CONFLICT, &json!({ "state": "error", "error": crate::install::why_this_is_not_installed() }));
             };
             if !state.ready() {
                 return not_ready();

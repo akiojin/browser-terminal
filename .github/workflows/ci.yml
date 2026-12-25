@@ -149,6 +149,26 @@ jobs:
         if: env.ALL == 'true' && runner.os == 'Windows'
         working-directory: rust
         run: cargo test --locked --test update_e2e -- --ignored
+      # What the acceptance on real machines does with a real CLI (BT-008
+      # FR-20), with a stand-in for it. It counts for nothing but the test.
+      - name: rehearse the acceptance with a stand-in for the CLI
+        if: env.ALL == 'true' && runner.os != 'Linux'
+        working-directory: rust
+        shell: bash
+        env:
+          BT_ACCEPT_CLI: stand-in
+          BT_ACCEPT_RUNS: 1
+          BT_ACCEPT_OUT: ${{ runner.temp }}/accept
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e --
+          --ignored --nocapture real_cli::
+      - name: upload what the rehearsal saw
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-accept-${{ runner.os }}
+          path: ${{ runner.temp }}/accept
+          if-no-files-found: ignore
       - name: upload the conformance report
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

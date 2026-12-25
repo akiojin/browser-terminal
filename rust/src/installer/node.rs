@@ -26,10 +26,45 @@
 //! the entry's registration.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The Node version's command-line program, inside its tree.
 pub const CLI: &str = "src/tray.js";
+
+/// Whether `tree` is a Node version from before it had a command line
+/// (0.2.0 and earlier, Issue #249): its version. Such a tree is the Node
+/// version by its `package.json` and its server — and there is nothing in
+/// it the switch could ask for its status, stop or take out of the login.
+pub fn without_command_line(tree: &Path) -> Option<String> {
+    if tree.join(CLI).exists() || !tree.join("src").join("server.js").is_file() {
+        return None;
+    }
+    let package: serde_json::Value = serde_json::from_slice(&std::fs::read(tree.join("package.json")).ok()?).ok()?;
+    (package["name"] == "browser-terminal").then(|| package["version"].as_str().unwrap_or("?").to_string())
+}
+
+/// What to do with such a tree: it kept no sessions, so there is nothing to
+/// carry over. `registered`: what is registered for the login of the Node
+/// version, described. The tree's own script takes down whatever is under
+/// the product's name, so it is named only where that is this very tree's —
+/// and where it is there.
+pub fn no_command_line(tree: &Path, version: &str, registered: &[String]) -> String {
+    let script = tree.join("scripts").join("install-service.js");
+    let agent = format!("LaunchAgent {:?} starts ", crate::autostart::VALUE_NAME);
+    let its_own = |described: &String| described.contains(&agent) && described.contains(&*tree.join("src").to_string_lossy());
+    let how = if cfg!(not(windows)) && script.is_file() && registered.iter().any(its_own) {
+        format!("run `node \"{}\" uninstall`", script.display())
+    } else if registered.is_empty() {
+        "end its server, if it runs".to_string()
+    } else {
+        format!("end its server, if it runs, and take its registration for the login away ({})", registered.join("; "))
+    };
+    format!(
+        "{} is Node version {version}, which has no command line ({CLI}) for the switch to work with. It keeps no sessions, so nothing is lost by \
+         taking it down first: {how}. Then run this installer without --from-node. Nothing was changed.",
+        tree.display()
+    )
+}
 
 /// A command of the Node version's CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,7 +202,6 @@ pub fn parse_status(output: &str) -> Result<Status, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     const RUNNING: &str = "config: C:\\Users\\x y\\AppData\\Roaming\\browser-terminal\\config.toml (present)\r\nversion: v0.4.0\r\nserver: running (port 17337)\r\nautostart: tray\r\n";
 
@@ -212,6 +246,38 @@ mod tests {
         assert!(parse_status("").is_err());
         // An error printed before the lines does not stand in for them.
         assert!(parse_status("warning: config: x (present)\n").is_err());
+    }
+
+    /// Issue #249: a tree without the command line is told from a directory
+    /// that is no Node version at all.
+    #[test]
+    fn a_node_version_without_a_command_line_is_recognized_by_its_package() {
+        let root = super::super::testing::Scratch::new("node-tree");
+        let tree = root.path();
+        assert_eq!(without_command_line(tree), None);
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(tree.join("src").join("server.js"), "").unwrap();
+        assert_eq!(without_command_line(tree), None, "no package");
+        std::fs::write(tree.join("package.json"), r#"{"name":"another","version":"0.2.0"}"#).unwrap();
+        assert_eq!(without_command_line(tree), None, "another package");
+        std::fs::write(tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
+        assert_eq!(without_command_line(tree).as_deref(), Some("0.2.0"));
+        // Its own script takes down whatever has the product's name: named
+        // where it is there and that is this tree's, not otherwise.
+        let own = format!("the LaunchAgent \"{}\" starts /opt/homebrew/bin/node {}", crate::autostart::VALUE_NAME, tree.join("src").join("server.js").display());
+        let says = |registered: &[String]| {
+            let said = no_command_line(tree, "0.2.0", registered);
+            assert!(said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+            said.contains("install-service.js")
+        };
+        assert!(!says(&[own.clone()]), "there is no such script");
+        std::fs::create_dir_all(tree.join("scripts")).unwrap();
+        std::fs::write(tree.join("scripts").join("install-service.js"), "").unwrap();
+        assert_eq!(says(&[own]), cfg!(not(windows)));
+        assert!(!says(&[]) && !says(&["the LaunchAgent \"x\" starts /another/tree/src/server.js".into()]));
+        // With the command line it is an ordinary tree.
+        std::fs::write(tree.join("src").join("tray.js"), "").unwrap();
+        assert_eq!(without_command_line(tree), None);
     }
 
     #[test]

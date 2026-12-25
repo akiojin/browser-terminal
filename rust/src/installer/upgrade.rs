@@ -158,6 +158,100 @@ pub fn alive_without_serving(install: &Path) -> String {
     )
 }
 
+/// A switch is asked for, and the Rust version serves already. `way_out`:
+/// what to do about a registration of the Node version that is left
+/// ([`super::registrations::way_out`]).
+pub fn serves_already(version: &str, pid: u32, way_out: &str) -> String {
+    let serves = format!("the Rust version already serves on the port ({version}, pid {pid}); there is nothing to switch.");
+    if way_out.is_empty() { format!("{serves} Nothing was changed.") } else { format!("{serves} {way_out} Nothing was changed.") }
+}
+
+/// The Node version serves or is registered, and the login starts this
+/// install's fixed entry (FR-34).
+pub fn entry_beside_the_node_version(install: &Path) -> String {
+    format!(
+        "the login still starts the Rust version in {}, next to the Node version. Take that away first: \"{}\" autostart off. \
+         Then run the same command again; the switch registers it anew. Nothing was changed.",
+        install.display(),
+        install.join(BT).display()
+    )
+}
+
+/// What serves on the configured port, and is not this install's product.
+pub struct OnThePort {
+    pub pids: Vec<u32>,
+    pub images: Vec<Option<std::path::PathBuf>>,
+    /// All of it is a `node` program, as far as the system says.
+    pub is_node: bool,
+}
+
+/// The tree that is named has no command line of the Node version.
+/// `begun_from`: the tree of the switch that is under way, where that has it;
+/// `way_out`: what to do about a registration that is left
+/// ([`super::registrations::way_out`]); `installed`: the file of the installed
+/// version, where this installer does not replace that.
+pub fn no_command_line_there(
+    node: &super::node::NodeInstall,
+    begun_from: Option<&Path>,
+    serving: Option<&OnThePort>,
+    way_out: &str,
+    install: &Path,
+    installed: Option<&Path>,
+) -> String {
+    let not_there = format!("{} is not there: {} is not the Node version's tree. Nothing was changed.", node.cli().display(), node.tree.display());
+    if let Some(tree) = begun_from {
+        return format!("{not_there} A switch from {} was begun here; run the installer with that tree.", tree.display());
+    }
+    let mut steps = Vec::new();
+    if let Some(there) = serving {
+        let pids: Vec<String> = there.pids.iter().map(|pid| format!("pid {pid}")).collect();
+        let pids = if pids.is_empty() { String::new() } else { format!(" ({})", pids.join(", ")) };
+        steps.push(if there.is_node { format!("End its server{pids}.") } else { format!("{}{pids}. {END_IT_YOURSELF}.", not_seen_to_be_node(&there.images)) });
+    }
+    if !way_out.is_empty() {
+        steps.push(way_out.to_string());
+    }
+    let run = if steps.is_empty() { "Run" } else { "Then run" };
+    steps.push(match installed {
+        None => format!("{run} the installer again without --from-node."),
+        Some(file) => format!("{run} the installed version, which this installer does not replace: \"{}\" install --dir \"{}\"", file.display(), install.display()),
+    });
+    format!(
+        "{not_there} If the Node version was moved, name its tree as it is now. If it is gone (an update of the clone may have removed that file): {}",
+        steps.join(" ")
+    )
+}
+
+/// The entry for a terminal.
+pub const BT: &str = if cfg!(windows) { "bt.exe" } else { "bt" };
+
+/// What is on the port runs from `images` and is not (seen to be) the Node
+/// version: the switch does not stop it (FR-34).
+pub fn not_the_node_version(images: &[Option<std::path::PathBuf>]) -> String {
+    format!("{}. The switch does not stop it. {END_IT_YOURSELF}, then run the same command again.", not_seen_to_be_node(images))
+}
+
+const END_IT_YOURSELF: &str = "End it yourself (a Rust version: its tray menu's Quit)";
+
+fn not_seen_to_be_node(images: &[Option<std::path::PathBuf>]) -> String {
+    let named: Vec<String> = images.iter().flatten().map(|image| image.display().to_string()).collect();
+    let unseen = if named.len() < images.len() { ", next to one whose program cannot be seen" } else { "" };
+    let runs = if named.is_empty() { "what it runs from cannot be seen".to_string() } else { format!("it runs from {}{unseen}", named.join(", ")) };
+    format!("What serves on the configured port is not seen to be the Node version (a `node` program): {runs}")
+}
+
+/// The install holds a version this installer does not replace (`why`): that
+/// version's own file does the switch.
+pub fn switch_with_the_installed(why: &str, installed: &Path, install: &Path, node: &super::node::NodeInstall) -> String {
+    let program = if node.node == Path::new("node") { String::new() } else { format!(" --node \"{}\"", node.node.display()) };
+    format!(
+        "{why} To switch from the Node version to the installed one, run: \"{}\" install --dir \"{}\" --from-node \"{}\"{program}",
+        installed.display(),
+        install.display(),
+        node.tree.display()
+    )
+}
+
 /// An update is on trial in this install right now.
 pub fn on_trial(install: &Path) -> String {
     format!("an update is being applied in {} right now; run the installer again when that is over. Nothing was changed.", install.display())
