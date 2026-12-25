@@ -1443,6 +1443,139 @@ fn a_restart_does_not_wait_for_a_holder_that_is_silent() {
     assert_eq!(rig.list().len(), 1);
 }
 
+/// `start`, while no history can be read by it; and where that of `id` is.
+fn unread(p: &Persisted, id: &str, start: impl FnOnce() -> Rig) -> (Rig, PathBuf) {
+    fault::unreadable(usize::MAX);
+    let rig = start();
+    fault::unreadable(0);
+    let file = split::history_dir(&p.store()).join(format!("open-{id}.log"));
+    (rig, file)
+}
+/// The tab `id` has to wait, and its history could not be read just when the
+/// server started.
+fn started_without_its_history(p: &Persisted, rig: Rig, id: &str) -> (Rig, PathBuf) {
+    let (mut rig, file) = unread(p, id, || after(p, rig, here));
+    assert!(rig.list()[0].held.is_some());
+    // (Without the lock it gets, as nothing says whether it had one.)
+    rig.core.sessions[0].lock = None;
+    (rig, file)
+}
+fn lines(what: &str, many: usize) -> Vec<u8> {
+    let lines = (0..many).map(|n| format!("{what} {n:06}\r\n"));
+    lines.collect::<String>().into_bytes()
+}
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|there| there == part)
+}
+
+/// Nothing that comes later is written over it: here, when it is closed.
+#[test]
+fn a_history_that_was_not_read_at_the_start_is_whole_when_its_tab_is_closed() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    writes(&mut rig, 0, &before);
+    save(&mut rig, &p);
+    let (mut rig, file) = started_without_its_history(&p, rig, &id);
+    save(&mut rig, &p);
+    assert_eq!(restored(&p, &holder(&rig, 0)).behind, 0);
+    rig.core.act(&id, None, Action::Close(Close::Ui { unless_running: false })).unwrap();
+    save(&mut rig, &p);
+    let there = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    let mut there = there.map(|f| std::fs::read(f.unwrap().path()).unwrap());
+    assert!(there.any(|bytes| holds(&bytes, &before)));
+}
+
+/// And here, when it gets a new shell, which puts out more than the file has
+/// before the first save.
+#[test]
+fn what_a_new_shell_puts_out_goes_behind_a_history_that_was_not_read() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    writes(&mut rig, 0, &before);
+    save(&mut rig, &p);
+    let (mut rig, file) = started_without_its_history(&p, rig, &id);
+    let start = serde_json::json!({"session": id, "profile_id": null});
+    rig.core.cfg.home = p.dir.clone();
+    // (A restart of it was interrupted: a person starts the tab.)
+    rig.core.sessions[0].binding.profile_pending = true;
+    *holder(&rig, 0).gone.lock().unwrap() = true;
+    rig.core.manage("/profiles/start", start, None).unwrap();
+    assert!(rig.list()[0].alive);
+    let more = lines("new", 10_000);
+    writes(&mut rig, 1, &more);
+    save(&mut rig, &p);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(holds(&bytes, &before) && holds(&bytes, &more));
+}
+
+/// And here, when it is an ordinary tab, which gets its new shell at once.
+#[test]
+fn an_ordinary_history_that_was_not_read_is_not_written_over() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    rig.emit(0, PtyEvent::Output(before.clone()));
+    save(&mut rig, &p);
+    drop(rig);
+    let (mut rig, file) = unread(&p, &id, || p.started());
+    let more = lines("new", 10_000);
+    rig.emit(0, PtyEvent::Output(more.clone()));
+    save(&mut rig, &p);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(holds(&bytes, &before) && holds(&bytes, &more));
+}
+
+/// The host before had also died between a history and the index: the file is
+/// longer than the index says.
+#[test]
+fn an_unread_history_that_the_index_does_not_know_whole_is_gone_on_with() {
+    for kept in [false, true] {
+        let p = Persisted::new();
+        let mut rig = if kept { started(&p) } else { p.started() };
+        let id = rig.attach_new().session();
+        let puts_out = |rig: &mut Rig, n, bytes: &[u8]| match kept {
+            true => writes(rig, n, bytes),
+            false => rig.emit(n, PtyEvent::Output(bytes.to_vec())),
+        };
+        let (before, behind) = (lines("line", 5_000), lines("behind", 1_000));
+        puts_out(&mut rig, 0, &before);
+        save(&mut rig, &p);
+        let index = std::fs::read(p.index()).unwrap();
+        puts_out(&mut rig, 0, &behind);
+        save(&mut rig, &p);
+        let (mut rig, file) = match kept {
+            false => {
+                drop(rig);
+                std::fs::write(p.index(), index).unwrap();
+                unread(&p, &id, || p.started())
+            }
+            true => {
+                p.disk.flush();
+                std::fs::write(p.index(), index).unwrap();
+                let (mut rig, file) = started_without_its_history(&p, rig, &id);
+                rig.core.cfg.home = p.dir.clone();
+                rig.core.sessions[0].binding.profile_pending = true;
+                *holder(&rig, 0).gone.lock().unwrap() = true;
+                let start = serde_json::json!({"session": id, "profile_id": null});
+                rig.core.manage("/profiles/start", start, None).unwrap();
+                (rig, file)
+            }
+        };
+        let more = lines("new", 10_000);
+        let n = usize::from(kept);
+        puts_out(&mut rig, n, &more);
+        save(&mut rig, &p);
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(holds(&bytes, &before) && holds(&bytes, &behind));
+        assert!(holds(&bytes, &more), "{kept}");
+    }
+}
+
 /// The audit of #396, R4: a tab that is held can be closed, which ends its
 /// program. A key that is not known to be the newest one does not do that.
 #[test]

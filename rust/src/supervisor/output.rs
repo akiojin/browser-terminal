@@ -459,6 +459,11 @@ impl Output {
         last.map_or(0, |m| m.raw).max(self.cursor.raw)
     }
 
+    /// The program has ended, whoever has read its output or not.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
     /// The host has been given the last byte there will be.
     pub fn over(&self) -> bool {
         self.finished && self.marks.back().is_none_or(|m| m.raw <= self.cursor.raw)

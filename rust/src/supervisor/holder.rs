@@ -42,6 +42,7 @@ use std::{
 use uuid::Uuid;
 pub mod transport;
 use transport::Endpoint;
+pub mod absent;
 mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
@@ -58,7 +59,7 @@ mod stream;
 mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
-    answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
+    answer_fixture, check_fixture_trial, committed_update, fixture_keeps, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
 pub use stream::Stream;
@@ -649,6 +650,18 @@ impl Alone {
         }
     }
 }
+impl Kept {
+    /// For the read-only query: nothing of it is consumed.
+    fn more(&self) -> query::More {
+        let output = self.output.lock().unwrap();
+        let since = self.alone.lock().unwrap().since;
+        query::More {
+            exited: Some(output.finished()),
+            lost: Some(output.lost()),
+            away_ms: since.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
+        }
+    }
+}
 
 struct Seat {
     end_all: pty::EndAll,
@@ -976,13 +989,13 @@ pub fn run() -> io::Result<()> {
             // (it can consume the exit) or dispatch a writer action.
             if let Action::Query { seat: id } = &request.action {
                 require(id == &gate.intent.seat, "wrong seat")?;
-                let bytes = seat
+                let (bytes, more) = seat
                     .lock()
                     .unwrap()
                     .as_ref()
-                    .map(|active| active.bytes.load(Ordering::Relaxed))
+                    .map(|active| (active.bytes.load(Ordering::Relaxed), active.kept.more()))
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
-                query::reply(link, &request, bytes)?;
+                query::reply(link, &request, bytes, more)?;
                 return link.read_exact(&mut [0]);
             }
             gate.current(&request.generation)?;
