@@ -2,10 +2,13 @@
 //! the lifetime of a seat, and the final acknowledgement by a later host.
 use super::*;
 
-pub(super) fn confirmed() -> io::Result<(PathBuf, selection::Slot)> {
+pub(super) fn own_install() -> io::Result<(PathBuf, selection::Slot)> {
     let (root, slot) =
         install::current_install().ok_or_else(|| io::Error::other("not installed"))?;
-    let root = root.canonicalize()?;
+    Ok((root.canonicalize()?, slot))
+}
+pub(super) fn confirmed() -> io::Result<(PathBuf, selection::Slot)> {
+    let (root, slot) = own_install()?;
     require(
         selection::read(&root).is_ok_and(|s| s.confirmed() == slot),
         "not the confirmed product",

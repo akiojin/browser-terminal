@@ -250,13 +250,13 @@ fn with_the_icon_up_the_server_is_stopped_started_and_quit() {
     assert!(!running.output().contains("tray:"), "{}", running.output());
 
     world.pick("stop");
-    wait_for("the server to stop", &running, || running.output().contains("stopped; the tray stays"));
+    wait_for("the server to stop", &running, || running.output().contains("the terminals go on; the tray stays"));
     assert!(!world.answers());
     assert!(running.child.try_wait().unwrap().is_none(), "the process stays, with its icon");
     world.pick("start");
     wait_for("the server to serve again", &running, || world.answers());
     world.pick("stop");
-    wait_for("the server to stop again", &running, || running.output().matches("stopped; the tray stays").count() == 2);
+    wait_for("the server to stop again", &running, || running.output().matches("the terminals go on; the tray stays").count() == 2);
     // Quit while stopped: the process ends, and its icon with it.
     world.pick("quit");
     assert_eq!(running.ended(Duration::from_secs(40)), Some(0), "{}", running.output());

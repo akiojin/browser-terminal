@@ -167,6 +167,12 @@ impl Backend {
         seats.unwrap_or_default()
     }
 
+    /// Nobody keeps anything in the data directory: that is certain.
+    fn nothing_there(&self) -> bool {
+        let state = self.writer.area().map(|area| area.join(STATE));
+        state.is_some_and(|state| matches!(state.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound))
+    }
+
     /// Which start an earlier host has left there.
     fn birth(&self, id: &str) -> io::Result<Uuid> {
         let birth = self.host()?.seats.lock().unwrap().get(id).map(|seat| seat.birth);
@@ -315,8 +321,13 @@ impl PtyBackend for Backend {
     }
 
     fn left(&self) -> io::Result<Vec<Left>> {
-        let host = self.host()?;
-        let found = host.controller()?.left()?;
+        let looked = self.host().and_then(|host| Ok((host, host.controller()?.left()?)));
+        let (host, found) = match looked {
+            Ok(looked) => looked,
+            // (Started in place of the confirmed version, say.)
+            Err(_) if self.nothing_there() => return Ok(vec![]),
+            Err(e) => return Err(e),
+        };
         // Of a seat that is gone the record says nothing any more. (Of one that
         // cannot be read it is not known which is its.)
         let all = found
@@ -417,7 +428,11 @@ impl PtyBackend for Backend {
             host.closing.store(true, Ordering::SeqCst);
             Ok(quit::Quit::begin(&host.controller()?, area, persist, self.taken()))
         });
-        *self.quit.lock().unwrap() = Some(begun.unwrap_or_else(quit::Quit::refused));
+        *self.quit.lock().unwrap() = match begun {
+            // (Nothing that anybody could have been asked for.)
+            Err(_) if self.nothing_there() => None,
+            begun => Some(begun.unwrap_or_else(quit::Quit::refused)),
+        };
         true
     }
 
@@ -443,7 +458,17 @@ impl PtyBackend for Backend {
         let seats = host.seats.lock().unwrap();
         let answered = |s: &Seat| s.answered.lock().unwrap().clone();
         let seats: Vec<_> = seats.values().map(|s| (s.id.clone(), s.birth, answered(s))).collect();
-        host.controller()?.leave(&seats)
+        match host.controller() {
+            Ok(controller) => controller.leave(&seats),
+            // It could not become the host of any (started in place of the
+            // confirmed version, say): nothing of it reaches one. An update
+            // from there is the way out (BT-001 FR-8).
+            Err(_) if seats.is_empty() => {
+                self.left_bare.store(true, Ordering::Release);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn retake(&self) {
