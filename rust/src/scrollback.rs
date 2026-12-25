@@ -1124,25 +1124,39 @@ impl History {
         self.replay_from(cap).1
     }
 
+    /// Where in the history the open span begins that a replay is sent whole.
+    fn open_span(&self, cap: usize) -> Option<usize> {
+        let entry = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base)? - self.base;
+        (self.len() > cap && entry <= self.len() - cap).then_some(entry)
+    }
+
+    /// What is there of a control sequence that has not ended yet.
+    pub fn open_sequence(&self) -> &[u8] {
+        let begins = self.end.seq_start.checked_sub(self.base).filter(|_| self.end.state != State::Ground);
+        begins.and_then(|from| self.get(from..)).unwrap_or_default()
+    }
+
+    /// Where the replay leaves frames out, what it holds after them: only
+    /// that can be counted back to from its end.
+    pub fn after_frames_left_out(&self, cap: usize) -> Option<&[u8]> {
+        self.open_span(cap)?;
+        self.redraw.skip.as_ref().map(|skip| &self[skip.to - self.base..])
+    }
+
     /// [`History::replay`], and the stream offset of what it begins with:
     /// what lies in front of that offset is what the page was not sent.
     pub fn replay_from(&mut self, cap: usize) -> (usize, Vec<u8>) {
-        if self.len() > cap {
-            if let Some(entry) = self.end.alt_entry_start.filter(|&entry| self.end.alt && entry >= self.base) {
-                let entry = entry - self.base;
-                if entry <= self.len() - cap {
-                    if let Some(skip) = &self.redraw.skip {
-                        let mut out = self[entry..skip.from - self.base].to_vec();
-                        if let Some(v) = skip.visibility {
-                            let at = v - self.base;
-                            out.extend_from_slice(&self[at..at + b"\x1b[?25h".len()]);
-                        }
-                        out.extend_from_slice(&self[skip.to - self.base..]);
-                        return (self.base + entry, out);
-                    }
-                    return (self.base + entry, self[entry..].to_vec());
+        if let Some(entry) = self.open_span(cap) {
+            if let Some(skip) = &self.redraw.skip {
+                let mut out = self[entry..skip.from - self.base].to_vec();
+                if let Some(v) = skip.visibility {
+                    let at = v - self.base;
+                    out.extend_from_slice(&self[at..at + b"\x1b[?25h".len()]);
                 }
+                out.extend_from_slice(&self[skip.to - self.base..]);
+                return (self.base + entry, out);
             }
+            return (self.base + entry, self[entry..].to_vec());
         }
         let cut = scrollback_cut_offset(self, cap);
         if cut == 0 {

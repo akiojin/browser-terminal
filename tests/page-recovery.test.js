@@ -25,7 +25,7 @@ function cut(from, to) {
 }
 const HELPERS = cut("/* === UI-HELPERS-BEGIN === */", "/* === UI-HELPERS-END === */");
 const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at once (BT-009 FR-39)") +
-  cut("function sendInput(data, typed, auto) {", "function sendResize(cols, rows) {") +
+  cut("function sendInput(data, typed, auto, asked) {", "function sendResize(cols, rows) {") +
   cut("function leaveClosedTab(sock) {", "function landAfterClose() {") +
   cut("function expectReplay(hello) {", "// `pieces`: see replayPieces") +
   cut('ime.addEventListener("input", () => {', "// --- the clipboard ----") +
