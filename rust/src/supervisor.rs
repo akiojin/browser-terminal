@@ -259,9 +259,7 @@ pub mod shutdown;
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod rollback;
 
-// BT-009 FR-51/52. Followed and recorded by the writer once it retains
-// seats; until then only the tests and the comparison build it.
-#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+// BT-009 FR-51/52. Only for the tabs whose PTY a holder keeps.
 pub mod terminal;
 
 // No ordinary startup or restore path calls the holder controller.

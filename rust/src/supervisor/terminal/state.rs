@@ -284,32 +284,15 @@ impl State {
         })
     }
 
-    /// As output can set it: a saved cursor is on the screen.
-    pub(super) fn within(&self) -> Self {
+    /// What a page has to have in common with this ([`super::hold::Witness`]).
+    /// One thing is left out: whether the history's last row goes on in the
+    /// first one. That is the history's, and a page need not have that row
+    /// (BT-009 FR-51).
+    pub fn on_page(&self) -> Self {
         let mut s = self.clone();
-        for c in [&mut s.saved, &mut s.alt_saved].into_iter().flatten() {
-            c.x = c.x.min(self.cols - 1);
-            c.y = c.y.min(self.rows - 1);
-        }
-        s
-    }
-    /// What a page that was drawn again has to have in common with this
-    /// ([`super::hold::Witness`]). Two differences are allowed (BT-009
-    /// FR-51): whether the history's last row goes on in the first one (a
-    /// page that folded the history at another width need not agree; copied
-    /// text, the search and a link across the two show it), and how far
-    /// outside of the screen a cursor was saved. That one can show when the
-    /// window changes again: a program that restores the cursor on a larger
-    /// one finds it at the old edge, and the main screen under the alternate
-    /// one can be folded a row further up or down.
-    pub(super) fn on_page(&self) -> Self {
-        let mut s = self.within();
         s.joined = false;
         s.main[0].same = 0;
         s
-    }
-    pub(super) fn joined(&self) -> bool {
-        self.joined
     }
 
     pub fn size(&self) -> (u16, u16) {

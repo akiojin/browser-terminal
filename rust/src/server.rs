@@ -1293,6 +1293,7 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
             ExecOutcome::TargetMismatch => send_json(StatusCode::CONFLICT, &json!({ "error": "session target mismatch" })),
             ExecOutcome::NoSuchSession => empty(StatusCode::NOT_FOUND),
             ExecOutcome::Updating => updating(),
+            ExecOutcome::Held(why) => send_json(StatusCode::CONFLICT, &json!({ "error": "input is held", "code": "terminal_state", "reason": why })),
             ExecOutcome::Exited => send_json(StatusCode::GONE, &json!({ "error": "session has exited" })),
             ExecOutcome::Sent { session, seq } => {
                 send_json(StatusCode::OK, &ExecReply { ok: true, session: &session, seq })
@@ -1839,6 +1840,10 @@ enum ClientFrame {
     Resize { cols: u16, rows: u16 },
     /// The page has every frame up to this number (FR-26).
     Ack(u64),
+    /// What the page has made of the terminal state it was sent, and the
+    /// person's wish to reset it (BT-009 FR-52).
+    TerminalState { case: u64, state: String },
+    TerminalReset { key: Option<String> },
     /// A well-formed control message that asks for nothing (unknown type,
     /// input without a string, resize with unusable numbers).
     Ignored,
@@ -1908,6 +1913,11 @@ fn parse_text_frame(text: &str) -> ClientFrame {
                         Some(seq) => ClientFrame::Ack(seq),
                         None => ClientFrame::Ignored,
                     },
+                    "terminal_state" => match (ctrl.get("case").and_then(Value::as_u64), ctrl.get("state")) {
+                        (Some(case), Some(state)) => ClientFrame::TerminalState { case, state: state.to_string() },
+                        _ => ClientFrame::Ignored,
+                    },
+                    "terminal_reset" => ClientFrame::TerminalReset { key: ctrl.get("key").and_then(Value::as_str).map(str::to_owned) },
                     _ => ClientFrame::Ignored,
                 };
             }
@@ -2095,6 +2105,8 @@ async fn serve_socket(
                             ClientFrame::Keyed { data, auto, asked, also, keys, assignments, cast_revisions } => WsInput { data, auto, asked, also, keys, assignments, cast_revisions, lines: None },
                             ClientFrame::Resize { cols, rows } => { coordinator.resize(attached.session.clone(), cols, rows); continue; }
                             ClientFrame::Ack(seq) => { unacked.ack(seq); continue; }
+                            ClientFrame::TerminalState { case, state } => { coordinator.terminal_answer(attached, case, state); continue; }
+                            ClientFrame::TerminalReset { key } => { coordinator.terminal_reset(attached, key); continue; }
                             ClientFrame::Ignored => continue,
                         };
                         input.lines = lines.clone();

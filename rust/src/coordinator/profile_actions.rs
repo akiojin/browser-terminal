@@ -11,10 +11,13 @@ impl Session {
         self.cwd_tracked = false;
         self.binding = self.binding.applied(launch);
         self.profile = launch.map(|l| l.profile.name.clone());
-        if std::mem::take(&mut self.kept_said) {
-            self.broadcast(&Outbound::Text(RENEWED_MSG.into()));
-        }
+        // (Straight to them: also a page that waits for the terminal's state
+        // may have come back to a tab that it knows.)
+        let renewed = std::mem::take(&mut self.kept_said) | self.is_waited_for();
         for (_, tx) in self.clients.drain(..) {
+            if renewed {
+                let _ = tx.send(Outbound::Text(RENEWED_MSG.into()));
+            }
             let _ = tx.send(Outbound::Close);
         }
     }
@@ -199,6 +202,7 @@ impl Core {
             .feed(&suffix, self.cfg.scrollback_cap.saturating_mul(4));
         session.restored_replay = true;
         session.restored_pending_seal = true;
+        session.follow_program();
         self.guard.creation_accepted();
         self.audit(&id, "server", "profile: started shell");
         self.persist_now();
