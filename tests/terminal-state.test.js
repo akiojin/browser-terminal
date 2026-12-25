@@ -30,7 +30,8 @@ const STATE = ("cols rows grid altGrid altActive keepScreen cx cy wrapPending st
   "syncUpdate mouseModes g0 g1 gl link lastCell lastChar").split(" ");
 // Only the history's, or this page's own: the replay brings them, or the page sets them.
 const PAGE = ("scrollback scrollbackLimit termFg termBg bells syncClosed lastCellRow sbFolds sbAdded sbDropped sbEpoch histMarks " +
-  "histBroken histOldest fed whole rowVer replayGuard onResponse onClipboard onImageRefused onCellSize").split(" ");
+  "histBroken histOldest fed whole rowVer replayGuard onResponse onClipboard onImageRefused onCellSize " +
+  "printed escapes").split(" ");
 // Where a sequence stands. The state is taken where none is begun.
 const PARSER = "state escBuf csiPrefix csiInter oscBuf oscKind oscMax oscOver".split(" ");
 

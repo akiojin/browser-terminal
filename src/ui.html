@@ -454,7 +454,7 @@
   /* Two panes side by side (BT-009 FR-33): the terminal of this page on the
      left; on the right this same page once more, in a frame, as a pane —
      its header is not shown — on another session. */
-  html.pane header, html.pane #tabnote { display: none; }
+  html.pane header, html.pane #tabnote:not(.own) { display: none; }
   #panes { flex: 1; display: flex; min-height: 0; min-width: 0; }
   #panes > #termwrap { min-width: 0; }
   #panesplit { flex: none; width: 5px; cursor: col-resize; background: var(--border); touch-action: none; }
@@ -3518,6 +3518,63 @@ function pickRecoverySession(sessions, excludeId) {
   }
   return null;
 }
+// --- The way back to the tab that was on show (BT-009 FR-50; BT-006 FR-31) ------
+// `seat`: the tab this page is on: { id, shown (its hello came), alive,
+// run, assignment, kept (its shell outlives the server's own process),
+// any (the user asked for it whatever runs in it now, or has its shell
+// started anew) }.
+// Is `now` — its entry in the list, or a hello — the start of the shell
+// this page was showing? A tab whose shell ends with the server is another
+// matter: a restart gives it a new shell under the id it had, and the page
+// goes back to it as it always did.
+function seatSame(seat, now) {
+  if (!seat.shown || seat.any || !seat.kept) return true;
+  return !!seat.run && seat.run === now.run && seat.assignment === now.assignment;
+}
+// It is on hold now, and was not when this page saw it last.
+function seatHeld(seat, now) {
+  return !!sessionHeld(now) && !seat.any && (!seat.shown || seat.alive);
+}
+// What to do about `seat`, its connection being gone, as the list of the
+// open tabs stands: "attach"; "other" (another shell runs in it); "restarting"
+// or "stopped" (no shell runs in it now); "gone" (the same, and the page would
+// not go back to another one by itself); "held" (it is on hold: its shell may
+// still run); "absent" (it is not listed, which does not say that it ended).
+function seatVerdict(seat, list) {
+  const now = Array.isArray(list) ? list.find((s) => s && s.id === seat.id) : null;
+  if (!now) return "absent";
+  if (now.restarting) return "restarting";
+  if (sessionHeld(now)) return seatHeld(seat, now) ? "held" : "attach";
+  // (One that was on show without a shell is shown so again.)
+  if (!now.alive) return seat.any || (seat.shown && !seat.alive) ? "attach" : seat.shown && seat.kept ? "gone" : "stopped";
+  return seatSame(seat, now) ? "attach" : "other";
+}
+// What is said of it, over its last screen if it was on show: { title, note }.
+var SEAT_KEPT = "Nothing typed here is sent. ";
+function seatNotice(why, past, shown) {
+  switch (why) {
+    case "ended": return { title: "This session has ended.",
+      note: (shown ? "Its last screen stays here. " : "") + "Choose another tab" + (past ? ", or reopen it from Past sessions." : ".") };
+    case "other": return { title: "Another shell runs in this tab now.",
+      note: SEAT_KEPT + "The one on this screen is gone. Try again opens the tab as it is now." };
+    case "restarting": return { title: "The shell of this tab is being restarted.",
+      note: SEAT_KEPT + "The tab comes back by itself." };
+    case "stopped": return { title: "No shell runs in this tab now.",
+      note: SEAT_KEPT + "The tab comes back by itself when a shell runs in it again. Try again opens it as it is now." };
+    case "gone": return { title: "No shell runs in this tab now.",
+      note: SEAT_KEPT + "The one on this screen is gone. Try again opens the tab as it is now." };
+    case "held": return { title: "This tab is on hold.",
+      note: SEAT_KEPT + "What it ran may still be running. The tab comes back by itself when the server has found it again. Try again opens the tab as it is now, and says why it waits." };
+    case "absent": return { title: "The server does not list this tab now.",
+      note: SEAT_KEPT + "The tab comes back by itself if it is listed again. It may also be gone for good: another tab can be chosen." };
+    case "starting": return { title: "The server is not ready yet.",
+      note: SEAT_KEPT + "The tab comes back by itself." };
+    case "signin": return { title: "The sign-in has run out.",
+      note: SEAT_KEPT + "Reload the page and enter the token again." };
+    default: return { title: "The server did not answer.",
+      note: SEAT_KEPT + "The tab comes back by itself when it does." };
+  }
+}
 // --- "Copy history": what is not in the copy (Issue #140 B2) -------------------
 // `dropped`: lines the page no longer holds (they went at its limit).
 // `unloaded`: bytes of older history the server has and the page has not
@@ -3705,7 +3762,7 @@ function loadingView(l, now) {
     view.title = l.error || "The session could not be loaded.";
     view.note = l.note || "";
     if (l.wasUpdating) view.note = (view.note + " " + updateRecovery(l.tray)).trim();
-    view.retry = true;
+    view.retry = !l.final;
     return view;
   }
   if (l.state === "done") { view.title = "Ready"; return view; }
@@ -3725,9 +3782,9 @@ function loadingView(l, now) {
     view.note = "No progress for " + Math.floor(quiet / 1000) + " s — this may be stuck. It is still being waited for.";
   } else {
     const secs = Math.floor(Math.max(0, now - l.since) / 1000);
-    view.note = l.updating && secs >= 120
+    view.note = ((l.updating ? SEAT_KEPT : "") + (l.updating && secs >= 120
       ? secs + " s — Still waiting for the server. " + updateRecovery(l.tray)
-      : secs >= 1 ? secs + " s" : "";
+      : secs >= 1 ? secs + " s" : "")).trim();
   }
   return view;
 }
@@ -7244,7 +7301,7 @@ function loadBegin() {
              error: "", note: "", shown: false, shownAt: 0, updating: false };
   } else {
     load.phase = "connect"; load.open = false; load.done = 0;
-    if (load.state === "failed") load.note = "Trying again…";
+    if (load.state === "failed") load.note = seatTrying();
   }
   load.updating = serverUpdating();
   if (load.updating) load.state = "busy";
@@ -7340,6 +7397,165 @@ function resetRecovery() {
   fallbackCount = 0;
   updatingUntil = 0;
 }
+// --- the tab on show, when its connection breaks (BT-009 FR-50) ----------------
+// The page goes back to that tab, to the shell it was showing, and to no
+// other. The recovery above, which may land on another tab, is for a page
+// that has shown none yet (one opened on an id that is gone).
+let seat = null;       // the tab this page is on (see seatSame); null: none yet
+let seatState = "";    // "lost": its connection broke; "ended": its shell ended meanwhile
+let seatWhy = "";      // what the last look at the list said (seatVerdict)
+let seatBack = false;  // it came back, and the user has not gone on in it yet
+let seatSlow = false;  // the quick tries are used up: looked at with each poll of the list
+let seatTurn = 0;      // counts the looks: one that was overtaken is void
+let seatDropped = false; // something was typed while it was lost
+let seatAsking = false; // the past sessions are being asked for
+const SEAT_QUICK = 5;  // tries with growing delays (15.5 s in all)
+function seatSet(next) {
+  seat = next;
+  seatSay("", "");
+  seatBack = seatSlow = false;
+  seatTurn++;
+}
+function seatSay(state, why) {
+  seatState = state;
+  seatWhy = why;
+  // The page around a side pane keeps the pane as long as it has this to say.
+  if (PANE && seat && seat.shown) toOuter({ type: "away", id: seat.id, away: !!state || seatBack });
+}
+function seatNote(why) {
+  // Over the last screen, which stays.
+  seatWhy = why;
+  const notice = seatNotice(why, !!pastSupported, !!seat.shown);
+  loadFail(notice.title, notice.note);
+  load.error = notice.title; // (what holds now, not what went wrong first)
+  load.final = why === "ended";
+  paintLoading();
+}
+function seatTrying() { return (seatState === "lost" ? SEAT_KEPT : "") + "Trying again…"; }
+function seatUnsent() {
+  // The notice went with the break. When something was typed during it, that
+  // it was not sent is said once more.
+  if (seatDropped) tabNote("What was typed while the connection was gone was not sent.", true);
+  seatDropped = false;
+}
+function seatLost() {
+  // Its connection broke, or was refused.
+  if (!seat || seat.id !== sessionId) return;
+  if (seatState !== "lost") seatSay("lost", "");
+  seatBack = false;
+  // What was typed and did not get out is not sent later (a composition in
+  // hand is seen to when it ends).
+  if (!composing) { if (ime.value) seatDropped = true; ime.value = ""; }
+}
+function seatHello(msg) {
+  // The tab is on show (again).
+  const back = seatState === "lost" && seat.id === msg.id && seat.shown;
+  seatSet({ id: msg.id, shown: true, alive: msg.alive !== false, run: msg.run, assignment: msg.assignment, kept: msg.kept === true, any: false });
+  if (back) { seatBack = true; seatSay("", ""); seatUnsent(); }
+  seatDropped = false;
+}
+function seatResumed() {
+  // Its stream goes on where it stopped: the same shell, the same screen.
+  if (seatState !== "lost") return;
+  seatSlow = false;
+  seatTurn++;
+  seatBack = true;
+  seatSay("", "");
+  seatUnsent();
+}
+function seatUsed() {
+  // The user goes on in it: from here on it is closed as any tab is (FR-49).
+  if (!seatBack) return;
+  seatBack = false;
+  seatSay(seatState, seatWhy);
+}
+function seatEnded() {
+  // Its shell ended while the user could not see it: said, and no other
+  // tab is put in its place.
+  dropSocket();
+  resetRecovery();
+  seatBack = seatSlow = false;
+  seatTurn++;
+  seatSay("ended", "ended");
+  setStatus("session ended", false);
+  seatNote("ended");
+}
+function seatPlan() {
+  if (seatState !== "lost" || reconnectTimer) return;
+  if (load && load.state === "failed" && !load.note) { load.note = seatTrying(); paintLoading(); }
+  if (reconnectAttempts >= SEAT_QUICK) { seatSlow = true; return; }
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    seatLook();
+  }, reconnectDelayMs(reconnectAttempts++));
+}
+async function seatLook() {
+  // Ask for the list, then see about the tab. The user may pick another
+  // tab meanwhile, and another look may begin: then this one is void.
+  if (restoreHeld || seatState !== "lost" || ws) return;
+  const turn = ++seatTurn, gen = attachGen, seq = ++sessionListSeq;
+  const over = () => turn !== seatTurn || gen !== attachGen || restoreHeld;
+  let list = null, why = "silent", updating = false;
+  try {
+    const res = await fetchWithin("/sessions" + authQuery());
+    if (res.ok) {
+      const answered = await res.json();
+      if (over()) return;
+      if (res.headers.get("x-bt-restore-pending") === "1") { showRestoreHold(answered); return; }
+      if (Array.isArray(answered)) list = answered;
+    } else if (res.status === 401) { why = "signin"; if (!over()) notLetIn(); }
+    else if (res.status === 503) {
+      why = "starting";
+      updating = !!((await res.json().catch(() => null)) || {}).updating;
+    }
+  } catch (e) { /* unreachable */ }
+  if (over()) return;
+  sessionListHeard = Math.max(sessionListHeard, seq);
+  if (list) { seatJudge(list); return; }
+  if (updating) { noteUpdating(); planReconnect(); return; }
+  seatNote(why);
+  seatPlan();
+}
+async function seatJudge(list) {
+  const turn = ++seatTurn, gen = attachGen;
+  const why = seatVerdict(seat, list);
+  if (why === "attach") { connect(); return; }
+  if (why === "restarting") seat.any = true; // (the shell it gets then is the one asked for: BT-011 FR-14)
+  if (why === "absent" && pastSupported !== false) {
+    // Among the past sessions: it ended. Not there either: not known.
+    seatAsking = true;
+    const answered = await refreshPast().finally(() => { seatAsking = false; });
+    if (turn !== seatTurn || gen !== attachGen || restoreHeld) return;
+    if (answered && pastSupported && pastList.some((s) => s && s.id === seat.id)) { seatEnded(); return; }
+  }
+  setStatus("disconnected", false);
+  seatNote(why);
+  seatPlan();
+}
+function seatPolled(list, gen, why) {
+  // The poll of the list (null: no list came, and why), once the quick
+  // tries are used up. A page nobody sees waits until it is seen.
+  if (seatState !== "lost" || !seatSlow || seatAsking || ws || reconnectTimer || restoreHeld || gen !== attachGen || document.hidden) return;
+  if (list) seatJudge(list);
+  else if (seatWhy !== why) seatNote(why);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden || seatState !== "lost" || ws) return;
+  if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+  seatLook();
+});
+// A sign-in that ran out takes this page away (notLetIn): what it was on
+// is kept for the page that comes after the sign-in, in this window only.
+const SEAT_KEY = "bt_seat";
+function seatKeep() {
+  if (seat && seat.shown && !PANE) try { sessionStorage.setItem(SEAT_KEY, JSON.stringify(seat)); } catch { /* storage unavailable */ }
+}
+function seatTake() {
+  let kept = null;
+  try { kept = JSON.parse(sessionStorage.getItem(SEAT_KEY)); sessionStorage.removeItem(SEAT_KEY); } catch { /* none */ }
+  if (PANE) return sessionId ? { id: sessionId, shown: false } : null; // (a pane shows no other tab)
+  return kept && kept.id && kept.id === sessionId ? kept : null;
+}
 // A hold is a completed restore result, including when no names could
 // be recovered. Never treat it as a lost tab or discard cached screens.
 let restoreHeld = false;
@@ -7367,8 +7583,9 @@ function showRestoreHold(list) {
   dialog.showModal();
 }
 function planReconnect() {
-  if (restoreHeld || reconnectTimer) return;
+  if (restoreHeld || reconnectTimer || seatState === "ended") return;
   const updating = serverUpdating();
+  if (seatState === "lost" && !updating) { seatPlan(); return; }
   if (!updating && fallbackCount > 3) {
     // Exhausted: the Reconnect button (and the loading display's) retries manually.
     if (load && load.state === "failed") { load.note = "Gave up after several tries. Is the server running?"; paintLoading(); }
@@ -7381,6 +7598,7 @@ function planReconnect() {
     reconnectTimer = null;
     // During an update: the same id, as often as it takes.
     if (serverUpdating() && sessionId) { deadSession = false; connect(); return; }
+    if (seatState === "lost") { seatLook(); return; }
     if (deadSession || sameIdTried || (!sessionId && !newSessionWanted)) fallbackAttach();
     else { sameIdTried = true; connect(); }
   }, delay);
@@ -7540,6 +7758,7 @@ function showNoSession() {
   // way until the user opens a session (+) or reopens a past one.
   dropSocket();
   resetRecovery();
+  seatSet(null);
   sessionId = null;
   activeToSay = null;
   streamSession = null;
@@ -7609,6 +7828,9 @@ function connect() {
     // hello discards them). With a count to go on from they are not: the
     // server will send only what follows them.
     if (!streamSession) resetOutputQueue();
+    // (As in dropSocket. There may be no other connection to do it.)
+    if (pasteHeld) pasteAnswered(false);
+    seatLost();
     if (serverUpdating()) { setStatus(UPDATING_STATUS, null); loadUpdating(); }
     else { setStatus("disconnected", false); loadFail("The connection was lost."); }
     planReconnect();
@@ -7636,6 +7858,7 @@ function connect() {
         if (streamDecoder) decoder = streamDecoder;
         inputGuardUntil = 0;
         resetRecovery();
+        seatResumed();
         errorAlertArmed = false;
         setStatus("connected — " + (currentLabel || ""), true);
         loadDone(); // the screen on show is up to date but for what follows
@@ -7653,8 +7876,20 @@ function connect() {
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "session") {
+          const now = seatState === "lost" && seat.id === msg.id ? seatVerdict(seat, [msg]) : "";
+          if (now === "other" || now === "gone" || now === "held") {
+            // The list said otherwise a moment ago. Nothing of this shell
+            // is shown under the other one's screen, and nothing is typed
+            // into it, unless the user says so.
+            dropSocket();
+            seatSlow = true;
+            setStatus("disconnected", false);
+            seatNote(now);
+            return;
+          }
           inputGuardUntil = 0; // the switch has settled (Issue #78)
           resetRecovery();
+          seatHello(msg);
           errorAlertArmed = false;
           sessionId = msg.id;
           castSupported = msg.cast === true;
@@ -7773,6 +8008,10 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
+        } else if (msg.type === "renewed") {
+          // It gets another shell now, on somebody's word: that one is gone
+          // back to, when this connection has been closed for it.
+          if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).
           tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
@@ -7829,6 +8068,7 @@ var castSupported = false;
 // so that a session into which nothing else went counts as one nobody
 // typed into (BT-003 FR-82); a server that does not know it reads past it.
 function sendInput(data, typed, auto, asked) {
+  if (typed && data && seatState === "lost") seatDropped = true; // (before anything below gives up on it)
   if (ws !== inputSocket) return false;
   if (readOnlySession(sessionList.find((s) => s.id === sessionId))) return false;
   if (typed) sayTyped = true; // (its echo is not read out: BT-009 FR-42)
@@ -7850,6 +8090,7 @@ function sendInput(data, typed, auto, asked) {
       }
     }
     ws.send(JSON.stringify(frame));
+    if (typed) seatUsed();
     return true;
   }
   // Not sent, and said (Issue #120): there is a session, no connection to
@@ -8066,10 +8307,11 @@ ime.addEventListener("input", () => {
   if (composing) return;
   if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
   if (ime.value) {
-    // Clear only on a successful send: while disconnected, the text stays
-    // in the field and goes out with the next input event after recovery
-    // instead of vanishing without a trace.
-    if (sendInput(ime.value, true)) { ime.value = ""; if (viewOffset) { viewOffset = 0; requestRender(); } }
+    // Sent now or not at all: text that stayed in the field would go out
+    // with the first key after the connection is back, long after it was
+    // meant (BT-009 FR-50). That it was not sent is said on the screen.
+    if (sendInput(ime.value, true) && viewOffset) { viewOffset = 0; requestRender(); }
+    ime.value = "";
   }
 });
 let compositionOwner;
@@ -8080,12 +8322,14 @@ ime.addEventListener("compositionend", (e) => {
   preeditText = "";
   requestRender();
   if (inputGuarded() || inputReadOnly()) { ime.value = ""; return; } // stray switch or read-only text
-  if (compositionOwner !== inputOwner()) { ime.value = ""; return; }
-  if (e.data && !sendInput(e.data, true)) {
-    ime.value = e.data; // undelivered: the next input event retries it
-  } else {
+  if (compositionOwner !== inputOwner()) {
+    // (Begun before the connection broke: the shell on show may be a new one.)
+    if (e.data && (seatState === "lost" || seatBack)) { seatDropped = true; if (seatBack) seatUnsent(); }
     ime.value = "";
+    return;
   }
+  if (e.data) sendInput(e.data, true);
+  ime.value = ""; // (sent or not: as above)
 });
 // --- the clipboard -----------------------------------------------------------
 // Text as it is copied out of the terminal: no spaces after a line's last
@@ -8873,6 +9117,7 @@ var tabsQEl = document.getElementById("tabsq");
 var tabsListEl = document.getElementById("tabslist");
 var tabsPicked = null;       // the id of the row that is chosen
 var tabsFor = "go";          // what a chosen tab is for: "go" to it, or show it to the "side"
+var sideAway = false;        // the side pane says that it lost its tab, or has just got it back
 var sideId = null;           // the session in the side pane (BT-009 FR-33); null: one pane
 const pastErrEl = document.getElementById("pasterr");
 // Operation keys are kept only in this page's memory, never in a URL or web storage.
@@ -8970,6 +9215,7 @@ let pastList = [];         // the last list /past-sessions answered
 let pastRetentionDays = 0;  // how long the server keeps a past session
 let sessionListSeq = 0;     // numbers the list requests, in the order they were made
 let sessionListShown = 0;   // the request whose answer the tabs show
+let sessionListHeard = 0;   // the newest request that is known to have succeeded or failed
 let tabsSignature = "";
 let pastSignature = "";
 // The previews of the past sessions (BT-003 FR-58), by id: asked for one
@@ -8996,6 +9242,7 @@ let notLetInSeen = false;
 function notLetIn() {
   if (notLetInSeen || PANE) return;
   notLetInSeen = true;
+  seatKeep();
   location.reload();
 }
 // A request to the server is waited for this long and no longer (Issue
@@ -9256,10 +9503,12 @@ function paintTabMarks() {
 // while (FR-69).
 const tabNoteEl = document.getElementById("tabnote");
 let tabNoteTimer = null;
-function tabNote(text) {
+// `own`: about this page's own connection, so a side pane shows it too.
+function tabNote(text, own) {
   clearTimeout(tabNoteTimer);
+  tabNoteEl.classList.toggle("own", !!own);
   document.getElementById("tabnotetext").textContent = text || "";
-  document.getElementById("tabnotepast").hidden = !pastSupported;
+  document.getElementById("tabnotepast").hidden = !pastSupported || !!own;
   tabNoteEl.hidden = !text;
   if (text) tabNoteTimer = setTimeout(() => tabNote(""), 12000);
 }
@@ -9356,6 +9605,7 @@ function switchToSession(id, chosen = true) {
   // Its screen as it was left (or an empty one), at once; the attach
   // brings it up to date.
   showScreen(id);
+  seatSet({ id, shown: false });
   sessionId = id; newSessionWanted = false; errorAlertArmed = true; resetRecovery(); connect();
   // Its group remembers it (BT-003 FR-84): known here at once, and said to
   // the server when the attach has settled — the server saves on hearing
@@ -9389,6 +9639,7 @@ function openNewSession(profile, cwdOf, group) {
   newProfile = profile === undefined ? viewChoice(profileView) : profile;
   newCwdOf = cwdOf || null;
   newGroup = group || (here ? here.id : null);
+  seatSet(null);
   sessionId = null; newSessionWanted = true; errorAlertArmed = true; resetRecovery(); connect();
   paintHistoryBar();
   renderTabs();
@@ -9398,6 +9649,9 @@ function leaveClosedTab(sock) {
   // The server said the attached session's tab was closed. `sock` is the
   // connection it said so on: a message of an older connection is void.
   if (ws !== sock || !sessionId) return;
+  // Closed right after it came back, before the user went on in it: as if
+  // it had ended while it was away (FR-50).
+  if (seatBack) { seatEnded(); refreshSessions(); refreshPast(); return; }
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   // A group close sends the same frame as a single close. Invalidate older
@@ -9474,6 +9728,7 @@ async function closeTabNow(id, sure) {
       return;
     }
     const wasActive = id === sessionId;
+    if (wasActive) seatUsed(); // (the user closes it here: that is no surprise)
     // The connection to the session stays up while the answer is waited
     // for (Issue #120): let go first, as it used to be, a request that got
     // no answer left the page with a session nothing reached any more —
@@ -9522,6 +9777,7 @@ async function closeTabNow(id, sure) {
       if (next) switchToSession(next);
       else showNoSession();
     }
+    if (id === sideId) closeSide(document.activeElement === sideFrame); // (closed from here: nothing for the pane to say — FR-50)
     // Gone from the strip now, not with the next answer of the list.
     sessionList = sessionList.filter((s) => s.id !== id);
     await refreshSessions();
@@ -10113,10 +10369,12 @@ async function deleteGroup(id) {
       const credential = operationCredential(key);
       if (credential) keys[key] = credential.key;
     }
+    if (data.sessions.includes(sessionId)) seatUsed(); // (closed from here: that is no surprise)
     result = await rowRequest("POST", path + "/close", { confirmation: data.confirmation, keys }, "close the group");
   } else {
     result = await rowRequest("DELETE", path, undefined, "delete the empty group");
   }
+  if (result && result.ok && data.sessions.includes(sideId)) closeSide(document.activeElement === sideFrame); // (as in closeTabNow)
   await refreshSessions();
   refreshPast();
   if (result.status === 409) {
@@ -10349,6 +10607,11 @@ async function refreshSessions() {
   // arrive out of order: an answer older than the one already shown is
   // dropped, or a tab closed in between would come back for a while.
   const seq = ++sessionListSeq;
+  const gen = attachGen;
+  // (A failure is told unless a newer request is over: one that is only on
+  // its way does not count, or a silent server, whose requests run out later
+  // than the next poll begins, would never be told of.)
+  const missed = (why) => { if (seq > sessionListHeard) { sessionListHeard = seq; seatPolled(null, gen, why); } };
   try {
     // The groups with the tabs (Issue #169). A server without groups
     // (404) is not asked again; an answer that did not come leaves the
@@ -10359,7 +10622,7 @@ async function refreshSessions() {
     ]);
     if (res.status === 401) notLetIn();
     if (res.ok || res.status === 503) serverHasTray = res.headers.get("x-bt-tray") === "1";
-    if (!res.ok) return false;
+    if (!res.ok) { missed(res.status === 503 ? "starting" : res.status === 401 ? "signin" : "silent"); return false; }
     const list = await res.json();
     let groups = null;
     if (groupsRes && groupsRes.status === 404) { groupsOff = true; groups = []; }
@@ -10371,6 +10634,7 @@ async function refreshSessions() {
     }
     if (restoreHeld || seq < sessionListShown) return false;
     sessionListShown = seq;
+    sessionListHeard = Math.max(sessionListHeard, seq);
     if (res.headers.get("x-bt-restore-pending") === "1") {
       showRestoreHold(list);
       return false;
@@ -10404,8 +10668,17 @@ async function refreshSessions() {
       updateTitle();
       updateControlStates();
     }
+    // (As in seatJudge. Once the restart is over, the shell it left — a new
+    // one, or the old one if it did not happen — is the one gone back to.
+    // What the user asked for on the way back holds until the hello.)
+    if (cur && ws && seat && seat.id === cur.id) {
+      if (cur.restarting) seat.any = true;
+      // (A list that was asked for before the word of a new shell may not know it.)
+      else if (seat.any && seatState !== "lost" && seq > (seat.after || 0)) { seat.run = cur.run; seat.assignment = cur.assignment; seat.kept = cur.kept === true; seat.any = false; }
+    }
+    seatPolled(sessionList, gen);
     return true;
-  } catch (e) {}
+  } catch (e) { missed("silent"); }
   return false;
 }
 // Poll the session list so the tabs follow sessions created, exited or
@@ -11692,11 +11965,13 @@ function applySplit() {
 }
 function paintSide() {
   const s = sideId ? sessionList.find((x) => x.id === sideId) : null;
+  if (!s && sideAway) return; // (not listed: named as it was)
   const text = s ? sessionTabTip(s) : "";
   if (sideName.textContent !== text) { sideName.textContent = text; sideName.title = text; }
 }
 function openSide(id) {
   if (PANE || !sidePaneCan(sessionList, sessionId, id)) return;
+  if (id !== sideId) sideAway = false;
   if (id !== sideId) sideFrame.src = "/" + authQuery() + "&pane=1&session=" + encodeURIComponent(id);
   sideId = id;
   try { sessionStorage.setItem(SIDE_KEY, id); } catch (e) { /* (not kept over a reload) */ }
@@ -11711,6 +11986,7 @@ function openSide(id) {
 function closeSide(refocus) {
   if (!sideId) return;
   sideId = null;
+  sideAway = false;
   try { sessionStorage.removeItem(SIDE_KEY); } catch (e) { /* */ }
   sideFrame.src = "about:blank";
   sidePane.hidden = true;
@@ -11734,7 +12010,10 @@ var sideWanted = null;
 if (!PANE) try { sideWanted = sessionStorage.getItem(SIDE_KEY); } catch (e) { /* */ }
 function sideKeep() {
   if (PANE) return;
-  if (sideId && !sidePaneCan(sessionList, sessionId, sideId)) closeSide(document.activeElement === sideFrame);
+  // (A pane that lost its tab keeps its last screen, and the typing with it:
+  // closed, it would hand what is typed to the tab on the left — FR-50.)
+  if (sideId && sideAway && sessionId && sideId !== sessionId) paintSide();
+  else if (sideId && !sidePaneCan(sessionList, sessionId, sideId)) closeSide(document.activeElement === sideFrame);
   else if (sideId) paintSide();
   else if (sideWanted && sessionId && sessionList.length) {
     const id = sideWanted;
@@ -11802,6 +12081,7 @@ window.addEventListener("message", (e) => {
   }
   if (e.source !== sideFrame.contentWindow || !sideId) return;
   if (msg.type === "key" && typeof msg.action === "string") runTabKey(msg.action, true);
+  else if (msg.type === "away" && msg.id === sideId) sideAway = msg.away === true;
   else if (msg.type === "closed" && msg.id === sideId) refreshSessions(); // (its tab was closed: the list says so, and the pane goes)
   else if (msg.type === "focus") paintSideFocus();
 });
@@ -11942,6 +12222,16 @@ function retryNow() {
   if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
   reconnectAttempts = 0;
   fallbackCount = 0;
+  if (seatState) {
+    if (seatState === "ended") { refreshSessions(); return; }
+    // What the page would not do by itself: open the tab whatever runs in it.
+    if (seatWhy === "other" || seatWhy === "stopped" || seatWhy === "gone" || seatWhy === "held") seat.any = true;
+    dropSocket();
+    seatSlow = false;
+    if (load && load.state === "failed") { load.note = seatTrying(); paintLoading(); }
+    seatLook();
+    return;
+  }
   if (deadSession || (!sessionId && !newSessionWanted)) fallbackAttach();
   else { sameIdTried = false; connect(); }
 }
@@ -11953,6 +12243,8 @@ render();
 // The session the page was opened with, or a new one if it was opened
 // with session=new; otherwise one that is open already (the fallback
 // picks it), and none is started.
+const seatBefore = seatTake();
+if (seatBefore) { seatSet(seatBefore); if (seat.shown) seatSay("lost", ""); }
 if (sessionId || newSessionWanted) connect();
 else { loadBegin(); fallbackAttach(); }
 refreshSessions();
