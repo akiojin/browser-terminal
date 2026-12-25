@@ -463,6 +463,8 @@ struct Resident {
     tray: Arc<Service>,
     /// The items picked in the tray's menu.
     picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
+    /// What was picked while everything was being handed over (never Quit).
+    picked: std::collections::VecDeque<ItemId>,
     /// The server has served and stopped before in this process.
     again: bool,
     /// Known before the first shell exists.
@@ -627,6 +629,7 @@ fn enter(args: &Args) -> Resident {
         kept: None,
         handed_over: None,
         quit_picked: false,
+        picked: Default::default(),
     }
 }
 
@@ -654,7 +657,8 @@ async fn while_stopped(resident: &mut Resident) -> bool {
             _ = &mut interrupt => return false,
             never = &mut measuring => match never {},
             never = &mut counting => match never {},
-            pick = resident.picks.recv() => pick,
+            pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => pick,
+            pick = resident.picks.recv(), if resident.picked.is_empty() => pick,
         };
         match pick {
             Some(ItemId::Start) => return true,
@@ -1238,8 +1242,6 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
     };
     tokio::pin!(ends_after_trial);
-    // Picked while an update was being tried.
-    let mut picked = std::collections::VecDeque::new();
     let stop = loop {
         if restart::asked_to_end() {
             break Stop::Asked(Ok(()));
@@ -1250,8 +1252,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             _ = &mut ends_after_trial => break Stop::Asked(Ok(())),
             Some((why, predecessor_gone)) = gave_up.recv() => break Stop::GaveUp { why, predecessor_gone },
             Some(request) = handover_rx.recv() => Event::Handover(request),
-            pick = async { picked.pop_front() }, if !picked.is_empty() => Event::Picked(pick.expect("there is one")),
-            Some(pick) = resident.picks.recv(), if picked.is_empty() => Event::Picked(pick),
+            pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => Event::Picked(pick.expect("there is one")),
+            Some(pick) = resident.picks.recv(), if resident.picked.is_empty() => Event::Picked(pick),
         };
         let request = match event {
             Event::Handover(request) => request,
@@ -1336,8 +1338,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         end_service = tokio::sync::oneshot::channel().0;
         port_hold = None;
         let left = left.map_err(|e| format!("not everything that runs could be handed over: {e}"));
-        // Whoever asks for the end meanwhile is heard (BT-002 FR-49).
-        let quit = Arc::new(AtomicBool::new(false));
+        // Whoever asks for the end meanwhile is heard (BT-002 FR-49). (Or had
+        // asked for it already, when this process had only just been tried.)
+        let quit = Arc::new(AtomicBool::new(trial_asked.load(Ordering::Acquire)));
         // The run on record, for an update.
         let (mut attempt, run_id) = match request {
             Handover::Update(request) => {
@@ -1377,7 +1380,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 handed = &mut attempt => break handed.unwrap_or_else(|e| Err(e.to_string())),
                 _ = &mut interrupt, if !ends => {}
                 Some(pick) = resident.picks.recv() => if pick != ItemId::Quit {
-                    picked.push_back(pick);
+                    resident.picked.push_back(pick);
                     continue;
                 },
             }
