@@ -6,6 +6,7 @@
     debug_assertions,
     any(windows, target_os = "macos")
 ))]
+use browser_terminal::update::local;
 use bt_install::{
     layout,
     selection::{self, Selection, Slot},
@@ -21,6 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+
+#[path = "support/terminal.rs"]
+mod terminal;
 
 const TOKEN: &str = "kept-e2e-0123456789abcdef0123456789abcdef";
 
@@ -202,6 +206,36 @@ impl Product {
     fn log(&self) -> String {
         fs::read_to_string(self.dir.join("log.txt")).unwrap()
     }
+    /// A command of the product, on no terminal.
+    fn run(&self, config: &std::path::Path, args: &[&str]) -> (String, i32) {
+        let mut command = Command::new(layout::product_path(&self.dir.join("install"), Slot::A));
+        command.args(args).arg("--config").arg(config);
+        command.env_remove("BROWSER_TERMINAL_SESSION").stdin(Stdio::null());
+        // Without a terminal, also where the tests have one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: safe to call between fork and exec.
+            unsafe { command.pre_exec(|| { libc::setsid(); Ok(()) }) };
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 8;
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        let out = command.output().unwrap();
+        let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned()).concat();
+        (text, out.status.code().unwrap())
+    }
+    /// With the key that its lock was given out with.
+    fn close_locked(&self, id: &str, lock: &serde_json::Value) {
+        let close = |key: Option<&str>| {
+            let (address, path) = (format!("127.0.0.1:{}", self.port), format!("/sessions/{id}/close"));
+            local::request_with(&address, "POST", &path, TOKEN, key, None, Duration::from_secs(30)).unwrap().status
+        };
+        assert_eq!((close(None), close(lock["key"].as_str())), (409, 200));
+    }
     fn nothing_is_left(&self) {
         self.wait("something was left of the terminals", || {
             !self.dir.join("pty-supervisor").exists()
@@ -381,6 +415,13 @@ fn a_tab_is_the_same_with_its_terminal_kept() {
 #[test]
 fn a_tab_without_a_holder_leaves_no_trace_of_one() {
     lines(&Product::new(false));
+}
+
+fn everything(dir: &std::path::Path, all: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        all.push(entry.path());
+        everything(&entry.path(), all);
+    }
 }
 
 fn end(pid: u32) {
@@ -1009,6 +1050,10 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
     // It answers before bt has given up: the shell comes to its tab, and gets
     // what was typed meanwhile.
     let (id, holder) = stopped();
+    // Nobody can hand it over yet: no restart, and nothing is changed.
+    let (code, said) = product.call("POST", "/restart", "{}").unwrap();
+    let said = String::from_utf8_lossy(&said).into_owned();
+    assert!(code == 409 && said.contains(&id) && said.contains("being started just now"), "{code} {said}");
     product.type_line(&id, "echo late-$((20 + 1))");
     let longest = silence(&product, || thread::sleep(Duration::from_secs(1)));
     assert!(longest < Duration::from_secs(1), "{longest:?}");
@@ -1051,6 +1096,167 @@ fn a_holder_that_does_not_answer_is_let_go_later() {
         product.wait("it is still there", || !product.seat(&id).exists());
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// BT-006 FR-30: beside a running server, which then ends the tab itself.
+#[test]
+fn an_operator_ends_one_tab_through_the_server_that_has_it() {
+    let product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let (one, other) = (product.open(), product.open());
+    // (One that nobody used is no past session.)
+    product.type_line(&other, "echo used");
+    let pid = product.child.as_ref().unwrap().id();
+    let (all, code) = product.run(&config, &["supervisor", "list"]);
+    assert!(code == 0 && all.contains(&one) && all.contains(&other), "{all}");
+    assert_eq!(all.matches(&format!("the server has it (PID {pid})")).count(), 2, "{all}");
+
+    // A session of another folder whose own server is gone, and whose config
+    // names this server: it is not this server's to end.
+    let mut elsewhere = Product::new(true);
+    let away = elsewhere.open();
+    elsewhere.lose_the_host();
+    let own = fs::read_to_string(elsewhere.dir.join("config.toml")).unwrap();
+    let config_there = elsewhere.dir.join("mixed.toml");
+    fs::write(&config_there, own.replace(&format!("port = {}", elsewhere.port), &format!("port = {}", product.port))).unwrap();
+    let (all, code) = product.run(&config_there, &["supervisor", "stop", &away]);
+    assert!(code == 1 && all.contains(&format!("(PID {pid}) does not have this session")), "{all}");
+    elsewhere.start();
+    assert_eq!(elsewhere.session(&away).unwrap()["alive"], true);
+
+    // The server's own refusals: a lock, and a quit that is not asked there.
+    let lock = product.json("POST", &format!("/api/sessions/{one}/lock"), r#"{"owner":"agent-7"}"#);
+    let (all, code) = product.run(&config, &["supervisor", "stop", &one]);
+    assert!(code == 1 && all.contains("no operation key was given on a terminal"), "{all}");
+    let (all, code) = product.run(&config, &["supervisor", "quit"]);
+    assert!(code == 1 && all.contains(&format!("the server runs (PID {pid})")), "{all}");
+    assert!(product.session(&one).is_some() && lock["key"].is_string());
+
+    let (all, code) = product.run(&config, &["supervisor", "stop", &other]);
+    assert!(code == 0 && all.contains("the server closed its tab"), "{all}");
+    assert!(product.session(&other).is_none() && product.session(&one).is_some());
+    // (Its folder goes a moment after its holder.)
+    product.wait("its place was not cleared", || !product.seat(&other).exists());
+    assert!(product.json("GET", "/past-sessions", "").to_string().contains(&other));
+
+    // With its key, or nothing of it could be cleaned up here.
+    product.close_locked(&one, &lock);
+    product.nothing_is_left();
+}
+
+/// A line of which only the output reads "last-words".
+const LAST_WORDS: &str = if cfg!(windows) { "echo ('last' + '-words')" } else { "echo last''-words" };
+
+/// BT-006 AC-33, BT-010 AC-13: what was ended without a server is found as
+/// that by the next one, and what was not goes on.
+#[test]
+fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
+    let mut product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let [one, locked, other] = [product.open(), product.open(), product.open()];
+    product.type_line(&one, LAST_WORDS);
+    product.wait("no output", || product.text(&one).contains("last-words"));
+    let lock = product.json("POST", &format!("/api/sessions/{locked}/lock"), r#"{"owner":"agent-7"}"#);
+    product.wait("no lock beside it", || fs::read(product.seat(&locked).join("lock")).is_ok_and(|lock| lock != b"null"));
+    product.wait("no recovery records", || product.recorded().len() == 3);
+    thread::sleep(Duration::from_secs(2));
+    let before = [&locked, &other].map(|id| product.pids(id));
+    product.lose_the_host();
+    let (all, code) = product.run(&config, &["supervisor", "stop", &one]);
+    assert!(code == 0 && all.contains("has ended"), "{all}");
+    let (all, code) = product.run(&config, &["supervisor", "stop", &locked]);
+    assert!(code == 1 && all.contains("is locked"), "{all}");
+    product.start();
+    product.wait("it is still open", || product.session(&one).is_none());
+    assert!(product.json("GET", "/past-sessions", "").to_string().contains(&one));
+    // (The server goes on clearing away after that.)
+    product.wait("it was not cleared away", || {
+        let mut there = fs::read_dir(&product.dir).unwrap().flatten();
+        !product.seat(&one).exists() && !there.any(|e| e.file_name().to_string_lossy().contains("release"))
+    });
+    assert_eq!([&locked, &other].map(|id| product.pids(id)), before);
+
+    // All of them: their tabs are open tabs with a new program, and the
+    // lock is still there.
+    product.lose_the_host();
+    let program = layout::product_path(&product.dir.join("install"), Slot::A);
+    let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
+    let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
+    assert!(shown.contains("ended: 2"), "{shown}");
+    let mut left = vec![];
+    everything(&product.dir.join("pty-supervisor"), &mut left);
+    assert!(left.is_empty() && !product.dir.join("pty-supervisor").exists(), "{left:?}");
+    product.start();
+    for id in [&locked, &other] {
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+        assert!(!before.contains(&product.pids(id)));
+    }
+    assert!(product.session(&locked).unwrap()["lock"].is_object());
+    product.close_locked(&locked, &lock);
+}
+
+/// BT-003 FR-86, BT-005 FR-21: a quit without a server leaves an end that
+/// nobody has seen to the next one, and finds out by itself what is gone.
+#[test]
+fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
+    let mut product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let [ended, lost, other] = [product.open(), product.open(), product.open()];
+    product.type_line(&ended, LAST_WORDS);
+    product.wait("no output", || product.text(&ended).contains("last-words"));
+    product.wait("no recovery records", || product.recorded().len() == 3);
+    thread::sleep(Duration::from_secs(2));
+    product.lose_the_host();
+    let (all, code) = product.run(&config, &["supervisor", "stop", &ended]);
+    assert_eq!(code, 0, "{all}");
+    // (Its shell ends with its terminal.)
+    end(product.pids(&lost)[0]);
+    thread::sleep(Duration::from_secs(1));
+    product.wait("it still runs", || {
+        product.run(&config, &["supervisor", "list"]).0.contains("its holder is gone")
+    });
+    let program = layout::product_path(&product.dir.join("install"), Slot::A);
+    let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
+    let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
+    assert!(shown.contains("2 will be ended") && shown.contains("ended: 2") && !shown.contains("NOT confirmed"), "{shown}");
+    assert!(!product.dir.join("pty-supervisor/quit").exists());
+    // Once more: there is nothing to do, and the end is still there.
+    let (all, code) = product.run(&config, &["supervisor", "quit"]);
+    assert!(code == 0 && all.contains("nothing had to be ended"), "{all}");
+    product.start();
+    product.wait("it is open", || product.session(&ended).is_none());
+    assert!(product.json("GET", "/past-sessions", "").to_string().contains(&ended));
+    for id in [&lost, &other] {
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+    }
+}
+
+/// A program that outlives its holder is not one that has ended.
+#[cfg(unix)]
+#[test]
+fn a_quit_does_not_take_a_program_without_its_holder_for_gone() {
+    let mut product = Product::new(true);
+    let config = product.dir.join("config.toml");
+    let id = product.open();
+    product.type_line(&id, "trap '' HUP; echo t$((1 + 1)); exec sleep 600");
+    product.wait("no trap", || product.text(&id).contains("t2"));
+    thread::sleep(Duration::from_secs(1));
+    let [holder, program] = product.pids(&id);
+    product.lose_the_host();
+    end(holder);
+    let program_file = layout::product_path(&product.dir.join("install"), Slot::A);
+    let quit = || {
+        let args = ["supervisor", "quit", "--config", config.to_str().unwrap()].map(String::from);
+        terminal::on_a_terminal(&product.dir, program_file.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"))
+    };
+    let shown = quit();
+    assert!(shown.contains("ended: 0") && shown.contains(&format!("NOT confirmed to have ended: {id}")), "{shown}");
+    assert!(product.seat(&id).join("intent").is_file() && !product.dir.join("pty-supervisor/quit").exists());
+    end(program); // (it was still there)
+    let shown = quit();
+    assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed to"), "{shown}");
+    product.start();
+    assert_eq!(product.session(&id).unwrap()["alive"], true);
 }
 
 /// The holder is lost while the host is there: the tab is over, and nothing

@@ -1,5 +1,6 @@
-//! Updates while the terminals are kept (BT-004 FR-28, BT-002 FR-46/47,
-//! BT-001 AC-5): the real thing, as in the rest of this file.
+//! Updates and restarts while the terminals are kept (BT-004 FR-28, BT-002
+//! FR-46/47, BT-001 AC-5, BT-006 AC-33): the real thing, as in the rest of
+//! this file.
 use super::*;
 
 const KEEP: (&str, &str) = ("BT_DEBUG_KEEP_TERMINALS", "1");
@@ -350,10 +351,36 @@ fn a_tab_closed_just_before_an_update_does_not_come_back() {
 #[cfg(unix)]
 #[test]
 fn what_a_program_has_not_read_yet_is_there_after_an_update() {
+    not_read_yet("candidate:ready", |kept, host, fails| {
+        let world = &kept.0;
+        world.releases.publish("0.5.1", Wrong::Nothing);
+        let (code, answer) = world.apply();
+        assert_eq!(code, 202, "{answer}");
+        if fails {
+            wait_for("the old version again", Duration::from_secs(90), || {
+                host.output().contains("service resumed")
+            });
+        } else {
+            world.wait_serving("0.5.1");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_program_has_not_read_yet_is_there_after_a_restart() {
+    not_read_yet("successor:before-ready", |kept, _, fails| {
+        let (said, code) = restart(&kept.0);
+        assert_eq!(code, i32::from(fails), "{said}");
+    });
+}
+
+#[cfg(unix)]
+fn not_read_yet(point: &str, change: impl Fn(&Kept, &Host, bool)) {
     for fails in [false, true] {
         let kept = Kept(World::with_shell(Some("/bin/sh".into())));
         let world = &kept.0;
-        let die = ("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready");
+        let die = ("BT_DEBUG_UPDATE_DIE_AT", point);
         let env = [KEEP, die];
         let host = world.start_host(&env[..if fails { 2 } else { 1 }]);
         world.wait_serving(OLD);
@@ -373,16 +400,7 @@ fn what_a_program_has_not_read_yet_is_there_after_an_update() {
             let line = format!("{n:04}{}", "x".repeat(996));
             assert_eq!(world.exec_line(&id, &line).status, 200);
         }
-        world.releases.publish("0.5.1", Wrong::Nothing);
-        let (code, answer) = world.apply();
-        assert_eq!(code, 202, "{answer}");
-        if fails {
-            wait_for("the old version again", Duration::from_secs(90), || {
-                host.output().contains("service resumed")
-            });
-        } else {
-            world.wait_serving("0.5.1");
-        }
+        change(&kept, &host, fails);
         fs::write(&go, "").unwrap();
         wait_for("the program to have read", Duration::from_secs(30), || {
             let text = world.transcript(&id);
@@ -426,7 +444,13 @@ impl<'a> Counts<'a> {
     }
     /// How far it is.
     fn now(&self) -> u32 {
-        *numbers(&self.world.transcript(self.id)).last().unwrap()
+        // (A server that has just come has nothing of it for a moment.)
+        let mut last = None;
+        wait_for("a number", Duration::from_secs(30), || {
+            last = numbers(&self.world.transcript(self.id)).last().copied();
+            last.is_some()
+        });
+        last.unwrap()
     }
     /// It printed on up to here, goes on, and ends when it is told to: every
     /// number is there, once and in its order.
@@ -484,4 +508,161 @@ fn a_program_prints_on_while_an_update_is_applied() {
         assert!(!text.contains("restored"));
         kept.close();
     }
+}
+
+/// `browser-terminal restart` and what it says.
+fn restart(world: &World) -> (String, i32) {
+    let product = layout::product_path(&world.install, world.selection().0);
+    let out = Command::new(product)
+        .args(["restart", "--config"])
+        .arg(&world.config)
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].map(|b| String::from_utf8_lossy(&b).into_owned());
+    (text.concat(), out.status.code().unwrap())
+}
+
+/// An explicit restart is no update: another process of the same version, the
+/// same programs, and nothing selected.
+#[test]
+fn restarts_in_a_row_end_nothing_that_is_kept() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (mut host, before) = world.host_with_two_tabs(&[KEEP]);
+    let (shells, selection) = (kept.shells(), world.selection());
+    let page = world.attach(&before[0].0);
+    // (On Windows that is not the process that was started, but its child.)
+    let mut pid = world.wait_serving(OLD);
+    for n in 1..=2 {
+        let (said, code) = restart(world);
+        assert_eq!(code, 0, "{said}\n{}", host.output());
+        let next = world.wait_serving(OLD);
+        assert_ne!(next, pid);
+        assert!(said.contains(&format!("PID {pid} has handed over to PID {next}")), "{said}");
+        pid = next;
+        kept.goes_on(&before, &shells, &format!("after restart {n}"));
+    }
+    wait_for("the page to be closed", Duration::from_secs(10), || page.closed());
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    assert_eq!(world.selection(), selection);
+    assert_eq!(kept.holders(), 1);
+    for (id, _, _) in &before {
+        let text = world.transcript(id);
+        for line in ["after restart 1", "after restart 2"] {
+            assert_eq!(text.matches(&format!("got: {line}")).count(), 1, "{text}");
+        }
+    }
+    // An update after it is the usual one.
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    world.wait_serving("0.5.1");
+    kept.goes_on(&before, &shells, "after the update");
+    kept.close();
+}
+
+/// The successor does not come up: the same server has the same terminals.
+#[test]
+fn a_restart_that_fails_ends_nothing_that_is_kept() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (host, before) = world.host_with_two_tabs(&[KEEP, ("BT_DEBUG_UPDATE_DIE_AT", "successor:before-ready")]);
+    let (shells, pid) = (kept.shells(), world.wait_serving(OLD));
+    for n in 1..=2 {
+        let (said, code) = restart(world);
+        assert!(code == 1 && said.contains("goes on as before"), "{said}");
+        assert_eq!(world.wait_serving(OLD), pid, "{}", host.output());
+        kept.goes_on(&before, &shells, &format!("attempt {n}"));
+    }
+    kept.close();
+}
+
+/// A holder that does not answer cannot be handed over, and beside something
+/// unknown the next server would open none of the tabs.
+#[cfg(unix)]
+#[test]
+fn a_restart_does_not_leave_a_terminal_that_nobody_would_have() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (host, before) = world.host_with_two_tabs(&[KEEP]);
+    let shells = kept.shells();
+    let result = fs::read(kept.state().join(&before[1].0).join("result")).unwrap();
+    let result: Value = serde_json::from_slice(&result).unwrap();
+    let holder = result["started"]["pid"].to_string();
+    let signal = |what: &str| assert!(Command::new("kill").args([what, &holder]).status().unwrap().success());
+    signal("-STOP");
+    let (said, code) = restart(world);
+    signal("-CONT");
+    let named = format!(r#"tab "{}": the process that keeps"#, before[1].1);
+    assert!(code == 1 && said.contains(&named) && said.contains("goes on as before"), "{said}");
+    kept.goes_on(&before, &shells, "still there");
+    // Nor can what was typed, before it has been taken. Nothing is given up
+    // then: every tab takes the next key as before, and gets this one.
+    signal("-STOP");
+    assert_eq!(world.exec_line(&before[1].0, "meanwhile").status, 200);
+    let (said, code) = restart(world);
+    signal("-CONT");
+    let named = format!(r#"tab "{}": its program has not read what was typed into it yet"#, before[1].1);
+    assert!(code == 1 && said.contains(&named) && said.contains("goes on as before"), "{said}");
+    kept.goes_on(&before, &shells, "as before");
+    assert!(world.transcript(&before[1].0).contains("got: meanwhile"));
+    let strange = kept.state().join("strange");
+    fs::create_dir(&strange).unwrap();
+    let (said, code) = restart(world);
+    fs::remove_dir(&strange).unwrap();
+    assert!(code == 1 && said.contains(r#"something unknown is among them: "strange""#), "{said}");
+    assert_eq!(world.wait_serving(OLD), host.child.id());
+    kept.goes_on(&before, &shells, "here too");
+    let (said, code) = restart(world);
+    assert_eq!(code, 0, "{said}");
+    kept.goes_on(&before, &shells, "handed over");
+    kept.close();
+}
+
+/// Whoever ends everything while the server hands over is heard: nothing
+/// runs on, nobody serves, and the tabs are there at the next start.
+#[cfg(unix)]
+#[test]
+fn a_quit_during_a_restart_ends_what_is_kept() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (mut host, before) = world.host_with_two_tabs(&[KEEP]);
+    let shells = kept.shells();
+    assert_eq!(world.post("/restart", json!({})).status, 202);
+    let order = world.install.join("update/restart.json");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !order.exists() {
+        assert!(Instant::now() < deadline, "{}", host.output());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let done = Command::new("kill").arg(host.child.id().to_string()).status();
+    assert!(done.unwrap().success());
+    assert_eq!(host.exit_code(Duration::from_secs(30)), Some(0), "{}", host.output());
+    wait_for("the programs to end", Duration::from_secs(40), || {
+        !shells.iter().any(|pid| stub_runs(*pid)) && !kept.state().exists()
+    });
+    world.wait_nobody_answers();
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before);
+    assert_eq!(kept.shells().len(), 4);
+    kept.close();
+}
+
+/// What a program prints while nobody serves, as at an update.
+#[cfg(unix)]
+#[test]
+fn a_program_prints_on_over_a_restart() {
+    let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+    let world = &kept.0;
+    let host = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    let id = world.create_session("build");
+    let counts = Counts::start(world, &id);
+    let (said, code) = restart(world);
+    assert_eq!(code, 0, "{said}\n{}", host.output());
+    counts.finish(&host);
+    kept.close();
 }
