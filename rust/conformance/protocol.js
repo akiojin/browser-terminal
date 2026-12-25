@@ -437,8 +437,11 @@ const MAIN_CHECKS = [
     id: 'P23', title: 'POST /sessions/:id/move moves a tab: the list is in the order of the tabs, every attached client is told, no session is touched (BT-003 FR-59 to FR-61)',
     async run({ s }) {
       const clients = [];
-      for (let n = 0; n < 3; n++) clients.push(await wsOpen(s, { session: 'new' }));
-      for (const c of clients) await c.waitFor((x) => x.hello());
+      // (One after the other: a connection is open before its tab is made.)
+      for (let n = 0; n < 3; n++) {
+        clients.push(await wsOpen(s, { session: 'new' }));
+        await clients[n].waitFor((x) => x.hello());
+      }
       const [a, b, c] = clients.map((x) => x.hello().id);
       const order = async () => (await (await request(s, 'GET', '/sessions')).json()).map((x) => x.id);
       assertEq(await order(), [a, b, c], 'a new tab is the last one');
@@ -478,8 +481,11 @@ const MAIN_CHECKS = [
     id: 'P24', title: 'the groups of tabs: every tab is in one, the default group is always there; /groups lists, makes, changes, moves and deletes; a move says the group; a group remembers the tab that was chosen; every attached client is told; no session is touched (BT-003 FR-63 to FR-65, FR-83, FR-84)',
     async run({ s }) {
       const clients = [];
-      for (let n = 0; n < 4; n++) clients.push(await wsOpen(s, { session: 'new' }));
-      for (const c of clients) await c.waitFor((x) => x.hello());
+      // (One after the other: a connection is open before its tab is made.)
+      for (let n = 0; n < 4; n++) {
+        clients.push(await wsOpen(s, { session: 'new' }));
+        await clients[n].waitFor((x) => x.hello());
+      }
       const [a, b, c, d] = clients.map((x) => x.hello().id);
       const list = async () => (await request(s, 'GET', '/sessions')).json();
       const order = async () => (await list()).map((x) => x.id);
