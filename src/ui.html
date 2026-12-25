@@ -7802,6 +7802,8 @@ function connect() {
     // hello discards them). With a count to go on from they are not: the
     // server will send only what follows them.
     if (!streamSession) resetOutputQueue();
+    // (As in dropSocket. There may be no other connection to do it.)
+    if (pasteHeld) pasteAnswered(false);
     seatLost();
     if (serverUpdating()) { setStatus(UPDATING_STATUS, null); loadUpdating(); }
     else { setStatus("disconnected", false); loadFail("The connection was lost."); }

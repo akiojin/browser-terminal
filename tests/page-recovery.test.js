@@ -162,7 +162,7 @@ async function open(options = {}) {
     set(target, name, value) { target[name] = value; return true; },
   });
   const api = new Function("scope", "with (scope) { " + PAGE +
-    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }," +
+    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }," +
     " get seat() { return seat; }, get state() { return seatState; }, get why() { return seatWhy; }, get back() { return seatBack; }, get slow() { return seatSlow; }, get updating() { return serverUpdating(); } }; }")(scope);
   // The page polls the list every five seconds, seen or not.
   timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { api.refreshSessions(); } });
@@ -418,6 +418,16 @@ async function open(options = {}) {
     t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
     eq(t.connected(), "aaaa0001", "a tab that is kept no more: gone back to after the next break");
+  }
+  {
+    // A paste that waits for its answer was for the session that is gone.
+    const t = await open();
+    const said = [];
+    t.api.pasteHeld = { text: "a\nb" };
+    t.page.pasteAnswered = (send) => { said.push(send); t.api.pasteHeld = null; };
+    t.server.tabs.shift(); t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    eq([said, t.connected()], [[false], null], "a paste that is asked about: dropped when its session goes away");
   }
   {
     // …nor do the words of a list that was asked for before.
