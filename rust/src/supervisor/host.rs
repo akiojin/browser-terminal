@@ -8,6 +8,7 @@ mod aside;
 mod quit;
 pub use aside::{listed, Aside};
 pub use quit::look_back;
+pub(super) use quit::{said, NOT_SEEN};
 
 use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
 use super::shutdown::{self, Save, RECLAIM_WAIT};

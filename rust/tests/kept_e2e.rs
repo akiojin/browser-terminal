@@ -1263,6 +1263,8 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
     product.start();
     for id in [&locked, &other] {
         assert_eq!(product.session(id).unwrap()["alive"], true);
+        // (The server answers before the shells are there.)
+        product.wait("no new program", || product.begun(id));
         assert!(!before.contains(&product.pids(id)));
     }
     assert!(product.session(&locked).unwrap()["lock"].is_object());

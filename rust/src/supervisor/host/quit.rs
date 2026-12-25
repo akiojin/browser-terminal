@@ -157,6 +157,9 @@ fn why_open(controller: &Controller, standing: &Standing) -> Vec<String> {
         .collect()
 }
 
+/// Its holder could not say so in the request any more.
+pub(in crate::supervisor) const NOT_SEEN: &str = "its holder had ended it, and is gone";
+
 /// What this process sees for itself of the seats that nobody has confirmed.
 fn see(controller: &Controller, area: &Path, request: &Request) {
     for (target, seat) in shutdown::standing(area, request).seats {
@@ -165,7 +168,7 @@ fn see(controller: &Controller, area: &Path, request: &Request) {
         }
         // (On record before it is cleared away: nobody could see it later.)
         let evidence = match controller.is_over(&target) {
-            Ok(Over::Said) => "its holder had ended it, and is gone",
+            Ok(Over::Said) => NOT_SEEN,
             Ok(Over::Seen) => LOST,
             Err(_) => continue,
         };
@@ -290,7 +293,7 @@ fn look(writer: &Writer, persist: bool) -> (Vec<String>, bool) {
 }
 
 /// The save and the seats apart: neither says anything about the other.
-pub(super) fn said(standing: &Standing, persist: bool) -> Vec<String> {
+pub(in crate::supervisor) fn said(standing: &Standing, persist: bool) -> Vec<String> {
     let mut lines = vec![];
     match standing.saved {
         Word::Is(Save::Done | Save::NotKept) => {}
