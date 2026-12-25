@@ -19,6 +19,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use super::stage::UPDATE_DIR;
 
@@ -87,13 +88,26 @@ pub enum Start {
 pub fn ordinary_start(install: &Path) -> io::Result<Start> {
     // The trial lock is only looked at, never kept: taking it for a moment
     // and letting go is how "is it held?" is asked.
-    let Some(trial) = try_take(install, TRIAL_LOCK)? else { return Ok(Start::Withdraw) };
+    // Others look the same way, so for an instant it can be one of them.
+    let Some(trial) = begin_trial(install)? else { return Ok(Start::Withdraw) };
     let host = try_take(install, HOST_LOCK)?;
     drop(trial);
     Ok(match host {
         Some(host) => Start::Serve { host, nobody_was_alive: true },
         None => Start::AlreadyServing,
     })
+}
+
+/// The same for a process whose predecessor has just ended. The system can
+/// say that a process is gone before it has let go of its locks.
+pub fn start_after(install: &Path, patience: Duration) -> io::Result<Start> {
+    let until = Instant::now() + patience;
+    loop {
+        match ordinary_start(install)? {
+            Start::AlreadyServing if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            start => return Ok(start),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -113,6 +127,19 @@ mod tests {
         assert!(matches!(ordinary_start(&install.0).unwrap(), Start::AlreadyServing));
         drop(host);
         assert!(matches!(ordinary_start(&install.0).unwrap(), Start::Serve { nobody_was_alive: true, .. }));
+    }
+
+    #[test]
+    fn a_successor_waits_for_the_lock_of_the_one_before_it() {
+        let install = Install::new();
+        let host = become_host(&install.0).unwrap().unwrap();
+        assert!(matches!(start_after(&install.0, Duration::from_millis(60)).unwrap(), Start::AlreadyServing));
+        let leaving = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(host);
+        });
+        assert!(matches!(start_after(&install.0, Duration::from_secs(20)).unwrap(), Start::Serve { .. }));
+        leaving.join().unwrap();
     }
 
     #[test]

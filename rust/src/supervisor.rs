@@ -100,6 +100,21 @@ pub fn check_trial(area: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The same question of a restart, whose next host is of the same version. A
+/// seat that is held stays that, and is no reason against it.
+pub fn check_successor(area: &Path) -> Result<(), String> {
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
+    if keeps() {
+        return holder::query::check_place(area);
+    }
+    let _ = area;
+    Ok(())
+}
+
 /// A final, read-only restore result for this serving (BT-003 FR-10/86).
 /// Even an empty list can mean a hold: the store may be unavailable or
 /// omit seats. Discard the plan, including all history and lock material.
@@ -250,7 +265,17 @@ pub mod enable;
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
+// BT-005 FR-22. The holder does not watch its login yet.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod login;
 pub mod identity;
+
+// `bt supervisor …` (BT-006 FR-30).
+pub mod cli;
+#[cfg(any(windows, target_os = "macos"))]
+mod operate;
+#[cfg(any(windows, target_os = "macos"))]
+mod secret;
 
 #[cfg(all(
     feature = "supervisor-lab",
