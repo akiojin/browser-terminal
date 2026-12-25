@@ -32,7 +32,8 @@ pub enum Note {
 #[derive(Default)]
 struct State {
     ended: bool,
-    /// The program, from its start on, until it is asked to end.
+    /// The program, from its start on. (Also when it has ended: what it had
+    /// started may still be on its way out, on a word of the host.)
     program: Option<(KillHandle, EndAll)>,
     started: bool,
     exited: bool,
@@ -57,13 +58,12 @@ impl Ending {
         let mut state = self.state.lock().unwrap();
         state.started = true;
         if state.ended {
+            state.asked = true;
             drop(state);
-            end();
+            self.ends(kill, end);
             return false;
         }
-        if !state.exited {
-            state.program = Some((kill, end));
-        }
+        state.program = Some((kill, end));
         true
     }
 
@@ -77,7 +77,6 @@ impl Ending {
     ) {
         let mut state = self.state.lock().unwrap();
         state.exited = true;
-        state.program = None;
         let ended = state.ended;
         drop(state);
         self.changed.notify_all();
@@ -122,14 +121,9 @@ impl Ending {
         if let Some((kill, end)) = program {
             // (It can take its time, and the notice does not wait for all of
             // that. Who had started what is looked up before anything ends.)
-            let this = self.clone();
-            let ends = move || {
-                let gone = end();
-                this.state.lock().unwrap().gone = Some(gone);
-                this.changed.notify_all();
-            };
+            let (this, its) = (self.clone(), kill.clone());
             let named = std::thread::Builder::new().name("login-reap".into());
-            if named.spawn(ends).is_err() {
+            if named.spawn(move || this.ends(its, end)).is_err() {
                 kill();
                 self.state.lock().unwrap().gone = Some(false);
             }
@@ -144,6 +138,16 @@ impl Ending {
             how: how.into(),
             reaped: !state.goes_on() && state.gone != Some(false),
         }
+    }
+
+    fn ends(&self, kill: KillHandle, end: EndAll) {
+        let gone = end();
+        if !gone {
+            // (It may have failed before it had come to anything.)
+            kill();
+        }
+        self.state.lock().unwrap().gone = Some(gone);
+        self.changed.notify_all();
     }
 
     /// Before the holder goes: what it had asked to end has, or does not.
@@ -243,6 +247,26 @@ mod tests {
         assert_eq!(count(&rig.ended), 1);
     }
 
+    /// The host has asked before, and that is still going on: the program is
+    /// gone, and what it had started is not.
+    #[test]
+    fn an_end_that_the_host_had_asked_for_is_waited_for() {
+        let ending = Arc::new(Ending::default());
+        let over = Arc::new(Mutex::new(()));
+        let (ends, busy) = (over.clone(), over.lock().unwrap());
+        let all: EndAll = Arc::new(move || ends.lock().is_ok());
+        assert!(ending.runs(Arc::new(|| {}), all));
+        ending.exited(|| false, || {});
+        assert_eq!(ending.hears(Event::Ended(How::SignOut)), Note::Ended { how: "sign-out".into(), reaped: false });
+        let waits = std::thread::spawn(move || {
+            ending.settles(Duration::from_secs(20));
+            ending.state.lock().unwrap().gone
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        drop(busy);
+        assert_eq!(waits.join().unwrap(), Some(true));
+    }
+
     #[test]
     fn a_watch_that_breaks_ends_nothing() {
         let rig = Rig::default();
@@ -276,7 +300,8 @@ mod tests {
         assert_eq!(rig.told(), 0);
         assert!(rig.hears(How::SignOut));
         rig.leaving.store(false, Ordering::SeqCst);
-        assert_eq!((rig.told(), count(&rig.ended)), (0, 0));
+        // (What it had started may still be there.)
+        assert_eq!((rig.told(), count(&rig.ended)), (0, 1));
     }
 
     #[test]

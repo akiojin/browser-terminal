@@ -307,6 +307,8 @@ impl<'a> Controller<'a> {
     /// finds neither its folder nor its order, and ends.
     fn not_launched(&self, dir: &Path, seat: &str, why: &io::Error) -> io::Error {
         let there = identity(dir).is_ok_and(|holder| !holder.kill());
+        // (Its own reason, if it had come to say one.)
+        let said: Option<String> = load(&dir.join(NOT_STARTED)).ok();
         let nobody = ProcessId { pid: 0, created: 0 };
         let cleared = match load::<Intent>(&dir.join("intent")) {
             _ if there => Err(io::Error::other("its holder does not end")),
@@ -319,7 +321,7 @@ impl<'a> Controller<'a> {
         if let Err(e) = cleared {
             crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
         }
-        io::Error::other(NoHolder(why.to_string()))
+        io::Error::other(NoHolder(said.unwrap_or_else(|| why.to_string())))
     }
     /// Its holder ends by itself, and says why. The seat is free again after
     /// that; it stays taken when it is not certain that nothing runs in it.
