@@ -98,7 +98,9 @@ pub(super) fn free(dir: &Path, area: &Path, seat: &str) -> io::Result<()> {
         "seat already reserved",
     )
 }
+/// `open`: asked when it is this one's turn, which can take long.
 pub(super) fn launch(
+    open: &impl Fn() -> bool,
     root: &Path,
     dir: &Path,
     area: &Path,
@@ -106,6 +108,7 @@ pub(super) fn launch(
     birth: Uuid,
 ) -> io::Result<()> {
     let _guard = guard(root)?;
+    require(open(), CLOSING)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
     free(dir, area, seat)?;
@@ -176,6 +179,8 @@ pub(super) fn launch(
             .to_owned(),
     };
     let path = dir.join("result");
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    fixture::slow(area, "slow-launch");
     match spawn::start_successor(&exe, &spec, &dir.join("relay")) {
         Ok(result) => save(&path, &result),
         Err(e) => {
@@ -308,6 +313,7 @@ pub(super) fn abandon(
         shell,
         birth: intent.birth.clone(),
         bytes: 0,
+        ready: None,
         exited: true,
     };
     save(&path, &(root, intent, done))?;
@@ -372,7 +378,7 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 10] = [
+const FILES: [&str; 11] = [
     "secret",
     "generation",
     "startup",
@@ -380,6 +386,7 @@ const FILES: [&str; 10] = [
     LOGIN_END,
     left::SHELL,
     left::LOCK,
+    left::RUNNING,
     "finished",
     "result",
     "intent",
@@ -432,6 +439,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
             remove_released(&entry, fs::remove_file)?;
         }
     }
+    crate::update::build::die_at("clear:half");
     // The holder is gone, and with it whatever these were kept for.
     let output = dir.join(super::files::DIR);
     if output.try_exists()? {
@@ -561,6 +569,7 @@ mod tests {
             shell: intent.host,
             birth: intent.birth.clone(),
             bytes: 0,
+            ready: None,
             exited: true,
         };
         finish(&first);
@@ -599,6 +608,7 @@ mod tests {
             LOGIN_END,
             left::SHELL,
             left::LOCK,
+            left::RUNNING,
             "finished",
             "result",
             "intent",
@@ -661,11 +671,12 @@ mod tests {
                     shell: dead,
                     birth: birth.clone(),
                     bytes: 123,
+                    ready: None,
                     exited: true,
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK] {
+            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::RUNNING] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {

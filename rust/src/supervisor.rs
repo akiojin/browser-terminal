@@ -153,6 +153,10 @@ pub struct Writer {
     held: OnceLock<(PathBuf, File)>,
     #[cfg(any(windows, target_os = "macos"))]
     ownership: std::sync::RwLock<holder::Ownership>,
+    /// This process looks after what is kept, and serves nobody: for the
+    /// terminals no bt is there (BT-005 FR-19).
+    #[cfg(any(windows, target_os = "macos"))]
+    aside: std::sync::atomic::AtomicBool,
 }
 
 impl Writer {
@@ -249,9 +253,11 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // product a seat before the rollout gates have been met.
 pub mod output;
 pub mod replay;
-// Files and decisions only (BT-005 FR-21). Nothing calls it yet.
-#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+// Files and decisions only (BT-005 FR-21).
 pub mod shutdown;
+// What a manual rollback asks and ends first (BT-002 FR-48).
+#[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
+pub mod rollback;
 
 // BT-009 FR-51/52. Followed and recorded by the writer once it retains
 // seats; until then only the tests and the comparison build it.
