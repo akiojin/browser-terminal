@@ -93,6 +93,12 @@ async function openWithLines(page) {
   await page.waitForTimeout(300);
 }
 
+// What a test feeds to the page alone, the session does not know of. The
+// console of Windows answers a change of size with its own screen (BT-009
+// FR-9), and that would take the place of it: from here on the page's
+// screen hears nothing from the session.
+const cutOff = (page) => page.evaluate(() => { term.feed = () => {}; });
+
 // Where the browser put every character of the screen's first rows:
 // for each row, [{ ch, col, cells, left, right }] with left and right
 // relative to the row's left edge, in CSS pixels. `col` comes from the
@@ -266,6 +272,7 @@ test("narrowing the window repaints the entire line without fresh output", async
   const rows = page.locator("#term .trow");
   const drawn = () => rows.evaluateAll(els => els.map(el => el.textContent.trimEnd()).filter(Boolean));
   await expect.poll(drawn).toEqual([line]);
+  await cutOff(page);
   await page.setViewportSize({ ...wide, width: 780 });
   await expect.poll(() => page.evaluate(() => term.cols)).toBeLessThan(line.length);
   const cols = await page.evaluate(() => term.cols);
@@ -354,6 +361,7 @@ test("a match on the screen stays the current one when the window's width change
   await expect(count).toHaveText("12 / 12");
   for (let i = 0; i < 6; i++) await page.keyboard.press("Enter");
   await expect(count).toHaveText("6 / 12");
+  await cutOff(page);
   const cols = await page.evaluate(() => term.cols);
   for (const width of [780, 1000, 780]) {
     await page.setViewportSize({ ...wide, width });

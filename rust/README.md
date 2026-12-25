@@ -398,6 +398,16 @@ sizes take minutes and gigabytes. The numbers that were taken are in
 `tests/bench/results/`; its generators of made-up histories (`plainText`,
 `altFrames`, `writeStore`) can be `require`d by other tests.
 
+`node tests/bench/rounds.js` measures what the server costs while it runs:
+processor and memory with a session that is quiet, one with a tool at work
+and one that draws the whole screen 30 times a second, 30 seconds each
+(Issue #214). `--server <binary>` starts a server for the purpose, as above;
+`--live` measures the installed one as it runs: it opens a session of its
+own and closes only that one. It needs no packages. The limits, for the
+machine they were set on: 1 % of the processors over a condition, 5 % in its
+worst 10 seconds, a working set of 300 MiB. The workflow *Performance round*
+(started by hand) sets this beside the last formal release on one runner.
+
 ## Stopping the server
 
 Ctrl+C (and Ctrl+Break, and closing the console) saves the open tabs, tells
