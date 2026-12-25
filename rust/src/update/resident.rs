@@ -79,6 +79,8 @@ struct Announced {
     serial: u64,
     version: String,
     due: Instant,
+    /// Some program ends with it (BT-004 FR-28).
+    ends: bool,
 }
 
 /// What is announced, for whoever shows it (the tray).
@@ -99,9 +101,9 @@ fn notice_length() -> Duration {
 }
 
 /// The message every page gets while an update is announced, and the one
-/// that takes it back.
-fn notice_msg(version: &str, seconds: u64) -> String {
-    json!({ "type": "update-notice", "version": version, "seconds": seconds }).to_string()
+/// that takes it back. `ends`: whether running programs end with it.
+fn notice_msg(version: &str, seconds: u64, ends: bool) -> String {
+    json!({ "type": "update-notice", "version": version, "seconds": seconds, "ends": ends }).to_string()
 }
 pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 
@@ -328,18 +330,19 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
             if let Some(announced) = announced {
                 // Announced already: asked again, it is still that notice.
                 let left = announced.due.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
-                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "already": true }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "ends": announced.ends, "already": true }));
             }
             if !busy.is_empty() {
+                let ends = current.alive().any(|s| !s.kept);
                 let length = notice_length();
                 let seconds = length.as_secs_f64().ceil() as u64;
                 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                *host.announced.lock().unwrap() = Some(Announced { serial, version: version.clone(), due: Instant::now() + length });
+                *host.announced.lock().unwrap() = Some(Announced { serial, version: version.clone(), due: Instant::now() + length, ends });
                 host.notice.send_replace(Some(Notice { version: version.clone(), seconds }));
-                coordinator.tell_pages(notice_msg(&version, seconds));
+                coordinator.tell_pages(notice_msg(&version, seconds, ends));
                 tokio::spawn(apply_when_due(host.clone(), coordinator.clone(), serial));
-                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy, "ends": ends }));
             }
             None
         }
@@ -381,7 +384,7 @@ async fn apply_when_due(host: Arc<UpdateHost>, coordinator: Coordinator, serial:
         if let Some(announced) = still(&host) {
             let left = announced.due.saturating_duration_since(Instant::now());
             if !left.is_zero() {
-                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64));
+                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64, announced.ends));
             }
         }
     }

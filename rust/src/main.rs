@@ -56,7 +56,7 @@
 //! restored); "Quit" is Ctrl+C.
 
 use browser_terminal::audit::{audit_log_path, AuditLog};
-use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, StoreTarget};
+use browser_terminal::coordinator::{BacklogDir, Coordinator, CoreConfig, HandedTab, StoreTarget};
 use browser_terminal::disk::DiskQueue;
 use browser_terminal::perf::PerfLog;
 use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN_TIMEOUT};
@@ -79,6 +79,9 @@ use std::sync::Arc;
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/mod.rs"]
 mod comparison;
+
+/// How long a handover waits until what was typed has reached the terminals.
+const INPUT_GOES: std::time::Duration = std::time::Duration::from_secs(2);
 
 struct Args {
     config: Option<PathBuf>,
@@ -148,7 +151,7 @@ fn end(message: &dyn std::fmt::Display, kept: &dyn std::fmt::Display) -> ! {
 /// address, the system's error.
 fn fail_on_trial(message: impl std::fmt::Display, kept: impl std::fmt::Display) -> ! {
     if let Some(install) = ON_TRIAL_IN.get() {
-        trial::log(install, &format!("cannot go on: {kept}"));
+        trial::log_the_end(install, &kept.to_string());
     }
     end(&message, &kept)
 }
@@ -656,7 +659,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // A trial must refuse an incompatible handover. An owner can instead
     // show the hold, without ever giving a restore plan to the coordinator.
     let pending = Arc::new(supervisor::RestoreHold::default());
-    let deferred = if on_trial { None } else { left_behind(&area).err() };
+    let deferred = if on_trial { None } else { supervisor::left_behind(&area).err() };
     // An ordinary start comes here after a failed takeover too: a restart
     // after the commit, or the confirmed version brought back once its
     // predecessor was gone. We own the lock but not the seats: hold
@@ -695,6 +698,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
 
     let disk = DiskQueue::start();
     let audit = AuditLog::new(audit_log_path(&config_dir, cfg.audit_log.as_deref()), disk.clone());
+    let backend = terminals(&writer, cfg.persist_sessions);
     let coordinator = Coordinator::start(
         CoreConfig {
             profiles_path: Some(area.join("profiles.json")),
@@ -706,7 +710,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             audit: Some(audit.clone()),
             profiles: cfg.profiles.iter().map(|profile| pty::profile_of(profile, cfg!(windows))).collect(),
         },
-        terminals(&writer, cfg.persist_sessions),
+        backend.clone(),
     );
 
     // Which experiments are on (BT-006 FR-35): known before the first page
@@ -828,7 +832,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     applog::start(&display_dir, &token);
                     applog::set_debug(developer);
                     build::die_at("candidate:before-restore");
-                    let deferred = supervisor::check(&data_dir).err();
+                    let deferred = supervisor::left_behind(&data_dir).err();
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
                     if deferred.is_none() {
                         let adopted = supervisor::holder::committed_update()
@@ -1054,6 +1058,20 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         supervisor::holder::surrender_update().unwrap_or_else(|e| fail(e));
+        // What is kept goes on, and is the next version's from here on.
+        // What a tab was sent goes first: this host's queue ends with it.
+        let tabs = coordinator.update_tabs().await;
+        let names = tabs.iter().map(|tab| (tab.id.clone(), tab.name.clone())).collect();
+        let leaving = backend.clone();
+        let left = tokio::task::spawn_blocking(move || {
+            let until = std::time::Instant::now() + INPUT_GOES;
+            let unread = |tab: &&HandedTab| tab.unwritten.as_ref().is_some_and(|input| !input.none_by(until));
+            match tabs.iter().find(unread) {
+                Some(tab) => Err(std::io::Error::other(format!("terminal {}: its program has not read what was typed into it yet", tab.id))),
+                None => leaving.leave(),
+            }
+        })
+        .await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
         serving = Box::pin(std::future::pending());
         port_hold = None;
         let plan = handover::Plan {
@@ -1067,9 +1085,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             token: cfg.token.clone(),
             candidate_args: candidate_args.clone(),
             timing: browser_terminal::update::verdict::TIMING,
+            tabs: names,
         };
         let handed = tokio::task::spawn_blocking(move || {
             let mut journal = Journal::open(&plan.install, &stamp()).map_err(|e| format!("the update record cannot be read: {e}"))?;
+            left.map_err(|e| handover::refused(&plan, &mut journal, &format!("not everything that runs could be handed over: {e}")))?;
             handover::hand_over(&plan, &mut journal)
         })
         .await
@@ -1084,7 +1104,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // We kept the writer lock throughout the failed handover.
                 // Recheck before update_resume can restart any shell.
                 writer.acquire(&area).unwrap_or_else(|why| fail(why));
-                let deferred = left_behind(&area).err();
+                let deferred = supervisor::left_behind(&area).err();
                 if let Some(reason) = &deferred {
                     let reading = cfg.persist_sessions.then(|| store::read_for_restore(&store_file, &config_dir));
                     pending.record(reason, reading.as_ref());
@@ -1099,6 +1119,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 port_hold = Some(hold);
                 serving = Box::pin(axum::serve(listener, router(state.clone())).into_future());
                 if deferred.is_none() {
+                    backend.retake();
                     coordinator.update_resume().await;
                     log_info!("update: service resumed as v{version}");
                 }
@@ -1192,7 +1213,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 // confirmed version is started and waited for.
                 // Never send an unverified data directory back to an
                 // older binary which might not recognize retention.
-                if let Err(why) = supervisor::check(&area) {
+                if let Err(why) = supervisor::left_behind(&area) {
                     trial::log(&installed.dir, &format!("return deferred: {why}"));
                     return Served::Exit(1);
                 }
@@ -1208,29 +1229,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     }
 }
 
-/// Whether this process has its tabs' terminals kept by a process of their
-/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
-/// other has that choice before its conditions are met (BT-001 FR-16).
-fn keeps_terminals() -> bool {
-    let lab = cfg!(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")));
-    lab && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1")
-}
-
-/// Terminals that an earlier server left behind: whoever keeps its own can
-/// look at them seat by seat (BT-003 FR-86), and nobody else may start
-/// anything beside them.
-fn left_behind(area: &std::path::Path) -> Result<(), String> {
-    if keeps_terminals() {
-        return Ok(());
-    }
-    supervisor::check(area)
-}
-
 /// Where the tabs' shells run: on terminals of this process, or on kept
 /// ones.
 fn terminals(writer: &Arc<supervisor::Writer>, persist: bool) -> Arc<dyn pty::PtyBackend> {
     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
-    if keeps_terminals() {
+    if supervisor::keeps() {
         use supervisor::output::Keep;
         let keep = if persist { Keep::Disk } else { Keep::Memory };
         return Arc::new(supervisor::host::Backend::new(writer.clone(), keep));
