@@ -2522,15 +2522,32 @@ candidate: {}",
     );
 }
 
+/// A world whose tabs have a shell that the page's script knows the prompt of:
+/// PowerShell, or a bash with a home of its own. The second value belongs in
+/// the host's environment.
+fn world_for_the_page() -> (World, Vec<(&'static str, String)>) {
+    if cfg!(windows) {
+        return (World::with_shell(None), vec![]);
+    }
+    let world = World::with_shell(Some("/bin/bash".into()));
+    let home = world.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // (What `writePosixHome` of `conformance/lib.js` writes.)
+    fs::write(home.join(".bash_profile"), "PS1='bt$ '\nunset PROMPT_COMMAND\nunset HISTFILE\n").unwrap();
+    (world, vec![("HOME", home.to_str().unwrap().to_owned())])
+}
+
 /// Issue #81 with the real page (BT-002 FR-32, FR-33): the page says an
 /// update is under way, keeps its tabs, and comes back by itself to the
 /// tab it was on — history, restore line once, a shell that answers.
 #[test]
 #[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
 fn the_page_keeps_its_tabs_across_an_update() {
-    let world = World::with_shell(None);
+    let (world, home) = world_for_the_page();
     // Hold the handover across a full five-second session list poll.
-    let mut host = world.start_host(&[("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")]);
+    let mut env = vec![("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")];
+    env.extend(home.iter().map(|(name, value)| (*name, value.as_str())));
+    let mut host = world.start_host(&env);
     world.wait_serving(OLD);
     world.releases.publish("0.5.1", Wrong::Nothing);
     page_across_an_update(&world, &[]);
@@ -2545,8 +2562,10 @@ fn the_page_keeps_its_tabs_across_an_update() {
 #[test]
 #[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
 fn the_page_keeps_its_tabs_when_the_update_fails() {
-    let world = World::with_shell(None);
-    let host = world.start_host(&[("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")]);
+    let (world, home) = world_for_the_page();
+    let mut env = vec![("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")];
+    env.extend(home.iter().map(|(name, value)| (*name, value.as_str())));
+    let host = world.start_host(&env);
     world.wait_serving(OLD);
     world.releases.publish("0.5.1", Wrong::Nothing);
     page_across_an_update(&world, &["failed"]);
