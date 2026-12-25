@@ -12,6 +12,7 @@ use bt_install::{
     selection::{self, Selection, Slot},
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -195,6 +196,12 @@ impl Product {
         };
         let pid = |of: &serde_json::Value| of["pid"].as_u64().unwrap() as u32;
         [pid(&read("result")["started"]), pid(&read("shell"))]
+    }
+    /// The starts that anything is recorded of: how to go on, a terminal's state.
+    fn starts_recorded(&self) -> HashSet<String> {
+        let there = fs::read_dir(self.dir.join("pty-supervisor/records"));
+        let names = there.into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap());
+        names.map(|name| name.split('.').next().unwrap().to_owned()).collect()
     }
     fn recorded(&self) -> Vec<PathBuf> {
         let there = fs::read_dir(self.dir.join("pty-supervisor/records"));
@@ -1059,6 +1066,8 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
         let mut there = fs::read_dir(&product.dir).unwrap().flatten();
         !product.seat(&one).exists() && !there.any(|e| e.file_name().to_string_lossy().contains("release"))
     });
+    // (Its recovery record, and what its screen showed: BT-003 FR-87.)
+    product.wait("its records were not cleared away", || product.starts_recorded().len() == 2);
     assert_eq!([&locked, &other].map(|id| product.pids(id)), before);
 
     // All of them: their tabs are open tabs with a new program, and the

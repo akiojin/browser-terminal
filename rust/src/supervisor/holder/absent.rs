@@ -291,10 +291,12 @@ pub fn asked(area: &Path) -> Vec<String> {
     targets.map(|target| target.birth.to_string()).collect()
 }
 
-/// The recovery record of a start of which nothing is left.
+/// The recovery record of a start of which nothing is left, and the states of
+/// its terminal (they hold what its screen showed).
 fn forget(area: &Path, birth: Uuid) {
     let records = area.join(super::super::STATE).join(super::super::RECORDS);
     let _ = fs::remove_file(records.join(format!("{birth}.json")));
+    super::super::terminal::file::forget(&records, birth.into_bytes(), None);
     let _ = fs::remove_dir(records);
 }
 
@@ -332,7 +334,8 @@ fn cleared(area: &Path, target: &shutdown::Target) -> io::Result<bool> {
 }
 
 /// A server that ended while it cleared a seat away can have left the
-/// recovery record. Where no seat is left at all it is about nothing.
+/// recovery record or a terminal state. Where no seat is left at all they are
+/// about nothing.
 fn forget_all(area: &Path) -> io::Result<()> {
     let state = area.join(super::super::STATE);
     let records = state.join(super::super::RECORDS);
@@ -346,7 +349,8 @@ fn forget_all(area: &Path) -> io::Result<()> {
     for entry in fs::read_dir(&records)? {
         let entry = entry?;
         let name = entry.file_name();
-        let birth = name.to_str().and_then(|name| name.split_once(".json"));
+        // (Both kinds begin with the start they belong to.)
+        let birth = name.to_str().and_then(|name| name.split_once('.'));
         if birth.is_some_and(|(birth, _)| Uuid::parse_str(birth).is_ok()) && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
