@@ -138,21 +138,28 @@ pub struct ProbeReport {
     pub product_version: String,
     /// `None`: the product was not started by a launcher.
     pub launch: Option<LaunchInfo>,
+    /// It looks for kept terminals before it restores anything, and starts
+    /// nothing beside them (BT-001 FR-16). An answer without that line comes
+    /// from a version that may not.
+    pub waits_for_kept: bool,
 }
+
+const WAITS: &str = "kept_terminals=waits";
 
 impl ProbeReport {
     pub fn to_text(&self) -> String {
         let empty = LaunchInfo { launcher_version: String::new(), entry: String::new(), id: String::new(), slot: String::new(), reason: String::new() };
         let launch = self.launch.as_ref().unwrap_or(&empty);
         format!(
-            "probe=ok\nproduct_version={}\nlaunched={}\nlauncher_version={}\nlauncher_entry={}\nlaunch_id={}\nslot={}\nreason={}\n",
+            "probe=ok\nproduct_version={}\nlaunched={}\nlauncher_version={}\nlauncher_entry={}\nlaunch_id={}\nslot={}\nreason={}\n{}",
             self.product_version,
             if self.launch.is_some() { "launcher" } else { "direct" },
             launch.launcher_version,
             launch.entry,
             launch.id,
             launch.slot,
-            launch.reason
+            launch.reason,
+            if self.waits_for_kept { format!("{WAITS}\n") } else { String::new() }
         )
     }
 
@@ -172,7 +179,8 @@ impl ProbeReport {
             slot: field("slot")?,
             reason: field("reason")?,
         };
-        Some(ProbeReport { product_version, launch: (launched == "launcher").then_some(launch) })
+        let waits_for_kept = lines.next() == Some(WAITS);
+        Some(ProbeReport { product_version, launch: (launched == "launcher").then_some(launch), waits_for_kept })
     }
 }
 
@@ -182,7 +190,7 @@ impl ProbeReport {
 pub fn answer_probe(file: &Path) -> std::io::Result<()> {
     // (The version this build calls itself: in a release build the crate's;
     // a debug build may carry another — `update::build::version`.)
-    let report = ProbeReport { product_version: crate::update::build::version().to_string(), launch: LaunchInfo::from_env() };
+    let report = ProbeReport { product_version: crate::update::build::version().to_string(), launch: LaunchInfo::from_env(), waits_for_kept: true };
     let text = report.to_text();
     let mut temp = file.as_os_str().to_owned();
     temp.push(format!(".{}.tmp", std::process::id()));
@@ -230,10 +238,15 @@ pub fn probe_entry(entry: &Path, timeout: Duration) -> Result<ProbeReport, Strin
 /// (BT-007 FR-19): probe mode starts nothing and writes nothing but the
 /// answer.
 pub fn probe_product(product: &Path, timeout: Duration) -> Result<String, String> {
+    ask_product(product, timeout).map(|answer| answer.product_version)
+}
+
+/// [`probe_product`], and all that it says.
+pub fn ask_product(product: &Path, timeout: Duration) -> Result<ProbeReport, String> {
     static N: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let report = std::env::temp_dir().join(format!("bt-product-probe-{}-{nanos}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let result = probe_into(product, &report, timeout).map(|answer| answer.product_version);
+    let result = probe_into(product, &report, timeout);
     let _ = std::fs::remove_file(&report);
     result
 }
@@ -355,7 +368,7 @@ mod tests {
     /// file holds, not by its name — and it is not started to find out.
     #[test]
     fn a_product_file_is_known_by_what_it_holds() {
-        let report = ProbeReport { product_version: "0.5.0".into(), launch: None }.to_text();
+        let report = ProbeReport { product_version: "0.5.0".into(), launch: None, waits_for_kept: false }.to_text();
         assert!(report.as_bytes().starts_with(CARRIED[0]), "{report}");
         let dir = std::env::temp_dir().join(format!("bt-product-file-test-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -408,17 +421,22 @@ mod tests {
     #[test]
     fn a_probe_report_round_trips() {
         for launch in [None, Some(info("confirmed")), Some(info("previous:confirmed-refused:os_error=2"))] {
-            let report = ProbeReport { product_version: "0.5.0".into(), launch };
+            let waits_for_kept = launch.is_none();
+            let report = ProbeReport { product_version: "0.5.0".into(), launch, waits_for_kept };
             assert_eq!(ProbeReport::parse(&report.to_text()), Some(report));
         }
     }
 
     #[test]
     fn an_incomplete_probe_report_is_not_a_report() {
-        let text = ProbeReport { product_version: "0.5.0".into(), launch: Some(info("confirmed")) }.to_text();
+        let text = ProbeReport { product_version: "0.5.0".into(), launch: Some(info("confirmed")), waits_for_kept: true }.to_text();
+        // What a version before it answers is a report without the last line.
+        let older = text.len() - "kept_terminals=waits\n".len();
         for cut in 0..text.len() {
-            assert_eq!(ProbeReport::parse(&text[..cut]), None, "cut at {cut}");
+            let read = ProbeReport::parse(&text[..cut]);
+            assert!(read.is_none() || cut == older && !read.unwrap().waits_for_kept, "cut at {cut}");
         }
+        assert!(ProbeReport::parse(&text[..older]).is_some());
         assert_eq!(ProbeReport::parse(""), None);
         assert_eq!(ProbeReport::parse("probe=no\n"), None);
         assert_eq!(ProbeReport::parse(&text.replace("slot=", "slit=")), None);

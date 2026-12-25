@@ -73,7 +73,7 @@ fn read_to_exit(rx: &mpsc::Receiver<PtyEvent>, timeout: Duration) -> (Vec<u8>, u
         }
         match rx.recv_timeout(left) {
             Ok(PtyEvent::Output(data)) => bytes.extend(data),
-            Ok(PtyEvent::Kept(_) | PtyEvent::NotStarted(_)) => unreachable!("its PTY is here"),
+            Ok(PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_)) => unreachable!("its PTY is here"),
             Ok(PtyEvent::Exited) => {
                 let after = rx.recv_timeout(Duration::from_millis(300)).is_ok() as usize;
                 return (bytes, after);
@@ -128,6 +128,8 @@ fn a_shell_does_not_inherit_no_color() {
             .args(["--exact", "a_shell_does_not_inherit_no_color", "--test-threads=1"])
             .env(INNER, "1")
             .env("NO_COLOR", "1")
+            // (Neither what the launcher tells the product.)
+            .env("BT_LAUNCHER_VERSION", "1")
             .output()
             .unwrap();
         let said = format!("{}{}", String::from_utf8_lossy(&again.stdout), String::from_utf8_lossy(&again.stderr));
@@ -136,7 +138,7 @@ fn a_shell_does_not_inherit_no_color() {
     }
     assert_eq!(std::env::var("NO_COLOR").as_deref(), Ok("1"), "the precondition of this test");
     let (sink, rx) = collecting_sink();
-    let _pty = UnixPtyBackend.spawn(&sh_spec("echo \"marker-$BT_PTY_TEST-[${NO_COLOR-unset}]\""), sink).unwrap();
+    let _pty = UnixPtyBackend.spawn(&sh_spec("echo \"marker-$BT_PTY_TEST-[${NO_COLOR-unset}${BT_LAUNCHER_VERSION-}]\""), sink).unwrap();
     let (bytes, _) = read_to_exit(&rx, LONG);
     assert_eq!(text(&bytes), "marker-from-env-[unset]\r\n");
 }
@@ -582,4 +584,115 @@ fn no_session_inherits_another_sessions_terminal() {
     // And the first session does end when its shell exits.
     first.write(b"exit\n").unwrap();
     assert_eq!(read_to_exit(&rx_a, LONG).1, 0);
+}
+
+/// A script in a kept terminal. It prints `<pid>` for each process that it
+/// starts beside the shell, and "all up" after the last.
+fn kept(script: &str, pids: usize) -> (Box<dyn browser_terminal::pty::Pty>, browser_terminal::pty::EndAll, mpsc::Receiver<PtyEvent>, Vec<libc::pid_t>) {
+    let (sink, rx) = collecting_sink();
+    let (pty, end) = browser_terminal::pty::unix::retained(&sh_spec(script), sink).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "all up", LONG);
+    let found: Vec<libc::pid_t> = text(&seen).split('<').skip(1).map(|s| s.split('>').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(found.len(), pids, "{}", text(&seen));
+    (pty, end, rx, found)
+}
+
+/// Not that of a process that has ended and is not reaped: nothing in these
+/// tests is started by the test itself but the shells.
+fn runs(pid: libc::pid_t) -> bool {
+    browser_terminal::update::process::created_at(pid as u32).is_some()
+}
+
+/// Ignores the hangup, in a session of its own: how the tools that run
+/// other tools start them.
+const APART: &str = "perl -MPOSIX -e '$SIG{HUP}=\"IGNORE\"; POSIX::setsid(); $|=1; print \"<$$>\"; sleep 600' &";
+
+#[test]
+fn ending_a_kept_terminal_ends_all_that_its_program_has_started() {
+    // Beside the shell: one that ignores the hangup, one in a session of its
+    // own, and one more with something in it whose parent has ended.
+    let script = format!(
+        "trap '' HUP; (trap '' HUP; exec sleep 600) & echo \"<$!>\"; {APART} \
+         perl -MPOSIX -e 'POSIX::setsid(); $SIG{{HUP}}=\"IGNORE\"; $|=1; print \"<$$>\"; \
+         if (!fork) {{ exit if fork; print \"<$$>\" }} sleep 600' & \
+         sleep 1; echo all up; while :; do sleep 1; done"
+    );
+    // (No part of the terminal: another program of this user.)
+    let mut other = std::process::Command::new("sleep").arg("600").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+    let _other = KillOnDrop(other.id() as libc::pid_t);
+    let (pty, end, rx, pids) = kept(&script, 4);
+    let _left: Vec<_> = pids.iter().map(|pid| KillOnDrop(*pid)).collect();
+    assert!(pids.iter().all(|pid| runs(*pid)));
+    let shell = pty.pid() as libc::pid_t;
+    let started = Instant::now();
+    assert_eq!(end().unwrap(), Vec::<u32>::new());
+    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE + Duration::from_secs(2));
+    assert_eq!(pids.iter().filter(|pid| runs(**pid)).count(), 0, "{pids:?}");
+    assert!(!runs(shell));
+    read_to_exit(&rx, LONG);
+    // Nothing is left to do for the second time.
+    let again = Instant::now();
+    end().unwrap();
+    assert!(again.elapsed() < Duration::from_secs(1));
+    assert!(other.try_wait().unwrap().is_none(), "another program was ended too");
+    let _ = other.kill();
+    let _ = other.wait();
+}
+
+/// The audit of #405, R1: it was not ended the first time (the system may
+/// need long for one that waits for a disk). Each request goes at it again.
+#[test]
+fn what_was_not_ended_is_ended_when_it_is_asked_for_again() {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static STAYS: AtomicI32 = AtomicI32::new(0);
+    let (sink, rx) = collecting_sink();
+    let script = format!("{APART} sleep 1; echo all up; sleep 600");
+    let may_be_ended = |pid| pid != STAYS.load(Ordering::SeqCst);
+    let (_pty, end) = browser_terminal::pty::unix::retained_where(&sh_spec(&script), sink, may_be_ended).unwrap();
+    let mut seen = Vec::new();
+    read_until(&rx, &mut seen, "all up", LONG);
+    let text = text(&seen);
+    let pid: libc::pid_t = text.split('<').nth(1).unwrap().split('>').next().unwrap().parse().unwrap();
+    let _left = KillOnDrop(pid);
+    STAYS.store(pid, Ordering::SeqCst);
+    for _ in 0..2 {
+        let why = end().unwrap_err().to_string();
+        assert!(why.ends_with(&format!("PID {pid}")), "{why}");
+        assert!(runs(pid));
+    }
+    STAYS.store(0, Ordering::SeqCst);
+    let started = Instant::now();
+    assert_eq!(end().unwrap(), Vec::<u32>::new());
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!runs(pid));
+}
+
+#[test]
+fn what_obeys_the_hangup_may_finish_first() {
+    // The session of its own hears nothing of the terminal: it is told.
+    let dir = std::env::temp_dir().join(format!("bt-hup-{}", std::process::id()));
+    let _ = std::fs::remove_file(&dir);
+    // (Also where the shell itself ignores the hangup: recommendation 3.)
+    let script = format!(
+        "trap '' HUP; perl -MPOSIX -e 'POSIX::setsid(); $SIG{{HUP}}=sub {{ open F, \">\", \"{}\"; print F \"done\"; close F; exit }}; $|=1; print \"<$$>\"; sleep 600' & \
+         sleep 1; echo all up; while :; do sleep 1; done",
+        dir.display()
+    );
+    let (_pty, end, _rx, pids) = kept(&script, 1);
+    let _left = KillOnDrop(pids[0]);
+    let started = Instant::now();
+    end().unwrap();
+    assert!(started.elapsed() < browser_terminal::pty::unix::KILL_GRACE + Duration::from_secs(1), "waited {:?}", started.elapsed());
+    assert_eq!(std::fs::read_to_string(&dir).unwrap(), "done");
+    std::fs::remove_file(&dir).unwrap();
+}
+
+#[test]
+fn what_was_left_running_on_purpose_outlives_a_shell_that_ends_by_itself() {
+    let (_pty, end, rx, pids) = kept("(trap '' HUP; exec sleep 600 >/dev/null 2>&1 </dev/null) & echo \"<$!>\"; sleep 1; echo all up; exit 0", 1);
+    let _left = KillOnDrop(pids[0]);
+    read_to_exit(&rx, LONG);
+    end().unwrap();
+    assert!(runs(pids[0]));
 }

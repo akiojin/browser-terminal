@@ -490,6 +490,7 @@ cd rust && cargo test                        # the product's own tests
 cd rust/conformance && npm ci && node run.js # the conformance harness: the built server over HTTP,
                                              # WebSocket and a headless browser
 node tests/term-core.test.js                 # the page's terminal emulator (src/ui.html)
+node tests/page-recovery.test.js             # the page's way back to its tab after a break
 npm ci && npm run test:e2e                   # the page in a real browser, against the built server
 ```
 

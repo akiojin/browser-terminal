@@ -4,12 +4,12 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{forget_visitors, handoff, left::Now, Controller, Status, Typing};
-use super::{identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
+use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
+use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
-    CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty, PtyBackend,
-    PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
+    native_backend, CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty,
+    PtyBackend, PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
 use crate::session_lock::Lock;
 use crate::update::process::ProcessId;
@@ -38,6 +38,9 @@ const MAKE_WAY: Duration = Duration::from_secs(2);
 const START: Duration = Duration::from_secs(2);
 /// How long a host that ends waits for its seats to be gone.
 const SETTLE: Duration = Duration::from_secs(15);
+/// How long no holder is asked for after one that kept a tab waiting and did
+/// not come.
+const WITHOUT: Duration = Duration::from_secs(5 * 60);
 
 const NOBODY: ProcessId = ProcessId { pid: 0, created: 0 };
 
@@ -53,6 +56,9 @@ struct Host {
     /// How often this host has taken the seats back. A connection from before
     /// that is cut.
     turn: AtomicU64,
+    /// No holder could be had for the last terminal that was started, and
+    /// until when none is asked for.
+    without: Mutex<Option<Instant>>,
 }
 impl Host {
     fn controller(&self) -> io::Result<Controller<'_>> {
@@ -61,6 +67,7 @@ impl Host {
 }
 
 pub struct Backend {
+    rollout: Arc<Rollout>,
     writer: Arc<Writer>,
     /// A trial has the data directory only once it is confirmed.
     host: OnceLock<Arc<Host>>,
@@ -87,6 +94,8 @@ struct Seat {
     /// on with is not touched when this host ends.)
     taken: AtomicBool,
     released: AtomicBool,
+    /// No holder came for it, and no program was started.
+    bare: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -119,6 +128,7 @@ impl Said {
 impl Backend {
     pub fn new(writer: Arc<Writer>, keep: Keep) -> Self {
         Self {
+            rollout: Arc::default(),
             writer,
             host: OnceLock::new(),
             keep: Mutex::new(keep),
@@ -142,7 +152,13 @@ impl Backend {
             writer: self.writer.clone(),
             seats: Mutex::default(),
             turn: AtomicU64::new(0),
+            without: Mutex::default(),
         };
+        // Known by the time that somebody wants to know.
+        let rollout = self.rollout.clone();
+        let _ = thread::Builder::new()
+            .name("terminals-kept".into())
+            .spawn(move || drop(rollout.may_start()));
         Ok(self.host.get_or_init(|| Arc::new(host)))
     }
 }
@@ -172,11 +188,28 @@ impl PtyBackend for Backend {
         spec: &SpawnSpec,
         sink: EventSink,
     ) -> io::Result<Box<dyn Pty>> {
-        let host = self.host()?;
+        let host = match self.host() {
+            Ok(host) => host,
+            Err(e) => {
+                crate::log_warn!("terminal {id}: it ends with bt: {e}");
+                return native_backend().spawn(spec, sink);
+            }
+        };
         // A shell that is started again in its tab: the one before is over.
         let before = host.seats.lock().unwrap().get(id).cloned();
-        if before.is_some_and(|seat| !seat.leave(MAKE_WAY)) {
-            return Err(io::Error::other("the terminal before it is still there"));
+        let mut own = false;
+        if let Some(before) = before {
+            let left = before.leave(MAKE_WAY);
+            // (It never had a program: only its files are in the way.)
+            own = !left && before.bare.load(Ordering::Acquire);
+            if !left && !own {
+                return Err(io::Error::other("the terminal before it is still there"));
+            }
+        }
+        let without = *host.without.lock().unwrap();
+        own |= without.is_some_and(|until| Instant::now() < until);
+        if own || self.rollout.may_start().is_err() {
+            return native_backend().spawn(spec, sink);
         }
         // (Said at once: another directory is tried then.)
         let there = std::fs::metadata(&spec.cwd)?.is_dir();
@@ -194,16 +227,18 @@ impl PtyBackend for Backend {
             ops,
             taken: AtomicBool::new(true),
             released: AtomicBool::new(false),
+            bare: AtomicBool::new(false),
             state: Mutex::default(),
             changed: Condvar::new(),
         });
+        let sink = Arc::new(sink);
         host.seats
             .lock()
             .unwrap()
             .insert(id.to_owned(), seat.clone());
-        let (served, spec) = (seat.clone(), with_environment(spec));
+        let (served, all, to) = (seat.clone(), with_environment(spec), sink.clone());
         let run = move || {
-            served.begin(spec, keep, sink);
+            served.begin(all, keep, to);
             served.serve(&rx);
         };
         let run = thread::Builder::new().name(format!("seat-{id}")).spawn(run);
@@ -219,7 +254,13 @@ impl PtyBackend for Backend {
             .unwrap()
             .0;
         if let Some(Err(_)) = state.begun {
-            return state.begun.take().unwrap().map(|()| unreachable!());
+            let failed = state.begun.take().unwrap();
+            drop(state);
+            if seat.bare.load(Ordering::Acquire) {
+                // (Nothing of the seat uses it any more.)
+                return native_backend().spawn(spec, Box::new(move |event| sink(event)));
+            }
+            return failed.map(|()| unreachable!());
         }
         state.open = true;
         drop(state);
@@ -250,9 +291,11 @@ impl PtyBackend for Backend {
         let _ = std::fs::remove_dir(&host.records);
         let _ = std::fs::remove_dir(host.records.parent().unwrap());
         let left = found.into_iter().map(|found| {
+            let mut away = None;
             let now = match (found.now, found.birth) {
                 (Now::Gone, _) => LeftNow::Gone,
-                (Now::Here(status), Some(birth)) => {
+                (Now::Here(status, since), Some(birth)) => {
+                    away = since;
                     let (ops, rx) = mpsc::channel();
                     let seat = Arc::new(Seat {
                         host: host.clone(),
@@ -263,6 +306,7 @@ impl PtyBackend for Backend {
                         ops,
                         taken: AtomicBool::new(false),
                         released: AtomicBool::new(false),
+                        bare: AtomicBool::new(false),
                         state: Mutex::new(State {
                             begun: Some(Ok(())),
                             open: true,
@@ -276,12 +320,13 @@ impl PtyBackend for Backend {
                     seats.insert(found.seat.clone(), seat.clone());
                     LeftNow::Here(seat)
                 }
-                (Now::Here(_), None) => LeftNow::Unsure("it has no identity".into()),
+                (Now::Here(..), None) => LeftNow::Unsure("it has no identity".into()),
                 (Now::Unsure(why), _) => LeftNow::Unsure(why),
             };
             Ok(Left {
                 id: found.seat,
                 now,
+                away,
             })
         });
         left.collect()
@@ -297,6 +342,11 @@ impl PtyBackend for Backend {
         // (The first key opens the connection for typing, on the tab's own
         // thread: a program that does not read keeps it waiting.)
         Ok(Box::new(Kept { seat, typing: None }))
+    }
+
+    fn keeps(&self) -> bool {
+        let host = self.host.get();
+        self.rollout.starts() && host.is_none_or(|host| host.without.lock().unwrap().is_none())
     }
 
     fn leave(&self) -> io::Result<()> {
@@ -397,8 +447,8 @@ impl Seat {
 
     /// Starts the shell, however long that takes. The seat is known by then:
     /// whatever comes of it is let go with the seat.
-    fn begin(self: &Arc<Self>, spec: SpawnSpec, keep: Keep, sink: EventSink) {
-        let sink = Arc::new(sink);
+    fn begin(self: &Arc<Self>, spec: SpawnSpec, keep: Keep, sink: Arc<EventSink>) {
+        let since = Instant::now();
         let begun = (|| {
             let controller = self.host.controller()?;
             let status = controller.start(&self.id, self.birth, spec, keep)?;
@@ -408,7 +458,19 @@ impl Seat {
             let _ = self.who.set(status);
             self.follow_from(None, sink.clone())
         })();
-        let late = begun.as_ref().err().map(io::Error::to_string);
+        let bare = begun.as_ref().is_err_and(no_holder);
+        self.bare.store(bare, Ordering::Release);
+        let wait = if since.elapsed() < START {
+            Duration::ZERO
+        } else {
+            WITHOUT
+        };
+        *self.host.without.lock().unwrap() = bare.then(|| Instant::now() + wait);
+        let late = begun.as_ref().err().map(silent);
+        if let Some(why) = late.as_ref().filter(|_| bare) {
+            let id = &self.id;
+            crate::log_warn!("terminal {id}: nothing can keep it, so it ends with bt: {why}");
+        }
         if late.is_some() {
             self.release();
         }
@@ -418,7 +480,10 @@ impl Seat {
         drop(state);
         self.changed.notify_all();
         if let Some(why) = late.filter(|_| open) {
-            sink(PtyEvent::NotStarted(why));
+            sink(match bare {
+                true => PtyEvent::NotKept(why),
+                false => PtyEvent::NotStarted(why),
+            });
         }
     }
 
@@ -478,7 +543,7 @@ impl Seat {
                 }
                 continue;
             }
-            if let Some(lock) = &locked {
+            if let Some(lock) = locked.as_ref().filter(|_| !self.released()) {
                 let kept = self
                     .host
                     .controller()

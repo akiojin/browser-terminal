@@ -639,6 +639,29 @@ async fn answer(state: Arc<AppState>, req: Request) -> Response {
         return empty(StatusCode::NOT_FOUND);
     }
 
+    // ---- An explicit restart (BT-006 FR-30): the host is asked ----
+    if path == crate::update::restart::ROUTE {
+        use crate::update::restart;
+        if !authed {
+            return empty(StatusCode::UNAUTHORIZED);
+        }
+        if method == Method::GET {
+            return send_json(StatusCode::OK, &restart::status(state.update.as_deref()));
+        }
+        if method != Method::POST {
+            return empty(StatusCode::NOT_FOUND);
+        }
+        if !state.ready() {
+            return not_ready();
+        }
+        // As for an update: whoever asked may be gone before it is done.
+        let (host, coordinator) = (state.update.clone(), state.coordinator.clone());
+        let (code, answer) = tokio::spawn(async move { restart::restart(host, &coordinator).await })
+            .await
+            .unwrap_or_else(|_| (500, json!({ "state": "failed", "error": "the restart failed" })));
+        return send_json(StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), &answer);
+    }
+
     // POST /auth — the gate's form (before the token check: it is the check).
     if method == Method::POST && path == crate::gate::GATE_ROUTE {
         return gate_answer(&state, req).await;
@@ -2882,8 +2905,8 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}}"#,
-                info["created_at"], info["cwd"]
+                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false,"run":{}}}"#,
+                info["created_at"], info["cwd"], info["run"]
             )
         );
         assert_eq!(server.get("/api/sessions").await.1, format!("[{body}]"));

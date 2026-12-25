@@ -7,6 +7,7 @@
 //! live PTY only through a [`PtyWorker`], which runs the blocking calls on a
 //! thread of its own.
 
+use bt_install::layout::env as names;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
@@ -22,6 +23,8 @@ use crate::update::process::ProcessId;
 #[cfg(windows)]
 pub mod conpty;
 #[cfg(unix)]
+pub(crate) mod family;
+#[cfg(unix)]
 pub mod unix;
 
 /// Variables of this process that a session's shell does not inherit.
@@ -31,7 +34,18 @@ pub mod unix;
 /// It says nothing about the terminal in the page, which shows colour, and
 /// handed down it turns colour off in every program of every session.
 /// A session that names one of these itself (`SpawnSpec::env`) still gets it.
-pub const NOT_INHERITED: &[&str] = &["NO_COLOR"];
+///
+/// What the launcher tells the product that it starts is not for the shells
+/// of its tabs: a product started from one, past the launcher, would take
+/// itself for the one that the launcher had started (BT-001 FR-16).
+pub const NOT_INHERITED: &[&str] = &[
+    "NO_COLOR",
+    names::LAUNCHER_VERSION,
+    names::LAUNCHER_ENTRY,
+    names::LAUNCH_ID,
+    names::LAUNCH_SLOT,
+    names::LAUNCH_REASON,
+];
 
 /// What to start, and how.
 #[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -67,6 +81,9 @@ pub enum PtyEvent {
     /// In place of all of it: the program could not be started, and why.
     /// Only where the start took longer than the caller waited.
     NotStarted(String),
+    /// The same, and nothing but what was to keep it is the reason: no program
+    /// was started, and another attempt does without.
+    NotKept(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;
@@ -156,6 +173,16 @@ pub struct Left {
     /// The seat: the session's id.
     pub id: String,
     pub now: LeftNow,
+    pub away: Option<Away>,
+}
+/// How long nobody had it, as its holder says (BT-005 FR-19).
+#[derive(Debug, Clone, Copy)]
+pub struct Away {
+    pub since: std::time::SystemTime,
+    /// The host before gave it up for the next one, and was not lost.
+    pub let_go: bool,
+    /// Its program has ended.
+    pub over: bool,
 }
 pub enum LeftNow {
     /// It is there, or its end is: [`PtyBackend::resume`].
@@ -170,6 +197,12 @@ pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
 
 /// See [`Pty::end_handle`]. May block for the platform's kill grace period.
 pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// End the program of a kept terminal and all that it has started, and
+/// return when none of it runs any more (BT-003 FR-90). The error says what
+/// still does; it can be called again then. Otherwise: the processes that
+/// belong to another user, which nobody but that user can end.
+pub type EndAll = Box<dyn Fn() -> io::Result<Vec<u32>> + Send>;
 
 /// Reads a shell's current working directory from the operating system;
 /// `None` when it cannot be read (the shell is gone, or the lookup failed).
@@ -197,6 +230,10 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// Whether what is started now goes on when this process ends.
+    fn keeps(&self) -> bool {
+        false
+    }
     /// Another host is to follow, and takes up what is kept: this one does
     /// nothing to it any more. An error: something did not confirm that it was
     /// let go, and no other host may be started.

@@ -506,7 +506,7 @@ mod tests {
             slot: "a".into(),
             reason: "confirmed".into(),
         };
-        Ok(ProbeReport { product_version: "0.5.0".into(), launch: Some(launch) })
+        Ok(ProbeReport { product_version: "0.5.0".into(), launch: Some(launch), waits_for_kept: true })
     }
 
     /// An install with both entries at L1 and a directory with the L2 builds.

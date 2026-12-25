@@ -92,6 +92,12 @@ pub(super) fn verify_launch(intent: &Intent, exe: &Path) -> io::Result<()> {
         "invalid holder launch",
     )
 }
+pub(super) fn free(dir: &Path, area: &Path, seat: &str) -> io::Result<()> {
+    require(
+        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
+        "seat already reserved",
+    )
+}
 pub(super) fn launch(
     root: &Path,
     dir: &Path,
@@ -102,10 +108,7 @@ pub(super) fn launch(
     let _guard = guard(root)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
-    require(
-        !dir.try_exists()? && !receipt(area, seat).try_exists()?,
-        "seat already reserved",
-    )?;
+    free(dir, area, seat)?;
     let exe = env::current_exe()?;
     let digest = hash(&exe)?;
     let holders = root.join("holders");
@@ -215,10 +218,10 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
 // Keep the final acknowledgement outside both directories being removed.
 // Only a verified shutdown and reservation may create this record. It
 // fences reuse of this seat until the very last removal succeeds.
+const RECEIPT: &str = ".pty-supervisor-release-";
 fn receipt(area: &Path, seat: &str) -> PathBuf {
     area.join(format!("{RECEIPT}{seat}"))
 }
-const RECEIPT: &str = ".pty-supervisor-release-";
 /// The seats whose removal was interrupted.
 pub(super) fn receipts(area: &Path) -> io::Result<Vec<String>> {
     let mut seats = vec![];

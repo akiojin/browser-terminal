@@ -11,6 +11,9 @@ impl Session {
         self.cwd_tracked = false;
         self.binding = self.binding.applied(launch);
         self.profile = launch.map(|l| l.profile.name.clone());
+        if std::mem::take(&mut self.kept_said) {
+            self.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+        }
         for (_, tx) in self.clients.drain(..) {
             let _ = tx.send(Outbound::Close);
         }
@@ -170,6 +173,10 @@ impl Core {
             return Err(Error::Unavailable);
         }
         let session = &mut self.sessions[index];
+        // (Typed for the shell before, which never came to it.)
+        if session.owes_input() {
+            session.note(EARLY_LOST, self.cfg.scrollback_cap);
+        }
         session.generation = generation;
         session.apply_launch(launch.as_ref());
         session.cwd = cwd.to_string_lossy().into_owned();
