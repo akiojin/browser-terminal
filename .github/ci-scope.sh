@@ -18,7 +18,7 @@ while IFS= read -r file; do
     # (Nothing of these is compiled in or read by a test.)
     docs/* | specs/* | *.md | LICENSE) ;;
     # The checks themselves, so that a change of them is tried where it runs.
-    .github/workflows/ci.yml | .github/ci-scope.sh) code=true holder=true ;;
+    .github/workflows/ci.yml | .github/ci-scope.sh | .github/windows-*) code=true holder=true ;;
     rust/Cargo.* | rust/build.rs | rust/rust-toolchain.toml) code=true holder=true ;;
     rust/src/supervisor.rs | rust/src/supervisor/* | rust/src/pty/* | rust/src/update/*) code=true holder=true ;;
     rust/src/coordinator.rs | rust/src/coordinator/* | rust/src/split.rs | rust/src/split/*) code=true holder=true ;;

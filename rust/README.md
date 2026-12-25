@@ -1518,6 +1518,7 @@ A pull request runs the part that is needed to judge it:
 | Linux: `cargo build`, `cargo test`, the conformance harness (`node run.js`, with the `posix` suite) | yes | yes |
 | Linux: a type check of the Windows and macOS code, tests included | yes | yes |
 | Windows and macOS: the tests of the holder (`--features supervisor-lab`) | where the change can affect them | yes |
+| Windows: the build that those tests made imports what Windows provides, and nothing else beside the C runtime (`.github/windows-imports.ps1`; the release asks the same of the product) | where the change can affect them | yes |
 | Windows and macOS: `cargo build`, `cargo test`, the conformance harness; on Windows the self-update checks that drive a browser (`cargo test --test update_e2e -- --ignored`) | with the label `all-systems` | yes |
 
 - `.github/ci-scope.sh` decides from the names of the changed files what a
