@@ -1,7 +1,7 @@
 //! BT-002 FR-46. A trial has no Writer. Its caller supplies an inventory
 //! and independent expected identities, never a directory to enumerate.
 use super::*;
-use crate::split::recovery_record::{Record, Seat as Expected, MAX_RECORD};
+use crate::split::recovery_record::{Record, Seat as Expected};
 use std::collections::HashSet;
 
 #[derive(Clone, Deserialize, PartialEq)]
@@ -38,22 +38,8 @@ pub(super) fn reply(link: &mut transport::Link, request: &Request, raw: u64) -> 
 fn check_record(target: &Target) -> io::Result<u64> {
     // Interpret the existing v1 history record without opening history,
     // validating the actual tail, or acknowledging a single byte.
-    let bytes = serde_json::to_vec(&target.record)?;
-    require(
-        bytes.len() as u64 <= MAX_RECORD,
-        "oversized recovery record",
-    )?;
-    let r: Record =
-        serde_json::from_slice(&bytes).map_err(|_| io::Error::other("invalid recovery record"))?;
-    require(r.version == 1, "unknown recovery version")?;
-    require(
-        r.seat == target.expected
-            && r.seat.history_start.checked_add(r.out) == Some(r.history_end)
-            && r.last_id < 1 << 52
-            && r.tail_sha256.len() == 64
-            && r.tail_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
-        "inconsistent recovery record",
-    )?;
+    let r = Record::read(&serde_json::to_vec(&target.record)?).map_err(io::Error::other)?;
+    require(r.seat == target.expected, "another seat's recovery record")?;
     Ok(r.raw)
 }
 
@@ -184,6 +170,46 @@ pub fn check(area: &Path, inventory: io::Result<Vec<Target>>) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record that this lets through and a restore refuses would commit an
+    /// update whose seats cannot be gone on with (#357).
+    #[test]
+    fn a_record_is_checked_as_the_restore_checks_it() {
+        let target = |change: fn(&mut serde_json::Value)| {
+            let mut record = serde_json::json!({
+                "version": 1,
+                "seat": {
+                    "area": vec![1u8; 16], "boot": vec![2u8; 16],
+                    "holder": {"pid": 42, "created": 123},
+                    "id": "seat-7", "birth": vec![3u8; 16], "assignment": 0,
+                    "launch_revision": null, "lock_revision": null, "history_start": 5
+                },
+                "history_end": 7, "raw": 9, "out": 2, "last_id": 0,
+                "tail_sha256": "ab".repeat(32)
+            });
+            change(&mut record);
+            Target {
+                expected: serde_json::from_value(record["seat"].clone()).unwrap(),
+                record,
+            }
+        };
+        assert_eq!(check_record(&target(|_| {})).unwrap(), 9);
+        for change in [
+            (|r| {
+                r["seat"]["area"] = vec![0u8; 16].into();
+                r["seat"]["boot"] = vec![0u8; 16].into();
+            }) as fn(&mut serde_json::Value),
+            |r| r["seat"]["assignment"] = serde_json::Value::Null,
+            |r| r["seat"]["assignment"] = 7.into(),
+            |r| r["tail_sha256"] = "AB".repeat(32).into(),
+            |r| r["version"] = 2.into(),
+        ] {
+            assert!(check_record(&target(change)).is_err());
+        }
+        let mut other = target(|_| {});
+        other.expected.birth = [4; 16];
+        assert!(check_record(&other).is_err());
+    }
 
     #[test]
     fn busy_connection_retries_only_until_the_inventory_deadline() {

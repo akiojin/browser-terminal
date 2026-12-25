@@ -291,8 +291,8 @@ mod tests {
             closed: None,
         });
         let mut writer = Writer::new(&store::store_path(&config), Some(stamp), Arc::new(AtomicU64::new(0)));
-        writer.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()] }).unwrap();
-        writer.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 9, b"PS> two\r\n"), open("bbbb2222", 20, b"")], past: vec![past] }).unwrap();
+        writer.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 0, b"PS> one\r\n"), open("bbbb2222", 0, b"\x1b[?1049hfull screen")], past: vec![past.clone()], ..Default::default() }).unwrap();
+        writer.save(&Snapshot { groups: vec![], open: vec![open("aaaa1111", 9, b"PS> two\r\n"), open("bbbb2222", 20, b"")], past: vec![past], ..Default::default() }).unwrap();
         config
     }
 
@@ -448,10 +448,11 @@ mod tests {
             groups: vec![],
             open: (0..8).map(|i| open(i, if i == 0 { total - total / 10 } else { small })).collect(),
             past: (0..400).map(|i| past(i, small)).collect(),
+            ..Default::default()
         };
         let mut writer = Writer::new(&store::store_path(&config), None, Arc::new(AtomicU64::new(0)));
         writer.save(&snapshot).unwrap();
-        writer.save(&Snapshot { groups: vec![], open: snapshot.open.iter().map(|o| OpenSave { from: o.bytes.len() as u64, bytes: Vec::new(), ..o.clone() }).collect(), past: snapshot.past.clone() }).unwrap();
+        writer.save(&Snapshot { groups: vec![], open: snapshot.open.iter().map(|o| OpenSave { from: o.bytes.len() as u64, bytes: Vec::new(), ..o.clone() }).collect(), past: snapshot.past.clone(), ..Default::default() }).unwrap();
         drop(snapshot);
 
         let size = |dir: &Path| tree(dir).iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>();

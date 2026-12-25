@@ -36,8 +36,18 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
         return query::check(&area, load(&area.join("targets.json"))).map_err(io::Error::other);
     }
     placement::confirmed()?;
-    let writer = Writer::default();
+    let writer = Arc::new(Writer::default());
     writer.acquire(&area).map_err(io::Error::other)?;
+    if args[0] == "speed" {
+        let kept = super::super::host::Backend::new(writer, Keep::Disk);
+        let own = pty::native_backend();
+        println!(
+            "own {}\nkept {}",
+            speed(&*own, &area)?,
+            speed(&kept, &area)?
+        );
+        return Ok(());
+    }
     if args[0] == "handoff" {
         return exercise_handoff(&writer, load(&area.join("targets.json"))?);
     }
@@ -82,8 +92,10 @@ fn driver(args: &[std::ffi::OsString]) -> io::Result<()> {
             require(started.is_err(), "started without a place for its output")?;
             return Ok(());
         }
+        Some("flood") => start_flood(&host, seat, Keep::Disk)?,
+        Some("flood-memory") => start_flood(&host, seat, Keep::Memory)?,
         // Each step is a host of its own, and ends without a farewell.
-        Some("first" | "gone" | "second" | "stuck" | "last") => {
+        Some("drain" | "first" | "gone" | "second" | "stuck" | "last") => {
             exercise_output(&host, seat, args[0].to_str().unwrap())?
         }
         Some("stop") if args.len() == 3 => host.stop(seat, &args[2].to_string_lossy())?,
@@ -122,6 +134,80 @@ fn read_until(stream: &mut Stream<'_, '_>, kept: &mut Notes, end: &str) -> io::R
     }
 }
 
+/// The time to a terminal, and from a key to its echo (Issue #382).
+fn speed(backend: &dyn pty::PtyBackend, area: &Path) -> io::Result<serde_json::Value> {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let sink: pty::EventSink = Box::new(move |event| {
+        let bytes = match event {
+            PtyEvent::Output(bytes) => bytes,
+            PtyEvent::Kept(chunk) => chunk.bytes,
+            PtyEvent::Exited | PtyEvent::NotStarted(_) => return,
+        };
+        let _ = tx.lock().unwrap().send((Instant::now(), bytes));
+    });
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe", vec!["/d", "/k", "prompt $g"])
+    } else {
+        ("/bin/sh", vec!["-c", "echo '>'; exec cat"])
+    };
+    let spec = SpawnSpec {
+        program: program.into(),
+        args: args.into_iter().map(str::to_owned).collect(),
+        cwd: area.to_owned(),
+        env: vec![],
+        unset: vec![],
+        cols: 80,
+        rows: 24,
+    };
+    let start = Instant::now();
+    let mut terminal = backend.spawn_seat("a1000001", Uuid::new_v4(), &spec, sink)?;
+    let spawned = start.elapsed();
+    let wait = Duration::from_secs(20);
+    let gone = |_| io::Error::other("no output");
+    loop {
+        let (at, bytes) = rx.recv_timeout(wait).map_err(gone)?;
+        if bytes.contains(&b'>') {
+            let ready = at - start;
+            thread::sleep(Duration::from_millis(500));
+            while rx.try_recv().is_ok() {}
+            let mut echoes = vec![];
+            for i in 0..300u32 {
+                // (No line gets long, and no two keys in a row are the same.)
+                let key = b'a' + (i % 26) as u8;
+                let sent = Instant::now();
+                terminal.write(&[key])?;
+                let taken = sent.elapsed();
+                loop {
+                    let (at, bytes) = rx.recv_timeout(wait).map_err(gone)?;
+                    if bytes.contains(&key) {
+                        echoes.push((at.saturating_duration_since(sent), taken));
+                        break;
+                    }
+                }
+                if i % 26 == 25 {
+                    terminal.write(b"\r")?;
+                    thread::sleep(Duration::from_millis(50));
+                    while rx.try_recv().is_ok() {}
+                }
+            }
+            (terminal.kill_handle())();
+            (terminal.end_handle())();
+            let at = |mut all: Vec<Duration>, share: usize| {
+                all.sort();
+                all[all.len() * share / 100].as_micros() as u64
+            };
+            let echo: Vec<_> = echoes.iter().map(|e| e.0).collect();
+            let taken: Vec<_> = echoes.iter().map(|e| e.1).collect();
+            return Ok(json!({
+                "spawn_ms": spawned.as_millis() as u64, "first_output_ms": ready.as_millis() as u64,
+                "echo_us": {"p50": at(echo.clone(), 50), "p95": at(echo.clone(), 95), "p99": at(echo, 99)},
+                "write_us": {"p50": at(taken.clone(), 50), "p95": at(taken, 95)},
+            }));
+        }
+    }
+}
+
 fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<Status> {
     let path = host.area.join("kept.json");
     let mut kept: Notes = if path.try_exists()? {
@@ -138,15 +224,16 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
         require(proof == Some(point.witness()), "another witness")?;
     }
     let mut stream = host.follow(seat, kept.point.clone())?.ok_or_else(lost)?;
+    let mut typing = host.typing(seat)?;
     match step {
         "first" => {
             read_until(&mut stream, &mut kept, "ready")?;
-            host.resize(seat, 100, 30)?;
+            typing.resize(100, 30)?;
             // The console of Windows takes the new size on a thread of its
             // own, and then paints the whole screen again (BT-009 FR-9).
             // What the program writes from here on comes only once.
             read_until(&mut stream, &mut kept, "<sized>")?;
-            host.input(seat, b"one\r")?;
+            typing.write(b"one\r")?;
             read_until(&mut stream, &mut kept, "<one>")?;
             save(&path, &kept)?;
             let point = kept.point.clone().unwrap();
@@ -163,14 +250,20 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
                 host.follow(seat, None)?.is_none(),
                 "went back to what is released",
             )?;
-            host.input(seat, b"two\r")?;
+            typing.write(b"two\r")?;
         }
         "gone" => {
             // Gives nothing back of what it has read, and is gone.
             read_until(&mut stream, &mut kept, "<two>")?;
-            host.input(seat, b"three\r")?;
+            typing.write(b"three\r")?;
             read_until(&mut stream, &mut kept, "<three>")?;
             std::process::exit(0);
+        }
+        "drain" => {
+            read_until(&mut stream, &mut kept, "<done>")?;
+            save(&path, &kept)?;
+            let point = kept.point.clone().unwrap();
+            require(host.saved(seat, point.raw, point.out)?, "not released")?;
         }
         "second" => {
             read_until(&mut stream, &mut kept, "<three>")?;
@@ -184,9 +277,13 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
             // would throw away what no line can hold instead of waiting.
             // (The console of Windows takes in any amount.)
             read_until(&mut stream, &mut kept, "<raw>")?;
-            host.input(seat, &vec![b'x'; 2 * INPUT])?;
+            let typed = thread::spawn(move || typing.write(&vec![b'x'; 2 * INPUT]));
+            thread::sleep(Duration::from_secs(1));
+            #[cfg(unix)]
+            require(!typed.is_finished(), "the input was not stuck")?;
             let done = host.end(seat)?;
             require(done.exited, "not ended")?;
+            let _ = typed.join();
         }
         _ => while !stream.next()?.over {},
     }
@@ -201,35 +298,52 @@ fn start_program(host: &Controller<'_>, seat: &str, listen: bool) -> io::Result<
     start_as(host, seat, Uuid::new_v4(), listen)
 }
 
+/// More than the holder keeps in memory while files can be written.
+fn start_flood(host: &Controller<'_>, seat: &str, keep: Keep) -> io::Result<Status> {
+    #[cfg(unix)]
+    let program = "seq -w 1 250000; echo '<done>'; sleep 600";
+    #[cfg(windows)]
+    let program = "$t = [Text.StringBuilder]::new(); foreach ($i in 1..250000) { [void]$t.Append($i.ToString('d6')).Append(\"`r`n\"); if ($i % 1000 -eq 0) { [Console]::Write($t.ToString()); [void]$t.Clear() } }; [Console]::WriteLine('<done>'); [Threading.Thread]::Sleep(600000)";
+    start_shell(host, seat, Uuid::new_v4(), program, keep)
+}
+
 fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io::Result<Status> {
     #[cfg(unix)]
-    let (program, args) = (
-        "/bin/sh",
-        vec![
-            "-c",
-            if listen {
-                "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
-            } else {
-                "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
-            },
-        ],
-    );
+    let program = if listen {
+        "stty -echo; echo ready; until [ \"$(stty size)\" = '30 100' ]; do sleep 0.1; done; echo '<sized>'; for i in 1 2 3; do read l; echo \"<$l>\"; done; stty raw; echo '<raw>'; sleep 600"
+    } else {
+        "i=0; while [ $i -lt 600 ]; do echo tick; sleep 1; i=$((i+1)); done"
+    };
+    // Exercise ConPTY with distinct visible changes on each tick.
+    #[cfg(windows)]
+    let program = if listen {
+        "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
+    } else {
+        "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
+    };
+    start_shell(host, seat, birth, program, Keep::Disk)
+}
+
+fn start_shell(
+    host: &Controller<'_>,
+    seat: &str,
+    birth: Uuid,
+    command: &str,
+    keep: Keep,
+) -> io::Result<Status> {
+    #[cfg(unix)]
+    let (program, args) = ("/bin/sh", ["-c", command]);
+    // Avoid pipeline formatting and cmdlet discovery in the relay's
+    // intentionally minimal environment.
     #[cfg(windows)]
     let (program, args) = (
         "powershell.exe",
-        vec![
+        [
             "-NoProfile",
             "-NoLogo",
             "-NonInteractive",
             "-Command",
-            // Exercise ConPTY with distinct visible changes on each tick.
-            // Avoid pipeline formatting and cmdlet discovery in the relay's
-            // intentionally minimal environment.
-            if listen {
-                "[Console]::WriteLine('ready'); while ([Console]::WindowWidth -ne 100 -or [Console]::WindowHeight -ne 30) { [Threading.Thread]::Sleep(100) }; [Console]::WriteLine('<sized>'); foreach ($i in 1..3) { $l = ''; while (($k = [Console]::ReadKey($true)).Key -ne 'Enter') { $l += $k.KeyChar }; [Console]::WriteLine('<' + $l + '>') }; [Console]::WriteLine('<raw>'); [Threading.Thread]::Sleep(600000)"
-            } else {
-                "for ($i = 0; $i -lt 600; $i++) { [Console]::WriteLine($i); [Threading.Thread]::Sleep(1000) }"
-            },
+            command,
         ],
     );
     host.start(
@@ -237,13 +351,14 @@ fn start_as(host: &Controller<'_>, seat: &str, birth: Uuid, listen: bool) -> io:
         birth,
         SpawnSpec {
             program: program.into(),
-            args: args.into_iter().map(str::to_owned).collect(),
+            args: args.map(str::to_owned).into(),
             cwd: host.area.to_owned(),
             env: vec![],
             unset: vec![],
             cols: 80,
             rows: 24,
         },
+        keep,
     )
 }
 

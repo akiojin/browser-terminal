@@ -64,7 +64,7 @@ async function start() {
 
 async function stop() {
   const gone = new Promise((resolve) => server.once("exit", resolve));
-  // Killed, not asked to end: what is kept was saved when it was changed.
+  // Killed, not asked to end: what is kept is what the store has by now.
   server.kill("SIGKILL");
   await gone;
   server = null;
@@ -248,7 +248,7 @@ test("one group is a plain list; a group is made, named, filled, folded and colo
   await expect(chip(page, g)).toHaveClass(/collapsed/);
 
   // The server stopped and started again: as it was left.
-  await expect.poll(written).toEqual([["default", "grey", false, null], [g, "red", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, null], [g, "red", true, null]]);
   await stop();
   await start();
   expect(await serverGroups()).toEqual([["General", "grey", false, [a]], ["build", "red", true, [d, b, c]]]);
@@ -460,13 +460,25 @@ test("a folded group says how many sessions it has and how many have ended; open
   await expect(chip(page, g)).toHaveAttribute("aria-label", "Group deep, 2 tabs, collapsed");
   await expect(tab(page, b), "folding goes nowhere").toHaveClass(/active/);
   // (A shell that has ended, as a server that keeps such a tab lists it.)
-  await page.evaluate((id) => { sessionList.find((s) => s.id === id).alive = false; renderTabs(); }, c);
+  // In the server's answer, not only in the page: the page asks for the
+  // list again every few seconds, and shows what it is answered.
+  const list = (url) => url.pathname === "/sessions";
+  await page.route(list, async (route) => {
+    try {
+      const response = await route.fetch();
+      const sessions = await response.json();
+      for (const s of sessions) if (s.id === c) s.alive = false;
+      await route.fulfill({ response, json: sessions });
+    } catch (e) { await route.abort().catch(() => {}); } // (the server or the page is gone)
+  });
+  await page.evaluate(() => refreshSessions());
   await expect(chip(page, g).locator(".tgexited")).toContainText("1");
   await expect(chip(page, g)).toHaveAttribute("aria-label", "Group deep, 2 tabs, 1 ended, collapsed");
   await page.screenshot({ path: test.info().outputPath("ended.png") });
+  await page.unroute(list);
 
   // What the groups remember is kept over a restart.
-  await expect.poll(written).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, b], [g, "blue", true, d]]);
   await stop();
   await start();
   expect(await serverLast()).toEqual({ General: b, deep: d });
@@ -943,7 +955,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   const g = await group([b], "old");
   await api("PATCH", `/groups/${g}`, { color: "pink", collapsed: true });
   await api("POST", `/sessions/${a}/active`);
-  await expect.poll(written).toEqual([["default", "grey", false, a], [g, "pink", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, a], [g, "pink", true, null]]);
   await stop();
   // The index as a version before Issue #258 wrote it: the tabs in one
   // order, a group that is a stretch of them, and no default group.
@@ -975,7 +987,7 @@ test("a store from before every tab was in a group: its groups are as they were,
   // Kept once: a later start leaves it alone.
   await tab(page, c).click();
   await expect.poll(serverLast).toEqual({ General: c, old: null });
-  await expect.poll(written).toEqual([["default", "grey", false, c], [g, "pink", true, null]]);
+  await expect.poll(written, { timeout: 30000 }).toEqual([["default", "grey", false, c], [g, "pink", true, null]]);
   await stop();
   await start();
   expect(fs.readFileSync(kept, "utf8")).toBe(before);

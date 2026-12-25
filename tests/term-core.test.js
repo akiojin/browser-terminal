@@ -54,6 +54,16 @@ function ok(cond, name) { eq(!!cond, true, name); }
   eq(t.lineText(0), "aXc", "backspace overwrite");
 }
 
+// 3d. What the holder writes after a loss (`CLOSED` in
+// rust/src/supervisor/output.rs) closes whatever was cut off, and shows nothing.
+for (const [name, cut] of [["nothing", ""], ["a CSI", "\x1b[38;5;1"], ["ESC (", "\x1b("],
+  ["ESC )", "\x1b)"], ["ESC #", "\x1b#"], ["an ESC", "\x1b"], ["an OSC", "\x1b]0;ti"], ["a DCS", "\x1bPq"]]) {
+  const t = new TermCore(80, 24);
+  t.feed("text" + cut);
+  t.feed("\x1b\x1b\x1b\\ABC");
+  eq(t.lineText(0), "textABC", "a loss after " + name + " swallows nothing and shows nothing");
+}
+
 // 4. SGR colors land on cells
 {
   const t = new TermCore(80, 24);
@@ -3299,7 +3309,7 @@ else {
 {
   const html = fs.readFileSync(path.join(__dirname, "..", "src", "ui.html"), "utf8");
   const hBegin = html.indexOf("/* === UI-HELPERS-BEGIN === */"), hEnd = html.indexOf("/* === UI-HELPERS-END === */");
-  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionTitle, sessionTabParts, sessionOptionLabel, sessionTabTip, sessionMatches };")();
+  const h = new Function(html.slice(hBegin, hEnd) + "\nreturn { sessionTitle, sessionHeld, sessionTabParts, sessionOptionLabel, sessionTabTip, sessionMatches };")();
   const plain = { id: "a", name: "shell-3", user_name: null, alive: true, title: "vim README.md" };
   const named = { id: "b", name: "shell-4", user_name: "Build", alive: true, title: "make -j8", profile: "PowerShell" };
   eq([h.sessionTitle(plain), h.sessionTitle({ title: "  spaced  " }), h.sessionTitle({}), h.sessionTitle({ title: 5 }), h.sessionTitle(null)].join("|"), "vim README.md|spaced|||", "title: a session's title, or none");
@@ -3322,6 +3332,10 @@ else {
   eq(JSON.stringify(h.sessionTabParts(plain)), JSON.stringify({ label: "shell-3", user: "", title: "vim README.md", state: "" }), "title: a tab without a name shows it after its number");
   eq(JSON.stringify(h.sessionTabParts(named)), JSON.stringify({ label: "shell-4", user: "Build", title: "", state: "" }), "title: a tab with a name shows the name, not the title");
   eq(JSON.stringify(h.sessionTabParts({ name: "shell-5", alive: false })), JSON.stringify({ label: "shell-5", user: "", title: "", state: " (exited)" }), "title: a session without one (an older server's) is as it was");
+  // On hold after a restart of the server: not over, and the tooltip says why (BT-003 FR-86).
+  const waits = { name: "shell-6", alive: false, held: "its terminal does not answer" };
+  eq([h.sessionOptionLabel(waits), h.sessionHeld(waits), h.sessionHeld({ ...waits, alive: true }), h.sessionHeld({ alive: false }), h.sessionHeld(null)].join("|"), "shell-6 (on hold)|its terminal does not answer|||", "held: a tab on hold has not exited");
+  ok(h.sessionTabTip(waits).startsWith("shell-6 (on hold) — On hold: its terminal does not answer. ") && /Restart the server .* close the tab/.test(h.sessionTabTip(waits)), "held: the tooltip says why, and what can be done");
   // The name first, the number last, the state after both (Issue #256).
   eq([h.sessionOptionLabel({ ...named, alive: false }), h.sessionOptionLabel({ name: "shell-5", alive: false }), h.sessionOptionLabel({ name: "shell-6", user_name: "  ", alive: true })].join("|"),
      "Build · shell-4 (exited)|shell-5 (exited)|shell-6", "order: name, number, state; without a name the number alone");
@@ -4097,6 +4111,27 @@ else {
     eq([h.sideOpenFrom(null, 1100), h.sideOpenFrom("hidden", 1100), h.sideOpenFrom("shown", 1100), h.sideOpenFrom(null, 600), h.sideOpenFrom("shown", 600)].join(","),
        "true,false,true,false,false", "sidebar: shown unless it was hidden; in a narrow window it starts hidden");
   }
+}
+
+// Experiments (BT-006 FR-35; Issue #225): what belongs to one is in the page only while it is on.
+{
+  const from = html.indexOf("// --- experiments (BT-006 FR-35)"), to = html.indexOf("function closeSettings(");
+  ok(from >= 0 && to > from, "experiments: the code is there");
+  const panel = []; // the rows in front of the keys
+  const document = {
+    getElementById: (id) => id === "setkeys" ? { before: (row) => panel.push(row) } : panel.find((row) => row.id === id) || null,
+    createElement: () => { const row = { remove: () => panel.splice(panel.indexOf(row), 1) }; return row; },
+  };
+  const h = new Function("document", html.slice(from, to) + "\nreturn { experimentOn, noteExperiments };")(document);
+  const now = () => h.experimentOn("sample") + ":" + panel.map((row) => row.textContent).join("|");
+  const after = (on) => { h.noteExperiments(on); return now(); };
+  eq(now(), "false:", "experiments: off until the server says otherwise");
+  eq(after(undefined), "false:", "experiments: a server that says nothing has none on");
+  eq(after(["another"]), "false:", "experiments: one the page does not know shows nothing");
+  eq(after(["another", "sample"]), "true:Sample experiment", "experiments: on, and its row is there");
+  eq(after(["sample"]), "true:Sample experiment", "experiments: said again, there is still one row");
+  eq(after([]), "false:", "experiments: off, and the row is gone");
+  eq(after(["sample"]) + " " + after(undefined), "true:Sample experiment false:", "experiments: a hello that names none turns it off");
 }
 
 console.log(failures === 0 ? "\nALL UNIT TESTS PASSED" : "\n" + failures + " UNIT TEST(S) FAILED");

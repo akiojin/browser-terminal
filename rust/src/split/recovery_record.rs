@@ -1,4 +1,6 @@
-//! BT-003 FR-87. Shared wire types only. Decoding grants no ownership.
+//! BT-003 FR-87. The record v1, and what holds for every one of them: the
+//! host that restores and the trial that only asks (BT-002 FR-46) must not
+//! differ in what they take for a record. Decoding grants no ownership.
 use crate::update::process::ProcessId;
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +22,20 @@ pub struct Seat {
     pub history_start: u64,
 }
 
+impl Seat {
+    /// Every part of the identity is there. Zeros and `null` stand for
+    /// something that was never found out, and match nothing.
+    pub(crate) fn known(&self) -> bool {
+        !self.id.is_empty()
+            && self.area != [0; 16]
+            && self.boot != [0; 16]
+            && self.birth != [0; 16]
+            && self.holder.pid != 0
+            && self.holder.created != 0
+            && (self.assignment == 0 || self.assignment.as_str().is_some_and(|s| !s.is_empty()))
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Record {
@@ -30,4 +46,33 @@ pub(crate) struct Record {
     pub(crate) out: u64,
     pub(crate) last_id: u64,
     pub(crate) tail_sha256: String,
+}
+
+impl Record {
+    /// A record v1 that can be true. Whether it is, only the history, the
+    /// index and the holder can say.
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() as u64 > MAX_RECORD {
+            return Err("oversized recovery record");
+        }
+        let record: Self = serde_json::from_slice(bytes).map_err(|_| "invalid recovery record")?;
+        if record.version != 1 {
+            return Err("unknown recovery version");
+        }
+        record
+            .sound()
+            .then_some(record)
+            .ok_or("inconsistent recovery record")
+    }
+
+    fn sound(&self) -> bool {
+        self.seat.known()
+            && self.seat.history_start.checked_add(self.out) == Some(self.history_end)
+            && self.last_id < 1 << 52
+            && self.tail_sha256.len() == 64
+            && self
+                .tail_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
 }
