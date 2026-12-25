@@ -598,7 +598,7 @@ fn a_page_knows_the_shell_of_a_kept_tab_again() {
 
     drop(rig.backend.holders.lock().unwrap().remove(0)); // (its folder went with it)
     let mut rig = after(&p, rig, here);
-    let again = told(&mut rig.attach_to(&id), "session");
+    let again = told(&mut opens(&mut rig, &id), "session");
     assert_eq!((&again["run"], &again["kept"]), (&next["run"], &next["kept"]));
 
     let mut rig = after(&p, rig, |_| LeftNow::Unsure("its holder does not answer".into()));
