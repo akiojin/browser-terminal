@@ -47,7 +47,14 @@ fn port() -> u16 {
     loop {
         let next = std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed);
         let port = 20_000 + (next % 10_000) as u16;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // (Not taken to see whether it is free: on a Mac a program that a test
+        // beside this one starts in that moment can get the socket along with
+        // it, and keeps the port. On Windows a refusal takes two seconds.)
+        let free = match cfg!(windows) {
+            true => TcpListener::bind(("127.0.0.1", port)).is_ok(),
+            false => TcpStream::connect(("127.0.0.1", port)).is_err(),
+        };
+        if free {
             return port;
         }
     }
