@@ -48,6 +48,7 @@ fn main() {
             experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            running: None,
             diagnostics: None,
         };
         let (picks, picked) = mpsc::channel();

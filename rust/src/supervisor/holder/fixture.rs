@@ -562,6 +562,7 @@ fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<
         protocol: PROTOCOL,
         secret: load(&dir.join("secret"))?,
         action: Action::Stop,
+        aside: false,
     };
     let mut stale = old
         .follow(id, None)?
@@ -605,4 +606,20 @@ fn exercise_handoff(writer: &Writer, targets: Vec<query::Target>) -> io::Result<
     }
     println!("{}", serde_json::to_string(&after)?);
     Ok(())
+}
+
+/// For the tests of a quit while a terminal is being started: that does not go
+/// on for as long as this file is there.
+pub(super) fn slow(area: &Path, what: &str) {
+    while area.join(what).exists() {
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// For the tests of a seat that cannot be ended: nothing in it is killed for as
+/// long as this file is there.
+#[cfg(unix)]
+pub(super) fn ends(area: &Path) -> impl Fn(i32) -> bool + Send + 'static {
+    let stays = area.join("stays");
+    move |_| !stays.exists()
 }
