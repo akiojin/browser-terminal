@@ -362,6 +362,10 @@ impl Core {
         s.pty = None;
         s.alive = false;
         let kept = s.kept.take();
+        // (A shell that did start may have had what was typed.)
+        if kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some()) {
+            s.early = Some(Vec::new());
+        }
         s.binding = interrupted(s.binding.clone(), "restart_interrupted");
         let Some(kept) = kept else {
             self.start_again(r, true);

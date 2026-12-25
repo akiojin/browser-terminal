@@ -1499,6 +1499,157 @@ fn product_holder_stop_after_an_update_that_was_not_applied() {
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
 }
 
+fn restart_command(lab: &Lab) -> (String, i32) {
+    let out = Command::new(lab.world.install.join(CONSOLE_ENTRY))
+        .args(["restart", "--config"])
+        .arg(&lab.world.config)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).concat();
+    (text, out.status.code().unwrap())
+}
+
+// BT-006 AC-33, BT-004 FR-28. Only the host is replaced: the same version,
+// the same selection, the same seat, and no request to end it.
+#[test]
+fn product_holder_explicit_restart_replaces_only_the_host() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let sample = || -> (u32, Status) {
+        let pid = lab.world.wait_serving(OLD);
+        let v = lab.read(&format!("seat-{pid}.json")).unwrap_or_else(|| panic!("host {pid} failed to attach: {:?}", lab.read("error.json")));
+        (pid, serde_json::from_value(v).unwrap())
+    };
+    let mut initial = lab.launch();
+    let (pid, first) = sample();
+    let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
+    // A tab of the page, which is not a kept seat here: it comes back.
+    assert_eq!(lab.world.post("/api/sessions", json!({ "name": "tab" })).status, 200);
+    let selection = lab.world.selection();
+
+    // Nobody but who has the token.
+    let refused = local::request(&lab.world.address(), "POST", "/restart", "wrong", Some(b"{}"), Duration::from_secs(5)).unwrap();
+    assert_eq!(refused.status, 401);
+
+    // Nor is a server that refuses the token one that does not run.
+    let config = fs::read_to_string(&lab.world.config).unwrap();
+    fs::write(&lab.world.config, config.replace(&lab.world.token, "another-token-0123456789abcdef")).unwrap();
+    let (said, code) = restart_command(&lab);
+    assert!(code == 1 && said.contains("does not accept the token"), "{said}");
+    // A successor that could not serve says why, and this host goes on.
+    fs::write(&lab.world.config, "port = 'none'").unwrap();
+    assert_eq!(lab.world.post("/restart", json!({})).status, 202);
+    wait_for("the reason", Duration::from_secs(60), || {
+        let reply = lab.world.request("GET", "/restart", None).ok();
+        reply.and_then(|r| r.json()).is_some_and(|v| v["error"].as_str().is_some_and(|why| why.contains("the successor cannot take over: the config")))
+    });
+    assert_eq!(lab.world.wait_serving(OLD), pid);
+    fs::write(&lab.world.config, config).unwrap();
+
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 0, "{said}\n{}", initial.output());
+    let (next, seat) = sample();
+    assert_ne!(next, pid);
+    assert!(said.contains(&format!("PID {pid} has handed over to PID {next}")), "{said}");
+    assert_eq!((&first.birth, first.holder, first.shell), (&seat.birth, seat.holder, seat.shell));
+    assert!(seat.bytes > first.bytes && !seat.exited);
+    assert_eq!(initial.exit_code(Duration::from_secs(30)), Some(0), "{}", initial.output());
+    assert_eq!(lab.world.selection(), selection);
+    assert_eq!(lab.read("pty-supervisor/a1000001/generation").unwrap()["host"]["pid"], next);
+    assert_eq!(lab.read(&format!("detached-{pid}.json")), Some(json!(first.birth)));
+    assert_eq!(lab.world.sessions().len(), 1);
+    // The next one is the host of the install, with nothing left over.
+    assert_eq!(lab.world.get("/update/status").json().unwrap()["host"], true);
+    for left in ["restart.json", "restart.ready.json", "restart.quit.json", "restart.spec.json"] {
+        assert!(!lab.world.install.join("update").join(left).exists(), "{left}");
+    }
+
+    // And once more, from a host that came by a restart.
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 0, "{said}");
+    let (last, seat) = sample();
+    assert!(last != next && last != pid && seat.shell == first.shell && first.shell.is_running());
+    lab.world.pick("quit");
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+}
+
+// A successor that ends before its word: the host stays, with its seat.
+#[test]
+fn product_holder_failed_restart_keeps_the_host_and_the_seat() {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let _initial = lab.world.start_host(&[
+        ("BT_DEBUG_SUPERVISOR_RUN", &lab.run),
+        ("BT_DEBUG_TRAY_PICKS", lab.world.picks().to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_DIE_AT", "successor:before-ready"),
+    ]);
+    let pid = lab.world.wait_serving(OLD);
+    let first: Status = serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
+    let _cleanup = Cleanup(&first);
+    let targets = json!([query::target("a1000001", &first)]);
+    fs::write(lab.dir.join("targets.json"), targets.to_string()).unwrap();
+    let (said, code) = restart_command(&lab);
+    assert_eq!(code, 1, "{said}");
+    assert!(said.contains("NOT restarted: the successor ended before it could take over") && said.contains(&format!("goes on as before (PID {pid})")), "{said}");
+    assert_eq!(lab.world.wait_serving(OLD), pid);
+    assert_eq!(lab.world.post("/api/sessions", json!({})).status, 200);
+    assert!(first.holder.is_running() && first.shell.is_running());
+    assert_eq!(lab.read("pty-supervisor/a1000001/generation").unwrap()["host"]["pid"], pid);
+    lab.world.pick("quit");
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+}
+
+// BT-005 FR-19 to 21: whoever ends everything while the host hands over is
+// heard, by the one that has the seats next.
+#[cfg(unix)]
+#[test]
+fn product_holder_quit_during_a_restart_ends_the_seat_too() {
+    quit_during_a_restart(false);
+}
+
+// `pkill` asks every process of that name: the successor is one too.
+#[cfg(unix)]
+#[test]
+fn product_holder_quit_that_reaches_the_successor_ends_the_seat_too() {
+    quit_during_a_restart(true);
+}
+
+#[cfg(unix)]
+fn quit_during_a_restart(successor: bool) {
+    let lab = Lab::new(true, 1, "holder");
+    fs::write(lab.dir.join("product-holder"), []).unwrap();
+    let mut initial = lab.launch();
+    let pid = lab.world.wait_serving(OLD);
+    let first: Status = serde_json::from_value(lab.read(&format!("seat-{pid}.json")).unwrap()).unwrap();
+    let _cleanup = Cleanup(&first);
+    fs::write(lab.dir.join("targets.json"), json!([query::target("a1000001", &first)]).to_string()).unwrap();
+    let update = lab.world.install.join("update");
+    let (address, order) = (lab.world.address(), update.join("restart.json"));
+    let reply = local::request(&address, "POST", "/restart", &lab.world.token, Some(b"{}"), Duration::from_secs(60)).unwrap();
+    assert_eq!(reply.status, 202);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The successor's word goes when the predecessor has read it.
+    let asked = loop {
+        assert!(Instant::now() < deadline, "{}", initial.output());
+        if !successor && order.exists() {
+            break pid as i32;
+        }
+        let word = fs::read(update.join("restart.ready.json")).ok().and_then(|word| serde_json::from_slice::<Value>(&word).ok());
+        if let Some(word) = word {
+            break word["process"]["pid"].as_i64().unwrap() as i32;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // SAFETY: the host that this test started, or the one that it started.
+    assert_eq!(unsafe { libc::kill(asked, libc::SIGTERM) }, 0);
+    assert_eq!(initial.exit_code(Duration::from_secs(30)), Some(0), "{}", initial.output());
+    wait_for("holder and shell to quit", Duration::from_secs(30), || lab.world.who().is_none() && !first.holder.is_running() && !first.shell.is_running());
+    wait_for("the notes to go", Duration::from_secs(10), || !order.exists() && !update.join("restart.quit.json").exists());
+}
+
 // Stands in for a holder built from another version: a process of its own
 // for the candidate, at the end of the real channel. As the product's holder
 // does, it hangs up on a request in a protocol that it does not speak.

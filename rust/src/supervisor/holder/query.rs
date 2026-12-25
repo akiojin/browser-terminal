@@ -20,9 +20,31 @@ struct Answer {
     protocol: u32,
     version: String,
     raw: u64,
+    #[serde(default, flatten)]
+    more: More,
 }
 
-pub(super) fn reply(link: &mut transport::Link, request: &Request, raw: u64) -> io::Result<()> {
+/// What a listing shows as well (BT-006 FR-30). A holder that leaves one
+/// out has not said it, and nobody fills it in with a guess.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct More {
+    /// The program has ended.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exited: Option<bool>,
+    /// Bytes of output that no history will hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lost: Option<u64>,
+    /// How long there has been no writer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub away_ms: Option<u64>,
+}
+
+pub(super) fn reply(
+    link: &mut transport::Link,
+    request: &Request,
+    raw: u64,
+    more: More,
+) -> io::Result<()> {
     send(
         link,
         &Answer {
@@ -32,6 +54,7 @@ pub(super) fn reply(link: &mut transport::Link, request: &Request, raw: u64) -> 
             protocol: PROTOCOL,
             version: build::version().into(),
             raw,
+            more,
         },
     )
 }
@@ -81,17 +104,19 @@ fn exchange(area: &Path, expected: &Expected, raw: u64, deadline: Instant) -> io
             && Uuid::from_bytes(expected.birth).to_string() == intent.birth,
         "unexpected holder or PTY",
     )?;
-    ask(area, &dir, &intent, expected.holder, raw, deadline)
+    let (seen, _) = ask(area, &dir, &intent, expected.holder, deadline)?;
+    require(seen >= raw, "incompatible holder reply")
 }
 
-fn ask(
+/// The question itself: how much the program has written, and what else the
+/// holder says. Needs no writer, and changes nothing on either side.
+pub(super) fn ask(
     area: &Path,
     dir: &Path,
     intent: &Intent,
     holder: ProcessId,
-    raw: u64,
     deadline: Instant,
-) -> io::Result<()> {
+) -> io::Result<(u64, More)> {
     require(holder.is_running(), "unexpected holder or PTY")?;
     let request = Request {
         generation: Generation {
@@ -123,10 +148,10 @@ fn ask(
             && answer.birth == intent.birth
             && answer.protocol == PROTOCOL
             && answer.version == intent.version
-            && answer.raw >= raw
             && holder.is_running(),
         "incompatible holder reply",
-    )
+    )?;
+    Ok((answer.raw, answer.more))
 }
 
 /// For all of them together.
@@ -170,6 +195,12 @@ pub fn check_left(area: &Path) -> Result<(), String> {
         true => Ok(()),
         false => Err(failures.join(", ")),
     }
+}
+
+/// Whether the next host would go on with any of it: with something unknown
+/// among the seats it restores none.
+pub fn check_place(area: &Path) -> Result<(), String> {
+    seats(area).map(drop).map_err(|e| format!("the kept terminals cannot be told ({e})"))
 }
 
 fn seats(area: &Path) -> io::Result<Vec<String>> {
@@ -231,7 +262,8 @@ fn check_seat(area: &Path, seat: &str, deadline: Instant) -> io::Result<()> {
             record.raw
         }
     };
-    ask(area, &dir, &intent, holder, raw, deadline)
+    let (seen, _) = ask(area, &dir, &intent, holder, deadline)?;
+    require(seen >= raw, "incompatible holder reply")
 }
 
 /// The caller must supply the complete inventory. An empty list means

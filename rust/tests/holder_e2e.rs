@@ -603,6 +603,537 @@ fn a_silent_peer_does_not_keep_the_writer_out() {
     area.call(id, "stop", &first.birth);
 }
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
+/// BT-006 FR-30, AC-33: seen and ended without a host.
+mod operator {
+    use super::{terminal::on_a_terminal, *};
+    use browser_terminal::{
+        session_lock::Lock,
+        store,
+        supervisor::Writer,
+        update::lock,
+    };
+    use std::{collections::BTreeMap, path::Path};
+
+    const SEAT: &str = "a1000001";
+    const TOKEN: &str = "test-token-12345678901234567890";
+
+    /// The seat as a host left it that saved the session and is gone.
+    fn kept(locked: Option<Lock>) -> (Area, Status) {
+        let area = saved(&[(SEAT, locked)]);
+        let first = area.call(SEAT, "start", "");
+        (area, first)
+    }
+
+    fn index_of(area: &Area) -> PathBuf {
+        browser_terminal::split::index_path(&store::store_path(&area.0))
+    }
+
+    fn saved(sessions: &[(&str, Option<Lock>)]) -> Area {
+        let area = Area::new();
+        // Taken, so that no other server can answer there.
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        fs::write(area.0.join("config.toml"), format!("port = {port}\nbind = '127.0.0.1'\ntoken = '{TOKEN}'\n")).unwrap();
+        let session = |(id, locked): &(&str, Option<Lock>)| {
+            let mut session = serde_json::json!({
+                "id": id, "name": "shell-1", "user_name": "build", "created_at": "2026-12-24T00:00:00Z", "alive": true,
+                "history": { "file": format!("{id}.log"), "from": 0, "start": 0, "end": 0, "bytes": 0 },
+            });
+            if let Some(lock) = locked {
+                session["lock"] = serde_json::to_value(lock).unwrap();
+            }
+            session
+        };
+        let sessions: Vec<_> = sessions.iter().map(session).collect();
+        let index = serde_json::json!({
+            "version": 3, "migrated_from": null, "tab_order": true, "groups": [], "sessions": sessions, "past_sessions": [],
+        });
+        fs::write(index_of(&area), index.to_string()).unwrap();
+        area
+    }
+
+    fn command(area: &Area, args: &[&str]) -> Command {
+        let mut command = Command::new(layout::product_path(&area.install(), Slot::A));
+        command
+            .current_dir(&area.0)
+            .arg("supervisor")
+            .args(args)
+            .arg("--config")
+            .arg(area.0.join("config.toml"))
+            .env_remove("BROWSER_TERMINAL_SESSION")
+            .stdin(std::process::Stdio::null());
+        // No terminal at all, also when the tests are run on one.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            extern "C" {
+                fn setsid() -> i32;
+            }
+            // SAFETY: safe to call between fork and exec.
+            unsafe {
+                command.pre_exec(|| {
+                    setsid();
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const DETACHED_PROCESS: u32 = 8;
+            command.creation_flags(DETACHED_PROCESS);
+        }
+        command
+    }
+
+    fn supervisor(area: &Area, args: &[&str]) -> (String, i32) {
+        let out = command(area, args).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        (text, out.status.code().unwrap())
+    }
+
+    /// The same on a terminal: everything it showed, and the exit was seen.
+    fn typed(area: &Area, args: &[&str], prompt: &str, answer: &str) -> String {
+        let mut all = vec!["supervisor".to_owned()];
+        all.extend(args.iter().map(|a| a.to_string()));
+        all.extend(["--config".into(), area.0.join("config.toml").to_str().unwrap().into()]);
+        let program = layout::product_path(&area.install(), Slot::A);
+        on_a_terminal(&area.0, program.to_str().unwrap(), all, prompt, Some(answer))
+    }
+
+    fn files(dir: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                files(&path, all);
+            } else {
+                // Windows does not let anybody read a locked file.
+                let bytes = fs::read(&path).unwrap_or_default();
+                all.insert(path, bytes);
+            }
+        }
+    }
+
+    fn audit(area: &Area) -> String {
+        fs::read_to_string(area.0.join("audit.log")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_seat_without_a_host_is_listed_unchanged_and_ended_once() {
+        let (area, first) = kept(None);
+        // The hosts' own folder is not a seat.
+        fs::create_dir(area.0.join("pty-supervisor/records")).unwrap();
+        let (mut before, mut after) = (BTreeMap::new(), BTreeMap::new());
+        files(&area.0, &mut before);
+        let (all, code) = supervisor(&area, &["list"]);
+        files(&area.0, &mut after);
+        assert_eq!(code, 0, "{all}");
+        assert!(all.contains("a1000001  build") && all.contains(&first.birth) && all.contains("without a server"), "{all}");
+        assert!(all.contains("the server: 1\n") && !all.contains("records"), "{all}");
+        assert!(before == after, "listing changed a file");
+        let secret: String = serde_json::from_slice(&fs::read(area.0.join("pty-supervisor").join(SEAT).join("secret")).unwrap()).unwrap();
+        assert!(!all.contains(&secret) && !all.contains(TOKEN), "{all}");
+
+        // Another seat goes on, whatever happens to this one.
+        let other = area.call("b2000002", "start", "");
+        let (all, code) = supervisor(&area, &["stop", "b2000002"]);
+        assert!(code == 1 && all.contains("not among the saved sessions") && all.contains("Nothing was ended"), "{all}");
+        let (all, code) = supervisor(&area, &["stop", "c3000003"]);
+        assert!(code == 1 && all.contains("no kept session"), "{all}");
+        assert!(first.shell.is_running() && other.shell.is_running());
+
+        // Not from the session itself: nobody would hear how it went.
+        let own = command(&area, &["stop", SEAT]).env("BROWSER_TERMINAL_SESSION", SEAT).output().unwrap();
+        assert!(!own.status.success() && String::from_utf8_lossy(&own.stderr).contains("inside that session"));
+        assert!(first.shell.is_running());
+
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 0 && all.contains("has ended"), "{all}");
+        assert!(!first.shell.is_running() && other.shell.is_running());
+        // What the holder itself says of it, now that nobody asks for it.
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 0 && all.contains("ended; its last output waits") && all.contains("\n  running\n"), "{all}");
+        assert!(all.contains("none lost") && all.matches("without a server for ").count() == 2, "{all}");
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 0 && all.contains("has ended already"), "{all}");
+        // Nobody started a server or a shell for it, and the end waits for
+        // the next one, with the last output.
+        assert!(first.holder.is_running());
+        let next = area.call(SEAT, "inspect", "");
+        assert!(next.exited && next.birth == first.birth && next.holder == first.holder);
+        area.call(SEAT, "ticks", "");
+        let log = audit(&area);
+        assert_eq!(log.matches("session=a1000001\tvia=cli").count(), 2, "{log}");
+        assert_eq!(log.matches("the program has ended").count(), 1, "{log}");
+        area.call("b2000002", "stop", &other.birth);
+    }
+
+    #[test]
+    fn a_locked_seat_needs_its_key_on_a_terminal_and_shows_it_nowhere() {
+        let (locked, key) = Lock::issue("agent-7".into());
+        let wrong = Lock::issue("agent-7".into()).1;
+        let (area, first) = kept(Some(locked));
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("no operation key was given on a terminal"), "{all}");
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", &wrong);
+        assert!(shown.contains("not its operation key") && !shown.contains(&wrong), "{shown}");
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", "\x03");
+        assert!(shown.contains("no operation key was given"), "{shown}");
+        assert!(first.shell.is_running());
+        let log = audit(&area);
+        assert_eq!(log.matches("lock denied supervisor stop").count(), 1, "{log}");
+
+        let shown = typed(&area, &["stop", SEAT], "(not shown):", &key);
+        assert!(shown.contains("has ended") && shown.contains("locked by agent-7") && !shown.contains(&key), "{shown}");
+        assert!(!first.shell.is_running());
+        let mut all = BTreeMap::new();
+        files(&area.0, &mut all);
+        for (path, bytes) in all {
+            for key in [&key, &wrong] {
+                assert!(!bytes.windows(key.len()).any(|part| part == key.as_bytes()), "a key is in {}", path.display());
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_is_ended_beside_a_writer_or_a_trial_or_without_an_answer() {
+        let (area, first) = kept(None);
+        let note = area.0.join("pty-supervisor").join(SEAT).join("generation");
+        let generation = fs::read(&note).unwrap();
+        let writer = Writer::default();
+        writer.acquire(&area.0).unwrap();
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("another data writer") && all.contains("nothing was ended"), "{all}");
+        // Looking needs no writer.
+        assert_eq!(supervisor(&area, &["list"]).1, 0);
+        drop(writer);
+        let trial = lock::begin_trial(&area.install()).unwrap().unwrap();
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("an update is being tried"), "{all}");
+        drop(trial);
+        assert_eq!(fs::read(&note).unwrap(), generation);
+        assert!(first.shell.is_running());
+
+        // What is not a seat, and a seat nobody answers for.
+        let state = area.0.join("pty-supervisor");
+        fs::write(state.join("notes"), b"x").unwrap();
+        fs::create_dir(state.join("c3000003")).unwrap();
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 3 && all.contains("c3000003\n  NOT CONFIRMED") && all.contains("notes\n  not a session"), "{all}");
+        assert!(first.holder.kill());
+        // (Its channel can still be there for a moment when it counts as
+        // gone: the last of its threads closes it.)
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let (all, code) = supervisor(&area, &["list"]);
+            assert!(code == 3 && all.contains("NOT CONFIRMED") && !all.contains("\n  running"), "{all}");
+            if all.contains("NOT CONFIRMED: its holder is gone") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "{all}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("was NOT ended"), "{all}");
+        assert!(state.join(SEAT).join("intent").is_file());
+        #[cfg(unix)]
+        for endpoint in ["bt-seat", "bt-output"] {
+            let _ = fs::remove_dir_all(format!("/tmp/{endpoint}-{}", first.birth));
+        }
+    }
+
+    /// BT-005 FR-21, BT-010 FR-19: all of them, the locked one too, and
+    /// only where somebody at a terminal says so.
+    #[test]
+    fn all_end_only_after_a_word_on_a_terminal() {
+        let (locked, key) = Lock::issue("agent-7".into());
+        let area = saved(&[(SEAT, Some(locked)), ("b2000002", None)]);
+        let first = area.call(SEAT, "start", "");
+        let second = area.call("b2000002", "start", "");
+        let all_run = || [&first, &second].iter().all(|one| one.shell.is_running() && one.holder.is_running());
+        let index = fs::read(index_of(&area)).unwrap();
+
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 1 && all.contains("confirmed on a terminal"), "{all}");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "yes");
+        assert!(shown.contains("2 will be ended") && shown.contains("nothing was ended"), "{shown}");
+        let own = command(&area, &["quit"]).env("BROWSER_TERMINAL_SESSION", "b2000002").output().unwrap();
+        assert!(!own.status.success() && String::from_utf8_lossy(&own.stderr).contains("inside one of those sessions"));
+        assert!(all_run() && !area.0.join("pty-supervisor/quit").exists());
+
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("ended: 2") && !shown.contains(&key), "{shown}");
+        for one in [&first, &second] {
+            assert!(!one.shell.is_running() && !one.holder.is_running());
+        }
+        // Accounted for: the next server restores, and the tabs are there.
+        assert!(!area.0.join("pty-supervisor").exists());
+        assert_eq!(supervisor(&area, &["list"]).1, 0);
+        assert_eq!(fs::read(index_of(&area)).unwrap(), index);
+        let log = audit(&area);
+        assert_eq!(log.matches("supervisor quit").count(), 2, "{log}");
+    }
+
+    /// BT-005 FR-21: what cannot be told to end is not passed over.
+    #[test]
+    fn a_seat_that_cannot_be_read_is_not_counted_as_ended() {
+        let (area, first) = kept(None);
+        let intent = area.0.join("pty-supervisor").join(SEAT).join("intent");
+        let written = fs::read(&intent).unwrap();
+        let mut note: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        note["protocol"] = 99.into();
+        fs::write(&intent, note.to_string()).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 1 && all.contains("kept by a version") && all.contains("nothing was ended"), "{all}");
+        let second = area.call("b2000002", "start", "");
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("1 will be ended") && shown.contains("1 cannot be told to end from here"), "{shown}");
+        assert!(shown.contains("ended: 1") && shown.contains("NOT confirmed to have ended: a1000001"), "{shown}");
+        assert!(!second.holder.is_running() && first.holder.is_running() && first.shell.is_running());
+        assert_eq!(supervisor(&area, &["list"]).1, 3);
+        fs::write(&intent, written).unwrap();
+        // It was not asked: the next server has nothing to wait for.
+        assert!(!area.0.join("pty-supervisor/quit").exists());
+
+        // A process that is not the one on record. Its channel answers.
+        let result = area.0.join("pty-supervisor").join(SEAT).join("result");
+        let written = fs::read(&result).unwrap();
+        let mut note: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        note["started"]["created"] = (note["started"]["created"].as_u64().unwrap() + 1).into();
+        fs::write(&result, note.to_string()).unwrap();
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 3 && all.contains("its holder runs") && !all.contains("is gone"), "{all}");
+        let (all, code) = supervisor(&area, &["stop", SEAT]);
+        assert!(code == 1 && all.contains("was NOT ended") && first.shell.is_running(), "{all}");
+        fs::write(&result, written).unwrap();
+        assert_eq!(supervisor(&area, &["stop", SEAT]).1, 0);
+    }
+
+    /// A quit that was cut off when all had ended, and one of which that is
+    /// not known.
+    #[test]
+    fn a_quit_that_was_cut_off_is_settled_by_the_next() {
+        use browser_terminal::supervisor::shutdown;
+        let area = saved(&[]);
+        fs::create_dir(area.0.join("pty-supervisor")).unwrap();
+        let me = browser_terminal::update::process::ProcessId::current();
+        let gone = browser_terminal::update::process::ProcessId { created: me.created + 1, ..me };
+        let ask = |holder| {
+            let one = shutdown::Target { seat: SEAT.into(), birth: uuid::Uuid::new_v4(), holder };
+            shutdown::accept(&area.0, uuid::Uuid::new_v4(), vec![one.clone()]).unwrap();
+            one
+        };
+        // Its holder is there, whatever it does.
+        ask(me);
+        for command in ["list", "quit"] {
+            let (all, code) = supervisor(&area, &[command]);
+            assert!(code != 0 && all.contains("A quit is not settled"), "{all}");
+        }
+        fs::remove_dir_all(area.0.join("pty-supervisor/quit")).unwrap();
+        // One that was cut off when the seat's place had been cleared away,
+        // with its recovery record.
+        let one = ask(gone);
+        let records = area.0.join("pty-supervisor/records");
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join(format!("{}.json", one.birth)), "{}").unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
+        // One of which not even the request is left.
+        let quit = area.0.join("pty-supervisor/quit");
+        fs::create_dir_all(quit.join(uuid::Uuid::new_v4().to_string())).unwrap();
+        fs::write(quit.join(".DS_Store"), "").unwrap();
+        assert_eq!(supervisor(&area, &["list"]).1, 3);
+        assert_eq!(supervisor(&area, &["quit"]).1, 0);
+        assert!(!quit.exists());
+    }
+
+    /// The holder did not answer a quit in time, and goes on after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_that_was_not_confirmed_is_carried_out_by_the_next() {
+        let (area, first) = kept(None);
+        // SAFETY: processes that this test started, and that still run.
+        let signal = |pid: u32, signal| assert_eq!(unsafe { libc::kill(pid as i32, signal) }, 0);
+        signal(first.holder.pid, libc::SIGSTOP);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(first.holder.pid, libc::SIGCONT);
+        assert!(shown.contains("NOT confirmed to have ended: a1000001") && shown.contains("Run `supervisor quit` again"), "{shown}");
+        // It finds the request, and ends what it has.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !supervisor(&area, &["list"]).0.contains("ended; the server still has to remove its record") {
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!first.holder.is_running() && !area.0.join("pty-supervisor").exists());
+    }
+
+    #[cfg(unix)]
+    fn gone(holder: &browser_terminal::update::process::ProcessId) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while holder.is_running() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The holder ended all, and could not say so in the request: its own
+    /// folder says it. And what a server's quit could not save is told here,
+    /// since the next server hears nothing of a quit that is settled.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_whose_holder_could_not_answer_there_is_settled_by_the_next() {
+        let (area, first) = kept(None);
+        // SAFETY: a process that this test started, and that still runs.
+        let signal = |signal| assert_eq!(unsafe { libc::kill(first.holder.pid as i32, signal) }, 0);
+        signal(libc::SIGSTOP);
+        typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(libc::SIGCONT);
+        gone(&first.holder);
+        let quit = fs::read_dir(area.0.join("pty-supervisor/quit")).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(quit.join(&first.birth)).unwrap();
+        fs::remove_file(quit.join("saved")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now") && all.contains("cut off before the tabs were saved"), "{all}");
+        assert!(audit(&area).contains("cut off before the tabs were saved"));
+        assert!(!area.0.join("pty-supervisor").exists());
+    }
+
+    /// One whose place cannot be cleared away keeps nothing of the others,
+    /// and the quit is not called settled for it.
+    #[cfg(unix)]
+    #[test]
+    fn what_stays_of_one_seat_keeps_no_other() {
+        let area = saved(&[(SEAT, None), ("b2000002", None)]);
+        let [one, other] = [SEAT, "b2000002"].map(|seat| area.call(seat, "start", "").holder);
+        // SAFETY: processes that this test started, and that still run.
+        let signal = |of: &browser_terminal::update::process::ProcessId, what| assert_eq!(unsafe { libc::kill(of.pid as i32, what) }, 0);
+        let place = area.0.join("pty-supervisor").join(SEAT);
+        let _ = fs::remove_file(place.join("lock"));
+        fs::create_dir(place.join("lock")).unwrap();
+        signal(&one, libc::SIGSTOP);
+        signal(&other, libc::SIGSTOP);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("NOT confirmed to have ended: a1000001, b2000002;"), "{shown}");
+        signal(&one, libc::SIGCONT);
+        gone(&one);
+        // The other one is all that is left to end.
+        let shown = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // (Not before it is asked again: it would end by itself.)
+                let deadline = std::time::Instant::now() + Duration::from_secs(40);
+                while fs::read_dir(area.0.join("pty-supervisor/quit")).unwrap().count() < 2 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                signal(&other, libc::SIGCONT);
+            });
+            typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT")
+        });
+        assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed") && shown.contains("A quit is not settled"), "{shown}");
+        assert!(place.exists() && !area.0.join("pty-supervisor/b2000002").exists());
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 1 && all.contains("A quit is not settled"), "{all}");
+        fs::remove_dir(place.join("lock")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
+    }
+
+    /// The holder was lost before it could end it: that its last output may
+    /// be missing is told once, by whoever settles that quit.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_lost_holder_had_is_told_when_its_quit_is_settled() {
+        let (area, first) = kept(None);
+        // SAFETY: a process that this test started, and that still runs.
+        let signal = |what| assert_eq!(unsafe { libc::kill(first.holder.pid as i32, what) }, 0);
+        signal(libc::SIGSTOP);
+        typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(libc::SIGKILL);
+        gone(&first.holder);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("ended: 1") && shown.contains("was lost; its last output may be missing"), "{shown}");
+        assert_eq!(audit(&area).matches("its last output may be missing").count(), 1);
+        assert!(!area.0.join("pty-supervisor").exists());
+    }
+
+    /// A file of a seat could not be removed when all had ended: the next
+    /// quit goes on with that, although nothing is left to be ended.
+    #[test]
+    fn a_seat_that_was_half_cleared_away_is_settled_by_the_next() {
+        let (area, first) = kept(None);
+        let place = area.0.join("pty-supervisor").join(SEAT);
+        let _ = fs::remove_file(place.join("lock"));
+        fs::create_dir(place.join("lock")).unwrap();
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("NOT confirmed to have ended: a1000001"), "{shown}");
+        assert!(!first.holder.is_running() && !first.shell.is_running());
+        // Its end is known, and it still has no other place.
+        for command in ["quit", "list"] {
+            let (all, code) = supervisor(&area, &[command]);
+            assert!(code != 0 && all.contains("A quit is not settled"), "{command}: {all}");
+        }
+        fs::remove_dir(place.join("lock")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
+        assert_eq!(fs::read_dir(area.install().join("holders")).unwrap().count(), 0);
+        let (all, code) = supervisor(&area, &["list"]);
+        assert!(code == 0 && all.contains("no session is kept"), "{all}");
+    }
+
+    /// Whoever is ended while it asks leaves a terminal that can be used.
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_that_is_ended_gives_the_echo_back() {
+        let (area, first) = kept(Some(Lock::issue("agent-7".into()).0));
+        let product = layout::product_path(&area.install(), Slot::A);
+        // The number of the inner shell is that of the product.
+        let script = format!(
+            "sh -c '(sleep 2; kill $$) & exec \"{}\" supervisor stop {SEAT} --config config.toml'; stty -a; echo over",
+            product.display()
+        );
+        let shown = on_a_terminal(&area.0, "/bin/sh", vec!["-c".into(), script], "(not shown):", None);
+        assert!(shown.contains("no operation key was given") && shown.contains("over"), "{shown}");
+        for mode in ["echo", "icanon", "isig"] {
+            assert!(shown.split_whitespace().any(|word| word == mode), "{mode}: {shown}");
+        }
+        assert!(first.shell.is_running());
+    }
+
+    /// One that does not answer is not one that is gone.
+    #[cfg(unix)]
+    #[test]
+    fn a_holder_that_is_stopped_is_neither_gone_nor_ended() {
+        let (area, first) = kept(None);
+        // SAFETY: the holder that this test started, and that still runs.
+        let signal = |signal| assert_eq!(unsafe { libc::kill(first.holder.pid as i32, signal) }, 0);
+        signal(libc::SIGSTOP);
+        let (listed, unsure) = supervisor(&area, &["list"]);
+        let (stopped, code) = supervisor(&area, &["stop", SEAT]);
+        signal(libc::SIGCONT);
+        assert!(unsure == 3 && listed.contains("its holder runs and did not answer"), "{listed}");
+        assert!(code == 1 && stopped.contains("was NOT ended"), "{stopped}");
+        assert!(first.shell.is_running());
+        assert_eq!(supervisor(&area, &["list"]).1, 0);
+    }
+
+    #[test]
+    fn an_area_without_seats_says_so_and_stays_as_it_is() {
+        let area = Area::new();
+        fs::write(area.0.join("config.toml"), format!("port = 1\ntoken = '{TOKEN}'\n")).unwrap();
+        for args in [&["list"][..], &["quit"]] {
+            let (all, code) = supervisor(&area, args);
+            assert!(code == 0 && all.contains("no session is kept"), "{all}");
+        }
+        assert_eq!(supervisor(&area, &["stop", SEAT]).1, 1);
+        assert!(!area.0.join("bt-writer.lock").exists() && !area.0.join("pty-supervisor").exists());
+    }
+}
+
 /// BT-002 AC-13 (#356). The record here is never changed. The holder of
 /// another version is asked over its own channel, and refuses.
 #[test]

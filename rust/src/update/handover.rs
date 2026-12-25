@@ -98,7 +98,7 @@ pub fn refused(plan: &Plan, journal: &mut Journal, why: &str) -> String {
     why
 }
 
-fn with_names(why: &str, tabs: &[(String, String)]) -> String {
+pub fn with_names(why: &str, tabs: &[(String, String)]) -> String {
     let mut told = why.to_owned();
     for (id, name) in tabs {
         told = told.replace(&format!("terminal {id}:"), &format!("tab \"{name}\":"));
