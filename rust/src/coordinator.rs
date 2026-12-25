@@ -2809,6 +2809,7 @@ impl Core {
                 worker.send(PtyOp::Resize(cols, rows));
                 // (A command meant for another directory is not typed here.)
                 let early = session.early.take().filter(|held| there || held.is_empty());
+                session.shell_starts();
                 session.started(worker);
                 session.kept_said = said && session.outlives();
                 session.pass_on(early, cap);

@@ -1282,6 +1282,21 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
     assert_eq!(holder(&rig, 0).heard(), ["release"]);
 }
 
+/// Its shell has only just started then, however long the tab has waited: a
+/// page answers what it asks at its start (BT-009 FR-53).
+#[test]
+fn a_shell_that_came_late_is_one_that_is_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    rig.core.sessions[0].shell_started = Instant::now().checked_sub(SHELL_STARTING);
+    *rig.backend.kept_in.lock().unwrap() = None;
+    rig.emit(0, PtyEvent::NotKept("it did not answer".into()));
+    rig.output(1, b"\x1b[c$ ");
+    let hello = text_json(&rig.attach_to(&id).drain()[0]);
+    assert_eq!((&hello["escapes"], &hello["starting"]), (&1.into(), &true.into()));
+}
+
 /// The second audit of #408: what is typed while the holder does not answer
 /// is typed into the shell that takes its place, or the tab says that it
 /// was not.
