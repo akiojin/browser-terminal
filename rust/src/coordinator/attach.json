@@ -1,5 +1,5 @@
 [
-{"type":"session","replay_bytes":180,"replay_from":0,"history_from":0,"terminal":[20,4]},
+{"type":"session","replay_bytes":180,"replay_from":0,"history_from":0,"escapes":-1,"starting":false,"answer_after":-1,"terminal":[20,4]},
 "これは折り返す行です。 and more\r\nこれは折り返す行です。 and more\r\nこれは折り返す行です。 and more\r\n",
 {"type":"terminal_step","what":{"size":[12,5]}},
 "\u001b[2;3Hnarrow \u001b[31mand long",
@@ -7,6 +7,6 @@
 "wider",
 {"type":"terminal_step","what":{"reset":true}},
 "\u001b[2;2H\u001b[?1hあと",
-{"type":"terminal_state","case":1,"state":{"version":1,"cols":25,"rows":7,"main":[{},{"text":[[" あと"]]},{},{},{},{},{}],"tail":[],"alt":null,"joined":false,"cursor":{"x":5,"y":1,"pending":false,"style":"","charsets":[false,false,false],"origin":false},"link":null,"saved":null,"alt_saved":null,"region":[0,6],"insert":false,"wrap":true,"tabs":null,"app_cursor":true,"keypad":false,"visible":true,"shape":1,"focus":false,"mouse":[],"paste":false,"sync":false,"keep":false,"last":{"ch":"と","at":[0,1,3]},"keys":{"kitty":false,"flags":0,"depth":0,"modify_other_keys":0}}},
+{"type":"terminal_state","case":1,"escapes":-1,"state":{"version":1,"cols":25,"rows":7,"main":[{},{"text":[[" あと"]]},{},{},{},{},{}],"tail":[],"alt":null,"joined":false,"cursor":{"x":5,"y":1,"pending":false,"style":"","charsets":[false,false,false],"origin":false},"link":null,"saved":null,"alt_saved":null,"region":[0,6],"insert":false,"wrap":true,"tabs":null,"app_cursor":true,"keypad":false,"visible":true,"shape":1,"focus":false,"mouse":[],"paste":false,"sync":false,"keep":false,"last":{"ch":"と","at":[0,1,3]},"keys":{"kitty":false,"flags":0,"depth":0,"modify_other_keys":0}}},
 "\u001b[3"
 ]

@@ -18,6 +18,10 @@ struct Page {
     before: Option<Result<State, &'static str>>,
     asked: Option<(u64, Json)>,
     printed: Vec<u8>,
+    /// How much of its replay is still to come, and the ESC it has counted.
+    /// (`None`: it was told that this is not known.)
+    replay: usize,
+    escapes: Option<i64>,
     /// All of it, as the page's own test reads it.
     all: Vec<Json>,
 }
@@ -52,11 +56,19 @@ impl Page {
                         terminal.feed(&bytes);
                     }
                     self.all.push(String::from_utf8_lossy(&bytes).into());
+                    let replay = self.replay.min(bytes.len());
+                    self.replay -= replay;
+                    let more = escapes_in(&bytes[replay..]) as i64;
+                    self.escapes = self.escapes.map(|n| n + more);
                     self.printed.extend(bytes);
                 }
                 Outbound::Text(text) => self.told(serde_json::from_str(&text).unwrap()),
                 _ => {}
             }
+        }
+        // It counts the ESC as the server does (BT-009 FR-53).
+        if let Some(session) = rig.core.session_mut(id).filter(|_| self.hello.is_object()) {
+            assert!(self.escapes.is_none_or(|n| n == session.escapes as i64));
         }
     }
     fn told(&mut self, message: Json) {
@@ -65,7 +77,7 @@ impl Page {
             *case = 1.into();
         }
         if let Some(hello) = kept.as_object_mut().filter(|m| m["type"] == "session") {
-            let named = ["type", "terminal", "input_held", "replay_bytes", "replay_from", "history_from"];
+            let named = ["type", "terminal", "input_held", "escapes", "starting", "answer_after", "replay_bytes", "replay_from", "history_from"];
             hello.retain(|name, _| named.contains(&name.as_str()));
         }
         self.all.push(kept);
@@ -79,6 +91,8 @@ impl Page {
                     let (cols, rows) = size(&message["terminal"]);
                     self.terminal = Some(Follower::new(cols, rows));
                 }
+                self.replay = message["replay_bytes"].as_u64().unwrap() as usize;
+                self.escapes = message["escapes"].as_i64();
                 self.hello = message;
             }
             // (In a page that is served already: the state follows.)
@@ -100,6 +114,7 @@ impl Page {
                 }
             }
             "terminal_state" => {
+                self.escapes = message["escapes"].as_i64();
                 let before = self.terminal.as_ref().map(Follower::state);
                 self.before = before.map(|s| s.map(|s| s.1).map_err(|e| e.reason.id()));
                 let state = State::decode(message["state"].to_string().as_bytes()).unwrap();
@@ -137,6 +152,7 @@ impl Page {
             assignments: None,
             cast_revisions: None,
             auto,
+            asked: None,
             lines: None,
         };
         rig.core.ws_input(id, self.number(), input(false));
@@ -1052,6 +1068,8 @@ fn a_page_misses_nothing_of_much_output() {
     let (all, its) = (of(&served), of(&page));
     assert!(all.starts_with("\x1b[?1049l") && all.ends_with("line 099\r\n"));
     assert!(its.ends_with(&all), "{its:?}");
+    // (More came since the state than is kept: it is not told a wrong count.)
+    assert_eq!((page.escapes, served.escapes.is_some()), (None, true));
     page.answers(&mut rig, &id);
     assert!(page.types(&mut rig, &id));
     let state = |page: &Page| page.terminal.as_ref().unwrap().state().unwrap().1;
@@ -1376,4 +1394,59 @@ fn a_page_that_waits_hears_what_becomes_of_the_tab() {
     page.is_asked(&mut rig, &id);
     page.answers(&mut rig, &id);
     assert!(page.types(&mut rig, &id));
+}
+
+/// The program goes on after the server was killed. What it asked before the
+/// last save is never answered again; what comes again after it is counted,
+/// and the page is not told that a shell is just starting (BT-009 FR-53).
+#[test]
+fn what_a_kept_program_asked_before_the_crash_has_no_shell_that_is_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    writes(&mut rig, 0, b"$ \x1b[6n");
+    save(&mut rig, &p);
+    writes(&mut rig, 0, b"\x1b[6nover\r\n$ ");
+    let mut rig = after(&p, rig, here);
+    let mut page = Page::opens(&mut rig, &id);
+    let hello = page.hello.clone();
+    assert_eq!((&hello["escapes"], &hello["starting"], &hello["answer_after"]), (&1.into(), &false.into(), &0.into()));
+    let answer = |asked, data: &[u8]| WsInput { data: data.to_vec(), auto: true, asked: Some(asked), ..Default::default() };
+    let client = page.number();
+    // (Nothing is taken from a page before it has shown the state.)
+    rig.core.ws_input(&id, client, answer(1, b"early"));
+    page.answers(&mut rig, &id);
+    rig.core.ws_input(&id, client, answer(0, b"saved"));
+    writes(&mut rig, 0, b"\x1b[6n");
+    rig.core.ws_input(&id, client, answer(2, b"live"));
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"live".to_vec())]);
+}
+
+/// The server is replaced while a question is half out. Its end is new output,
+/// and nobody has answered it. What was asked in front of it stays so.
+#[test]
+fn a_question_that_the_save_cut_in_two_is_answered() {
+    // (What can be the start of an image is not passed on yet, nor saved.)
+    let cuts = [(&b"\x1b[6"[..], &b"n"[..], -1), (b"\x1b", b"[6n", 0), (b"\x1b]11;?\x1b", b"\\", 0)];
+    for (cut, rest, before) in cuts {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        writes(&mut rig, 0, b"\x1b[5n");
+        writes(&mut rig, 0, cut);
+        save(&mut rig, &p);
+        let mut rig = after(&p, rig, here);
+        let mut page = Page::opens(&mut rig, &id);
+        page.answers(&mut rig, &id);
+        assert_eq!((&page.hello["escapes"], &page.hello["answer_after"]), (&json!(before), &json!(before)));
+        writes(&mut rig, 0, rest);
+        page.reads(&mut rig, &id);
+        let answer = |asked, data: &[u8]| WsInput { data: data.to_vec(), auto: true, asked, ..Default::default() };
+        rig.core.ws_input(&id, page.number(), answer(Some(before), b"saved"));
+        rig.core.ws_input(&id, page.number(), answer(page.escapes, b"open"));
+        rig.core.ws_input(&id, page.number(), answer(page.escapes, b"again"));
+        let last = WsInput { data: b"typed".to_vec(), ..Default::default() };
+        rig.core.ws_input(&id, page.number(), last);
+        assert_eq!(rig.ops(0, 2), [PtyOp::Write(b"open".to_vec()), PtyOp::Write(b"typed".to_vec())]);
+    }
 }

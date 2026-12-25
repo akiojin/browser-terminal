@@ -633,6 +633,13 @@ impl Session {
         (to as usize - bytes.len(), bytes)
     }
 
+    /// How many ESC the tab had put out at this place (BT-009 FR-53). `None`:
+    /// what came since is not all kept any more.
+    pub(super) fn escapes_at(&self, at: u64) -> Option<i64> {
+        let since = || super::escapes_in(&self.history(at, self.end()));
+        (at >= self.scrollback.base() as u64).then(|| self.escapes as i64 - since() as i64)
+    }
+
     /// A program was started in the tab, below what its history shows. (The
     /// pages have been sent all of that.)
     pub(super) fn follow_program(&mut self) {
@@ -1056,10 +1063,14 @@ impl Core {
             for message in before {
                 let _ = tx.send(message);
             }
-            if let Some((_, state, open, _)) = state {
+            if let Some((at, state, open, _)) = state {
                 let state = state.encode().unwrap_or_default();
+                // (The page has read more than that, if a sequence was open:
+                // it reads the start of that once more.)
+                let escapes = self.sessions[index].escapes_at(at);
                 let message = format!(
-                    r#"{{"type":"terminal_state","case":{number},"state":{}}}"#,
+                    r#"{{"type":"terminal_state","case":{number},"escapes":{},"state":{}}}"#,
+                    json(&escapes),
                     String::from_utf8_lossy(&state)
                 );
                 let _ = tx.send_on_attach(Outbound::Text(message));

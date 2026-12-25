@@ -43,7 +43,7 @@ use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use crate::session_lock::{Action, Close, Denied, Lock, Outcome};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
 use serde_json::Value as Json;
@@ -604,6 +604,18 @@ struct Hello<'a> {
     /// meanwhile (Issue #140, decision 1): what leaves memory now cannot
     /// be asked for later.
     history_stopped: bool,
+    /// How many ESC the tab had put out where the replay ends. A page counts
+    /// on from here (and back, into the replay): it names what a program asked
+    /// its terminal by the count at its end — the same in every page — and
+    /// says that with the answer (BT-009 FR-53).
+    /// `null`: so much came since that it is not known.
+    escapes: Option<i64>,
+    /// The tab's shell was started just now: what asked is taken to be
+    /// waiting still, whatever was printed since.
+    starting: bool,
+    /// What was asked up to this count nobody waits for, or it cannot be
+    /// told from something else: the page leaves it unanswered.
+    answer_after: i64,
     /// Input on this connection can name other sessions that get it too
     /// (BT-006 FR-11, item 17): a page shows what needs it only to a server that
     /// says so.
@@ -778,6 +790,9 @@ pub struct CommandsView {
 pub struct WsInput {
     pub data: Vec<u8>,
     pub auto: bool,
+    /// What a page says on its own is the answer to the question at whose end
+    /// the session had put out this many ESC (BT-009 FR-53).
+    pub asked: Option<i64>,
     pub also: Vec<String>,
     pub keys: HashMap<String, String>,
     pub assignments: Option<HashMap<String, Json>>,
@@ -997,6 +1012,18 @@ struct Session {
     /// kept (what they are sent waits for them): they are not looking
     /// (BT-003 FR-68).
     away: Vec<u64>,
+    /// How many ESC the pages were sent, or would have been. (What was there
+    /// when the tab was restored is not counted: it lies below 0.)
+    escapes: u64,
+    /// The questions to the terminal that were answered, each by the count of
+    /// ESC at its end: every page that shows the tab answers everything, and
+    /// the program gets the first answer. Up to `asked_before` nobody waits:
+    /// whoever asked is gone, or it is too long ago to be remembered here.
+    answered: BTreeSet<i64>,
+    asked_before: i64,
+    /// When its shell was started. `None`: its program was there before this
+    /// server; what it asked then may have been answered.
+    shell_started: Option<Instant>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -1043,6 +1070,17 @@ struct KeptSeat {
     /// There may be no recovery record yet: nothing of it was saved.
     started: bool,
 }
+/// How long after its start a shell — or the program a tab runs in place of
+/// one — is taken to be waiting for the answers it asked for, while no page
+/// was there yet to give them.
+const SHELL_STARTING: Duration = Duration::from_secs(10);
+
+fn escapes_in(data: &[u8]) -> u64 {
+    data.iter().filter(|b| **b == 0x1b).count() as u64
+}
+
+/// How many answered questions a tab remembers.
+const ANSWERED_KEPT: usize = 1024;
 
 /// How many changes of a session's size are remembered in memory.
 const SIZES_KEPT: usize = 1024;
@@ -1055,6 +1093,26 @@ const SIZES_KEPT: usize = 1024;
 const UNTOUCHED_KEPT_FROM: usize = 16 * 1024;
 
 impl Session {
+    /// Another shell is started in the tab: whoever asked something is gone.
+    fn shell_starts(&mut self) {
+        self.asked_before = self.escapes as i64;
+        self.answered.clear();
+        self.shell_started = Some(Instant::now());
+    }
+
+    /// A page answers what was asked by the time of the `asked`th ESC:
+    /// whether it is the first to, and whoever asked can still be there.
+    fn first_to_answer(&mut self, asked: i64) -> bool {
+        // (No page has seen more than there is.)
+        if asked <= self.asked_before || asked > self.escapes as i64 || !self.answered.insert(asked) {
+            return false;
+        }
+        while self.answered.len() > ANSWERED_KEPT {
+            self.asked_before = self.answered.pop_first().unwrap_or(self.asked_before);
+        }
+        true
+    }
+
     /// The shell's console is `cols` × `rows` from the history's end on.
     fn sized(&mut self, cols: u16, rows: u16) {
         if self.sizes.last().is_some_and(|&(_, size)| size == (cols, rows)) {
@@ -1269,6 +1327,9 @@ impl Session {
 
     /// Send to every attached client, dropping the ones that are gone.
     fn broadcast(&mut self, msg: &Outbound) {
+        if let Outbound::Binary(data) = msg {
+            self.escapes += escapes_in(data);
+        }
         let terminal = &mut self.terminal;
         self.clients.retain(|(id, tx)| terminal.as_mut().is_some_and(|t| t.keeps(*id, msg)) || tx.send(msg.clone()));
     }
@@ -1764,6 +1825,7 @@ impl Core {
                     // escape string, say: the new shell's output is read anew.)
                     session.bells = BellTracker::default();
                     session.commands.shell_restarted();
+                    session.shell_starts();
                     // (The title was the old shell's programs'.)
                     session.titles = TitleTracker::default();
                     session.title.clear();
@@ -2252,6 +2314,10 @@ impl Core {
             scrollback: History::default(),
             clients: Vec::new(),
             away: Vec::new(),
+            escapes: 0,
+            answered: BTreeSet::new(),
+            asked_before: 0,
+            shell_started: kept.is_none().then(Instant::now),
             restored_pending_seal: false,
             restored_replay: false,
             transcript: Transcript::default(),
@@ -2417,6 +2483,11 @@ impl Core {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
         }
+        // (While input is refused, no question is used up.)
+        if self.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
+            return; // (Another page was first, or nobody waits for it.)
+        }
+        let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
         if let Some(lines) = input.lines {
             let mut lines = lines.lock().unwrap();
             for (line, cast) in lines.feed_cast(&String::from_utf8_lossy(&input.data), !input.also.is_empty()) {
@@ -2607,6 +2678,8 @@ impl Core {
             Some((at, _)) => session.history_to(at, self.cfg.scrollback_cap),
         });
         let steps = state.map(|(_, about)| follow::steps(about, replay_from as u64));
+        // (What came since the state follows it: a page counts that itself.)
+        let escapes = state.map_or(Some(session.escapes as i64), |(at, _)| session.escapes_at(at));
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
@@ -2626,6 +2699,14 @@ impl Core {
             replay_from,
             history_from,
             history_stopped,
+            escapes,
+            starting: session.shell_started.is_some_and(|at| at.elapsed() < SHELL_STARTING),
+            // (With frames left out, a page would give what was asked in front
+            // of them, and answered, the name of something else. In front of a
+            // state none are left out.)
+            answer_after: session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).filter(|_| state.is_none()).map_or(session.asked_before, |after| {
+                session.asked_before.max(session.escapes as i64 - escapes_in(after) as i64)
+            }),
             cast: true,
             assignment: &session.binding.assignment,
             run: run_mark(session.generation),
@@ -2892,6 +2973,7 @@ impl Core {
                 worker.send(PtyOp::Resize(cols, rows));
                 // (A command meant for another directory is not typed here.)
                 let early = session.early.take().filter(|held| there || held.is_empty());
+                session.shell_starts();
                 session.started(worker);
                 session.kept_said = said && session.outlives();
                 session.pass_on(early, cap);
@@ -4807,7 +4889,7 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0,"run":"{}"}}"#,
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"escapes":0,"starting":true,"answer_after":0,"cast":true,"assignment":0,"run":"{}"}}"#,
                 run_mark(rig.core.session_mut(&id).unwrap().generation)
             )
         );
@@ -4927,6 +5009,124 @@ mod tests {
         // Not a restored session: no replay_end, ever.
         rig.output(0, b"later");
         assert_eq!(second.drain(), [Outbound::Binary(b"later".to_vec())]);
+    }
+
+    /// How many ESC the hello says there were at the end of the replay, and
+    /// whether the shell was started just now.
+    fn counted(client: &mut Client) -> (i64, bool) {
+        let hello = text_json(&client.drain()[0]);
+        (hello["escapes"].as_i64().unwrap(), hello["starting"].as_bool().unwrap())
+    }
+    fn answer(asked: i64, data: &[u8]) -> WsInput {
+        WsInput { data: data.to_vec(), auto: true, asked: Some(asked), ..Default::default() }
+    }
+
+    #[test]
+    fn a_program_gets_one_answer_however_many_pages_show_the_tab() {
+        let mut rig = rig();
+        let a = rig.attach_new();
+        let id = a.session();
+        let b = rig.attach_to(&id);
+        let (a, b) = (a.attached.unwrap().client, b.attached.unwrap().client);
+        rig.output(0, b"\x1b[6n\x1b[c\x1b[31m\x1b[5n\x1b]11;?\x1b\\\x1b[6n");
+        rig.core.ws_input(&id, a, answer(1, b"1a"));
+        rig.core.ws_input(&id, b, answer(1, b"1b"));
+        // The second question reaches b first; b is typed into meanwhile.
+        rig.core.ws_input(&id, b, answer(2, b"2b"));
+        rig.core.ws_input(&id, a, WsInput { data: b"typed".to_vec(), ..Default::default() });
+        rig.core.ws_input(&id, a, answer(2, b"2a"));
+        // One page goes; one whose connection was broken all the time comes
+        // back and answers everything.
+        rig.core.viewing(&id, b, false);
+        rig.core.ws_input(&id, a, answer(4, b"4a"));
+        rig.core.handle(Command::Detach { session: id.clone(), client: a });
+        rig.core.viewing(&id, b, true);
+        for asked in [1, 2, 4, 6] {
+            rig.core.ws_input(&id, b, answer(asked, format!("{asked}b").as_bytes()));
+        }
+        // An earlier one nobody had answered; a page that does not say what
+        // it answers; what each page says of itself (its focus).
+        rig.core.ws_input(&id, b, answer(3, b"3b"));
+        rig.core.ws_input(&id, b, WsInput { data: b"\x1b[I".to_vec(), auto: true, ..Default::default() });
+        // More than there is, or before all there was: no page asks for that.
+        for asked in [8, i64::MAX, 0, -1, i64::MIN] {
+            rig.core.ws_input(&id, b, answer(asked, b"no"));
+        }
+        rig.core.ws_input(&id, b, answer(7, b"7b"));
+        let written: Vec<PtyOp> = [&b"1a"[..], b"2b", b"typed", b"4a", b"6b", b"3b", b"\x1b[I", b"7b"].iter().map(|d| PtyOp::Write(d.to_vec())).collect();
+        assert_eq!(rig.ops(0, written.len()), written);
+    }
+
+    /// Frames that were drawn over are not sent: what lies in front of them
+    /// cannot be counted back to from the end.
+    #[test]
+    fn with_frames_left_out_a_page_is_told_from_where_on_it_can_count() {
+        let mut rig = rig_with_cap(1024);
+        let id = rig.attach_new().session();
+        let after = |client: &mut Client| {
+            let msgs = client.drain();
+            let hello = text_json(&msgs[0]);
+            let Outbound::Binary(replay) = &msgs[1] else { panic!("the replay") };
+            let from_the_end = |what: &[u8]| {
+                let at = replay.windows(what.len()).rposition(|w| w == what).unwrap();
+                hello["escapes"].as_i64().unwrap() - escapes_in(&replay[at + what.len()..]) as i64
+            };
+            (hello["answer_after"].as_i64().unwrap(), from_the_end(b"\x1b[6n"))
+        };
+        rig.output(0, b"\x1b[?1049h\x1b[6n");
+        assert_eq!(after(&mut rig.attach_to(&id)), (0, 2));
+        for n in 0..40 {
+            rig.output(0, format!("\x1b[0m\x1b[H\x1b[2Jframe {n} {}", "x".repeat(80)).as_bytes());
+        }
+        // What a page would take the question for is not one it answers.
+        let (from, named) = after(&mut rig.attach_to(&id));
+        assert!(named != 2 && named <= from, "{named} {from}");
+        // One that is asked after them has its own name.
+        rig.output(0, b"\x1b[6n");
+        let (from, named) = after(&mut rig.attach_to(&id));
+        assert_eq!(named, 2 + 40 * 3 + 1);
+        assert!(named > from, "{named} {from}");
+    }
+
+    #[test]
+    fn the_answered_questions_that_are_remembered_are_limited() {
+        let mut rig = rig();
+        let page = rig.attach_new();
+        let (id, client) = (page.session(), page.attached.as_ref().unwrap().client);
+        let many = ANSWERED_KEPT as i64 + 10;
+        for asked in 1..=many {
+            rig.output(0, b"\x1b[6n");
+            rig.core.ws_input(&id, client, answer(asked, b"x"));
+        }
+        let session = rig.core.session_mut(&id).unwrap();
+        assert_eq!((session.answered.len(), session.asked_before), (ANSWERED_KEPT, 10));
+        assert!((1..=many).all(|asked| !session.first_to_answer(asked)), "each was answered");
+    }
+
+    #[test]
+    fn nobody_answers_what_was_asked_before_the_shell_was_started() {
+        // A restored tab: its history is not counted.
+        let mut rig = rig();
+        let id = "abc12345";
+        rig.core.execute_restore(RestorePlan { sessions: vec![stored(id, "shell-7", b"old \x1b[6n", true)], past: vec![] });
+        rig.output(0, b"PS> \x1b[c");
+        let mut page = rig.attach_to(id);
+        assert_eq!(counted(&mut page), (1, true), "the new shell's output only");
+        let client = page.attached.as_ref().unwrap().client;
+        rig.core.ws_input(id, client, answer(0, b"old"));
+        rig.core.ws_input(id, client, answer(1, b"new"));
+        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"new".to_vec())]);
+        // Another shell in the same tab.
+        rig.output(0, b"\x1b[6n");
+        let session = rig.core.session_mut(id).unwrap();
+        session.shell_started = Some(Instant::now() - SHELL_STARTING);
+        assert_eq!(counted(&mut rig.attach_to(id)), (2, false));
+        let session = rig.core.session_mut(id).unwrap();
+        session.shell_starts();
+        assert!(!session.first_to_answer(2));
+        assert_eq!(counted(&mut rig.attach_to(id)), (2, true));
+        rig.output(0, b"\x1b[6n");
+        assert!(rig.core.session_mut(id).unwrap().first_to_answer(3));
     }
 
     #[test]
@@ -7779,15 +7979,19 @@ mod tests {
         std::fs::create_dir_all(&blocked).unwrap();
 
         let ticket = rig.core.ticket();
-        let mut answer = proceed(&mut rig, &ticket);
+        rig.output(0, b"\x1b[6n");
+        let mut answered = proceed(&mut rig, &ticket);
+        // (An answer that comes now is refused; it can be given again.)
+        rig.core.ws_input(&a.session(), a.attached.as_ref().unwrap().client, answer(1, b"no"));
         a.drain();
         deliver_final_save(&mut rig, &p);
-        assert_eq!(answer.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
+        assert_eq!(answered.try_recv().unwrap(), HandoverStep::FinalSaveFailed);
         assert!(!rig.core.updating_flag().load(Ordering::Acquire));
         assert_eq!(a.drain(), [Outbound::Text(RESUMED_MSG.into())]);
         // The shell was never touched and takes input again.
         rig.core.input(&a.session(), b"dir\r".to_vec(), true);
-        assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"dir\r".to_vec())]);
+        rig.core.ws_input(&a.session(), a.attached.as_ref().unwrap().client, answer(1, b"yes"));
+        assert_eq!(rig.ops(0, 2), [PtyOp::Write(b"dir\r".to_vec()), PtyOp::Write(b"yes".to_vec())]);
         assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true]);
         assert!(rig.core.create(None, None, None).is_ok());
         assert!(p.audit_lines().iter().any(|l| l.ends_with("update: failed: final save")), "{:?}", p.audit_lines());
@@ -7898,6 +8102,7 @@ mod tests {
         let mut a = rig.attach_new();
         let id = a.session();
         rig.output(0, b"PS> work\r\n");
+        rig.core.session_mut(&id).unwrap().shell_started = Some(Instant::now() - SHELL_STARTING);
         let ticket = rig.core.ticket();
         let mut answer = proceed(&mut rig, &ticket);
         deliver_final_save(&mut rig, &p);
@@ -7927,7 +8132,7 @@ mod tests {
         rig.core.ws_input(&id, a.attached.as_ref().unwrap().client, WsInput { data: b"stale".to_vec(), ..Default::default() });
         let mut a = rig.attach_to(&id);
         let got = a.drain();
-        assert!(matches!(&got[0], Outbound::Text(h) if h.contains("\"assignment\":0")));
+        assert!(matches!(&got[0], Outbound::Text(h) if h.contains("\"assignment\":0") && h.contains("\"starting\":true")));
         assert!(matches!(&got[1], Outbound::Binary(b) if b.ends_with(&crate::restore::restore_suffix(b"PS> work\r\n"))));
         // The fresh shell serves the same tab.
         rig.core.input(&id, b"dir\r".to_vec(), true);
@@ -8225,7 +8430,9 @@ mod tests {
         assert!(held.list()[0].binding.profile_pending);
         assert!(held.backend.spawns.lock().unwrap().is_empty());
         std::fs::write(&path, good).unwrap();
+        held.core.sessions[0].shell_started = Some(Instant::now() - SHELL_STARTING);
         held.core.manage("/profiles/start", serde_json::json!({"session":session,"profile_id":id}),None).unwrap();
+        assert!(held.core.sessions[0].shell_started.unwrap().elapsed() < SHELL_STARTING, "a shell started in a tab that was there");
         assert!(held.list()[0].alive && held.list()[0].binding.assignment != 0);
     }
 

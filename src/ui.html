@@ -1205,6 +1205,8 @@ class TermCore {
     this.scrollbackLimit = opts.scrollbackLimit || TC_SCROLLBACK_LIMIT;
     this.rowVer = new WeakMap(); // row array -> mutation version (render reuse key)
     this.onResponse = null;      // (string) => void, for DSR/DA/OSC replies
+    this.printed = 0;            // characters put on the screen so far
+    this.escapes = 0;            // ESC read so far: names what a program asks (BT-009 FR-53)
     this.onClipboard = null;     // (string) => void: a program set the clipboard (OSC 52)
     this.onImageRefused = null;  // (why) => void: an image was not shown ("big", "type", "data")
     this.onCellSize = null;      // () => [width, height]: a cell in pixels, as the page draws it (an image's cells are counted with it)
@@ -2174,6 +2176,7 @@ class TermCore {
 
   // --- printing -------------------------------------------------------------
   printChar(ch, cp) {
+    this.printed++;
     const width = tcCharWidth(cp);
     if (width === 0) { // combining / zero-width: attach to last printed cell
       if (this.lastCell && this.lastCell.w !== 0) {
@@ -2625,6 +2628,7 @@ class TermCore {
     for (const ch of text) {
       const cp = ch.codePointAt(0);
       at += ch.length;
+      if (cp === 0x1b) this.escapes++;
       switch (this.state) {
         case "ground": {
           if (ch === "\x1b") { this.state = "esc"; break; }
@@ -5600,7 +5604,13 @@ function newScreen(cols, rows) {
   const screen = new TermCore(cols, rows, {
     fg: TERM_FG, bg: TERM_BG, // (what a program is told when it asks: OSC 10 / 11)
   });
-  screen.onResponse = (s) => sendInput(s, false, true);
+  // What a program asked while its history was read (BT-009 FR-53) waits
+  // for the end of that: stepReplay says what is answered.
+  screen.past = null;
+  screen.onResponse = (s) => {
+    if (screen.past) screen.past.push({ s, printed: screen.printed, asked: screen.escapes });
+    else sendInput(s, false, true, screen.escapes);
+  };
   screen.onClipboard = (text) => programCopies(screen, text);
   screen.onCellSize = () => [charW, lineH];
   screen.onImageRefused = (why) => imageRefused(screen, why);
@@ -6882,6 +6892,9 @@ let awaitingReplay = false; // the next output is the replay of the attach just 
 // terminal: { text, size, steps: [{ pos, what }] }.
 let replayPieces = null;
 let replayRestored = false; // ... of a session restored after a restart (Issue #53)
+let replayEscapes = NaN;    // ... the session's count of ESC at its end; NaN: the server does not say
+let replayStarting = false; // ... of a tab whose shell was started just now
+let replayAnswerAfter = 0;  // ... what was asked up to this count is not answered
 function keepScreen() {
   // Put the screen on show away under its session. One that is still
   // waiting for its replay is not kept: put up again later it would pass
@@ -6954,7 +6967,11 @@ function expectReplay(hello) {
   awaitingReplay = true;
   replayPieces = Array.isArray(hello.terminal) ? { text: "", size: hello.terminal, steps: [] } : null;
   replayRestored = !!hello.restored;
+  replayEscapes = replayCount(hello.escapes);
+  replayStarting = hello.starting === true;
+  replayAnswerAfter = Number(hello.answer_after) || 0;
 }
+function replayCount(escapes) { return Number.isFinite(escapes) ? escapes : NaN; }
 // `pieces`: see replayPieces; `state`: the message that ended them.
 function adoptReplay(text, restored, pieces, state) {
   // The replay of an attach: the session's screen, rebuilt from what the
@@ -6967,7 +6984,9 @@ function adoptReplay(text, restored, pieces, state) {
   // read unguarded, the clear erases the history tail and the marker
   // from the grid before they reach scrollback (Issue #53).
   fresh.replayGuard = restored;
-  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory, steps: pieces ? pieces.steps : [], state };
+  fresh.past = [];
+  replayJob = { fresh, text, pos: 0, raf: null, timer: null, history: helloHistory, steps: pieces ? pieces.steps : [], state,
+    escapes: replayEscapes, starting: replayStarting, answerAfter: replayAnswerAfter };
   loadStep("draw", { done: 0 });
   stepReplay();
 }
@@ -7004,6 +7023,17 @@ function stepReplay() {
   }
   replayJob = null;
   if (job.state) showTerminalState(fresh, job.state);
+  // (With a state: the server takes input once the page has shown it.)
+  // From here on the ESC are counted as the server counts them. What was
+  // asked in the replay is answered only if the program can still be
+  // waiting: nothing was printed since, or its shell has just started. (What
+  // a page has answered already, the server does not pass on. A question
+  // that the replay ends inside is answered when the rest of it comes.)
+  const shift = job.escapes - fresh.escapes; // NaN: a server that does not count — no answer
+  fresh.escapes = job.escapes;
+  const asked = Number.isFinite(shift) ? fresh.past.filter((a) => a.asked + shift > job.answerAfter && (job.starting || a.printed === fresh.printed)) : [];
+  fresh.past = null;
+  for (const a of asked) sendInput(a.s, false, true, a.asked + shift);
   fresh.replayGuard = false;
   fresh.sbAdded = 0;
   fresh.loaded = true;
@@ -7095,6 +7125,7 @@ function takeTerminalState(sent) {
   enqueueAction(() => {
     const cols = term.cols, rows = term.rows;
     showTerminalState(term, sent);
+    term.escapes = replayCount(sent.escapes);
     if (term.cols !== cols || term.rows !== rows) resizeTerm(cols, rows);
     requestRender();
   });
@@ -8197,7 +8228,7 @@ function connect() {
             loadDone();
             // The server says that no history follows: what comes next is
             // the session's output as it happens (its bell is a bell).
-            if (msg.replay_bytes === 0) awaitingReplay = false;
+            if (msg.replay_bytes === 0) { awaitingReplay = false; term.escapes = replayEscapes; }
           }
           const p = new URLSearchParams(location.search);
           p.set("session", sessionId); p.delete("token");
@@ -8326,7 +8357,7 @@ var castSupported = false;
 // that asked (an answer to a query, a focus report). The server is told,
 // so that a session into which nothing else went counts as one nobody
 // typed into (BT-003 FR-82); a server that does not know it reads past it.
-function sendInput(data, typed, auto) {
+function sendInput(data, typed, auto, asked) {
   if (typed && data && seatState === "lost") seatDropped = true; // (before anything below gives up on it)
   if (ws !== inputSocket) return false;
   if (readOnlySession(sessionList.find((s) => s.id === sessionId))) return false;
@@ -8342,7 +8373,7 @@ function sendInput(data, typed, auto) {
       frame.cast_revisions = Object.fromEntries(sessionList.filter(s => also.includes(s.id) && s.cast_revision).map(s => [s.id, s.cast_revision]));
       frame.assignments = Object.fromEntries(also.map(id => [id, sessionList.find(s => s.id === id)?.assignment ?? 0]));
     }
-    else if (auto && !typed) frame.auto = true;
+    else if (auto && !typed) { frame.auto = true; if (Number.isFinite(asked)) frame.asked = asked; }
     for (const id of [sessionId, ...also]) {
       if (ownsLock(sessionList.find((s) => s.id === id))) {
         (frame.keys ??= {})[id] = operationCredential(id).key;

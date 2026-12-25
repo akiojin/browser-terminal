@@ -29,7 +29,8 @@ const STATE = ("cols rows grid altGrid altActive keepScreen cx cy wrapPending st
   "syncUpdate mouseModes g0 g1 gl link lastCell lastChar").split(" ");
 // Only the history's, or this page's own: the replay brings them, or the page sets them.
 const PAGE = ("scrollback scrollbackLimit termFg termBg bells syncClosed lastCellRow sbFolds sbAdded sbDropped sbEpoch histMarks " +
-  "histBroken histOldest fed whole rowVer replayGuard onResponse onClipboard onImageRefused onCellSize").split(" ");
+  "histBroken histOldest fed whole rowVer replayGuard onResponse onClipboard onImageRefused onCellSize " +
+  "printed escapes").split(" ");
 // Where a sequence stands. The state is taken where none is begun.
 const PARSER = "state escBuf csiPrefix csiInter oscBuf oscKind oscMax oscOver".split(" ");
 
@@ -361,10 +362,15 @@ function checkTaken(t, cell) {
 function checkAttach(slice) {
   const code = html.slice(html.indexOf("const REPLAY_SLICE = 32768;"), html.indexOf("function kickOutFlush() {")).replace("32768;", slice + ";");
   assert(code.includes("function takeTerminalState"));
-  const sent = [], frames = [];
-  const page = new Function("TermCore", "sent", "frames", `
-    let term, viewOffset = 0, awaitingReplay = false, replayPieces = null, replayRestored = false, olderAfterAttach = null, screenSession = "a", sessionId = "a";
-    const newScreen = (cols, rows) => new TermCore(cols, rows), nothing = () => {}, load = null, outChunks = [];
+  const sent = [], frames = [], answers = [];
+  const page = new Function("TermCore", "sent", "frames", "answers", `
+    let term, viewOffset = 0, awaitingReplay = false, replayPieces = null, replayRestored = false, replayEscapes = NaN, replayStarting = false, replayAnswerAfter = 0, olderAfterAttach = null, screenSession = "a", sessionId = "a";
+    const sendInput = (text, typed, auto, asked) => { answers.push([text, asked]); sent.push([{ type: "input" }, term]); };
+    const newScreen = (cols, rows) => {
+      const screen = new TermCore(cols, rows);
+      screen.onResponse = (s) => screen.past ? screen.past.push({ s, printed: screen.printed, asked: screen.escapes }) : sendInput(s, false, true, screen.escapes);
+      return screen;
+    }, nothing = () => {}, load = null, outChunks = [];
     const loadStep = nothing, loadDone = nothing, paintLoading = nothing, renderNow = nothing, requestRender = nothing, afterTermFeed = nothing, kickOutFlush = nothing, carryOlder = nothing;
     const WebSocket = { OPEN: 1 }, ws = { readyState: 1, send: (text) => sent.push([JSON.parse(text), term]) }, inputSocket = ws;
     const requestAnimationFrame = (fn) => { frames.push(fn); return 0; }, cancelAnimationFrame = nothing, setTimeout = nothing, clearTimeout = nothing;
@@ -376,7 +382,7 @@ function checkAttach(slice) {
     return {
       message(m) { typeof m === "string" ? takeOutput(m) : ({ session: expectReplay, terminal_step: takeTerminalStep, terminal_state: takeTerminalState })[m.type](m); },
       flush() { while (frames.length) frames.shift()(); while (queue.length) queue.shift()(); return term; },
-    };`)(TermCore, sent, frames);
+    };`)(TermCore, sent, frames, answers);
   const messages = JSON.parse(fs.readFileSync(path.join(root, "rust", "src", "coordinator", "attach.json"), "utf8"));
   const asked = messages.find((m) => m.type === "terminal_state");
   const answer = (of) => {
@@ -407,6 +413,43 @@ function checkAttach(slice) {
   assert.strictEqual(after, term);
   answer({ case: 7, state: JSON.parse(JSON.stringify(t.stateNow())) });
   assert.deepStrictEqual([after.cols, after.rows, after.screenText()], [33, 6, "back\n\n   on\n\n\n"]);
+  assert.deepStrictEqual(answers, []);
+  // What was asked is named as the server counts it (BT-009 FR-53). The state
+  // comes before a sequence that is open, and that is read once more.
+  const state = JSON.parse(JSON.stringify(t.stateNow())), names = () => answers.splice(0).map((a) => a[1]);
+  page.message(E + "[6n" + E + "[");
+  page.message({ type: "terminal_state", case: 8, escapes: 40, state });
+  page.message(E + "[6n");
+  page.flush();
+  assert.deepStrictEqual(names(), [NaN, 41]);
+  sent.splice(0);
+  // An attach: the answers follow what says that the page shows the state.
+  const attach = (hello, answer_after = 0) => {
+    page.message({ type: "session", terminal: [25, 7], replay_bytes: 1, answer_after, ...hello });
+    page.message("a" + E + "[6nb" + E + "[6n" + E + "[c");
+    page.message({ type: "terminal_state", case: 9, escapes: hello.escapes, state });
+    page.message(E + "[5n");
+    page.flush();
+    assert.strictEqual(sent.splice(0)[0][0].type, "terminal_state");
+    return names();
+  };
+  assert.deepStrictEqual(attach({ escapes: 9 }), [8, 9, 10]);
+  assert.deepStrictEqual(attach({ escapes: 9 }, 8), [9, 10]);
+  assert.deepStrictEqual(attach({ escapes: 9, starting: true }), [7, 8, 9, 10]);
+  assert.deepStrictEqual(attach({ escapes: -1 }), [0]);
+  assert.deepStrictEqual(attach({ escapes: null }), [NaN], "it does not know, and says so");
+  // The state comes before a sequence that is open: the rest of it is new.
+  for (const [cut, rest, count] of [[E + "[6", "n", 1], [E + "]11;?" + E, "\\", 2]]) {
+    page.message({ type: "session", terminal: [25, 7], replay_bytes: 1, escapes: -count, answer_after: -count });
+    page.message("a" + E + "[5n");
+    page.message({ type: "terminal_state", case: 9, escapes: -count, state });
+    page.message(cut);
+    page.flush();
+    assert.deepStrictEqual(names(), []);
+    page.message(rest);
+    page.flush();
+    assert.deepStrictEqual(names(), [0]);
+  }
 }
 
 // The same by the page's own reading of its socket: the server sends the state
