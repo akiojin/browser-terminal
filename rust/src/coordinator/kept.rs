@@ -116,7 +116,10 @@ impl KeptNow {
         reading: Option<&StoreReading>,
         asked: bool,
     ) -> Result<GoOn, String> {
-        let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == id));
+        let at = reading.and_then(|r| r.plan.sessions.iter().position(|s| s.id == id));
+        let stored = reading.zip(at).map(|(r, at)| &r.plan.sessions[at]);
+        let disk = reading.zip(at).and_then(|(r, at)| r.on_disk.get(at));
+        let unread = disk.is_some_and(|d| !d.saved && d.start > 0);
         let Some((reading, stored)) = reading.zip(stored) else {
             // The server went before it had saved the new tab for the first
             // time (or saves nothing). All it had is still with the holder.
@@ -137,7 +140,7 @@ impl KeptNow {
         };
         let found = match recovery::restore(reading, &link.records(), &owner) {
             Ok(found) => found,
-            Err(Refused::NoRecord) if stored.scrollback.is_empty() => return Self::begun(link),
+            Err(Refused::NoRecord) if stored.scrollback.is_empty() && !unread => return Self::begun(link),
             Err(why) => return Err(why.to_string()),
         };
         let proof = link.witness(found.raw, found.out);
@@ -292,7 +295,9 @@ impl Core {
     ) {
         let (mut bytes, base, disk_from, saved) = match restored {
             Some(r) => {
-                let disk = r.on_disk.filter(|d| d.saved);
+                // (Also when the history could not be read: it is there, and
+                // what comes goes on behind where the index says it ends.)
+                let disk = r.on_disk;
                 let base = disk.map_or(0, |d| d.start as usize);
                 let from = disk.map_or(base, |d| d.from as usize);
                 (r.scrollback, base, from, disk.is_some())

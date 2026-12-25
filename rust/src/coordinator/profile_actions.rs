@@ -11,6 +11,9 @@ impl Session {
         self.cwd_tracked = false;
         self.binding = self.binding.applied(launch);
         self.profile = launch.map(|l| l.profile.name.clone());
+        if std::mem::take(&mut self.kept_said) {
+            self.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+        }
         for (_, tx) in self.clients.drain(..) {
             let _ = tx.send(Outbound::Close);
         }
