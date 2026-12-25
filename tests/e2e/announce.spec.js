@@ -3,7 +3,7 @@
 // (#said, a log that is not seen). The "shell" is a Node script that echoes
 // what is typed and answers a few commands, so the output is known.
 //
-// Not in CI (as the other browser tests): run with
+// In CI by the workflow Page E2E (as the other browser tests); by hand,
 //   npx playwright test tests/e2e/announce.spec.js
 // after `cargo build` in rust/.
 const { test, expect } = require("@playwright/test");
@@ -106,10 +106,11 @@ const api = (method, url, body) => fetch(`${base}${url}`, { method, headers: { .
 const allText = (page) => page.evaluate(() => term.scrollbackText() + "\n" + term.screenText());
 
 // A new tab whose program has said READY. (A page that attaches before that
-// gets it as new output, and rightly has it read out.)
+// gets it as new output, and rightly has it read out. The console of
+// Windows moves the cursor over the prompt's space instead of printing it.)
 async function started() {
   const info = await (await api("POST", "/api/sessions", { profile: "echo" })).json();
-  await expect.poll(async () => (await (await api("GET", `/api/transcript?session=${info.id}&since=0`)).json()).text, { timeout: 30000 }).toMatch(/READY\r*\n> /);
+  await expect.poll(async () => (await (await api("GET", `/api/transcript?session=${info.id}&since=0`)).json()).text, { timeout: 30000 }).toMatch(/READY\s*\n>/);
   return info;
 }
 const tab = (page, id) => page.locator(`#tabs .tab[data-id="${id}"]`);

@@ -289,7 +289,10 @@ test("without a request for mouse reports the mouse selects text, as before", as
   expect(await selection(page)).toContain("Back to bottom");
   await page.mouse.down({ button: "middle" });
   await page.mouse.up({ button: "middle" });
-  expect(gotHex(), "what the program got of the mouse").toBe("");
+  // (On Linux the middle button pastes what is selected; no report is that.)
+  const pasted = process.platform === "linux" ? [hex(BUTTON.text)] : [];
+  await page.waitForTimeout(300);
+  expect(["", ...pasted], "what the program got of the mouse").toContain(gotHex());
   // ?1006 alone asks for nothing either.
   await page.keyboard.press("q");
   await expect.poll(() => page.evaluate(() => term.mouseModes.size)).toBe(0);

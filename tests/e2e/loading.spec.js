@@ -266,24 +266,26 @@ test("a load that fails says so, and another try brings the screen", async ({ pa
 });
 
 test("a display that is quick is not announced: neither the first one nor a change of tab", async ({ page }) => {
-  await record(page);
-  await page.goto(`${base}/?token=${TOKEN}&session=${small}`);
-  await expect.poll(async () => await termText(page)).toContain("PRINTED-5");
-  await expect(page.locator("#tabs .tab")).toHaveCount(2);
-  // To the long history and back, twice: its first display and kept screens.
-  for (let i = 0; i < 2; i++) {
-    await page.locator(`#tabs .tab[data-id="${big}"]`).click();
-    await expect.poll(async () => await termText(page)).toContain(`PRINTED-${ROWS}`);
-    await page.locator(`#tabs .tab[data-id="${small}"]`).click();
+  // (Not the long history: a machine that is slow takes longer to read it
+  // than what counts as quick, kept screen or not, and then rightly says so.)
+  const other = await makeSession(`node "${printer}" 300`, "PRINTED-300");
+  try {
+    await record(page);
+    await page.goto(`${base}/?token=${TOKEN}&session=${small}`);
     await expect.poll(async () => await termText(page)).toContain("PRINTED-5");
+    await expect(page.locator("#tabs .tab")).toHaveCount(3);
+    // To the other one and back, twice: its first display and kept screens.
+    for (let i = 0; i < 2; i++) {
+      await page.locator(`#tabs .tab[data-id="${other}"]`).click();
+      await expect.poll(async () => await termText(page)).toContain("PRINTED-300");
+      await page.locator(`#tabs .tab[data-id="${small}"]`).click();
+      await expect.poll(async () => await termText(page)).toContain("PRINTED-5");
+    }
+    await page.waitForTimeout(500);
+    expect((await recorded(page)).filter((e) => e.shown)).toEqual([]);
+  } finally {
+    await fetch(`${base}/sessions/${other}`, { method: "DELETE", headers: { Authorization: `Bearer ${TOKEN}` } });
   }
-  await page.waitForTimeout(500);
-  const seen = await recorded(page);
-  // The small session and the kept screens never brought the display up.
-  // (The long history's first display may: reading it takes its time.)
-  const shown = seen.filter((e) => e.shown);
-  expect(shown.filter((e) => e.phase !== "draw" && e.state !== "done")).toEqual([]);
-  expect(shown.filter((e) => e.compact)).toEqual([]);
 });
 
 test("a tab whose screen has not been loaded yet shows the display; one whose screen is kept keeps it", async ({ page }) => {
