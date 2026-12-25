@@ -444,7 +444,13 @@ impl<'a> Counts<'a> {
     }
     /// How far it is.
     fn now(&self) -> u32 {
-        *numbers(&self.world.transcript(self.id)).last().unwrap()
+        // (A server that has just come has nothing of it for a moment.)
+        let mut last = None;
+        wait_for("a number", Duration::from_secs(30), || {
+            last = numbers(&self.world.transcript(self.id)).last().copied();
+            last.is_some()
+        });
+        last.unwrap()
     }
     /// It printed on up to here, goes on, and ends when it is told to: every
     /// number is there, once and in its order.

@@ -827,7 +827,7 @@ mod operator {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
             let (all, code) = supervisor(&area, &["list"]);
-            assert!(code == 3 && all.contains("NOT CONFIRMED"), "{all}");
+            assert!(code == 3 && all.contains("NOT CONFIRMED") && !all.contains("\n  running"), "{all}");
             if all.contains("NOT CONFIRMED: its holder is gone") {
                 break;
             }
