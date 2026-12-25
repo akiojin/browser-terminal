@@ -298,6 +298,22 @@ async function open(options = {}) {
     const next = t.page.notes.slice(-1)[0] || "";
     eq([/now keep running/.test(next), t.page.notes.filter((n) => /not running/.test(n)).length], [!pane, pane ? 0 : 1], name + ": the rest with the next hello, and nothing twice");
   }
+  for (const pane of [false, true]) {
+    // On hold by then, and opened by hand.
+    const t = await open({ pane });
+    t.server.tabs[0].kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(100);
+    t.type("rm x");
+    t.server.hello = (is) => ({ ...is, alive: false, held: "its holder does not answer" });
+    t.server.up = true;
+    await t.wait(9000);
+    t.api.retryNow();
+    await t.wait(2000);
+    const seen = t.page.notes[t.page.notes.length - 1] || "";
+    eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /does not answer/.test(seen)], ["aaaa0001", true, !pane], (pane ? "pane: " : "") + "on hold after the break: what was not sent stays said");
+  }
   {
     // A composition that the break came into, confirmed after the return.
     const t = await open();

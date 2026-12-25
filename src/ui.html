@@ -6210,11 +6210,16 @@ function noteKeeps() {
 // There was no server for a while, and sessions ran on (BT-005 FR-19): said
 // once in each browser.
 const ABSENCE_TOLD_KEY = "bt.absenceTold";
-// `unsent`: what the notice says already (seatUnsent()). It holds one text.
+// The notice holds one text, and says `unsent` already (seatUnsent()): the
+// next goes after it. (In a side pane only what is the pane's own is seen.)
+function noteAfter(unsent, text) {
+  if (!unsent) tabNote(text);
+  else if (!PANE) tabNote(unsent + " " + text, true);
+}
 function noteAbsence(absence, unsent) {
   if (PANE || document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
   storeSetting(ABSENCE_TOLD_KEY, String(absence.to));
-  tabNote((unsent ? unsent + " " : "") + absenceNote(absence), !!unsent);
+  noteAfter(unsent, absenceNote(absence));
   return true;
 }
 function absenceNote({ from, to, kept, ended }) {
@@ -7945,7 +7950,7 @@ function connect() {
           noteHistoryHello(msg);
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
-          if (sessionHeld(msg)) tabNote(heldNote(msg.held));
+          if (sessionHeld(msg)) noteAfter(unsent, heldNote(msg.held));
           else if (msg.absence && noteAbsence(msg.absence, unsent)) { /* (one note at a time) */ }
           else if (msg.keeps === true && !unsent) noteKeeps(); // (or with a later hello)
           // The hello says how much history follows (replay_bytes): the
@@ -8018,8 +8023,9 @@ function connect() {
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
         } else if (msg.type === "renewed") {
-          // It gets another shell now, on somebody's word: that one is gone
-          // back to, when this connection has been closed for it.
+          // It gets another shell now, on somebody's word, or because
+          // nothing could keep the one that was to come: that one is gone
+          // back to, should this connection be closed for it or break.
           if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).

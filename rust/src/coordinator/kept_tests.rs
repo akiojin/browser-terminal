@@ -1325,10 +1325,11 @@ fn what_is_typed_before_there_is_a_shell_is_not_lost_unsaid() {
     }
 }
 
-/// Nor where a person starts another shell first.
+/// Nor where a person starts another shell first. What a shell that did start
+/// was given is not said to be lost.
 #[test]
 fn what_never_came_to_a_shell_that_is_replaced_is_said_to_be_lost() {
-    for typed in [true, false] {
+    for (typed, starts) in [(true, false), (false, false), (true, true)] {
         let p = Persisted::new();
         let mut rig = restart_tests::setup(&p, true);
         *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
@@ -1342,14 +1343,20 @@ fn what_never_came_to_a_shell_that_is_replaced_is_said_to_be_lost() {
         while let Ok(command) = rig.rx.try_recv() {
             rig.core.handle(command);
         }
-        rig.emit(0, PtyEvent::Exited);
+        if starts {
+            holder(&rig, 0).starting.store(false, Ordering::Relaxed);
+            rig.emit(0, PtyEvent::Exited);
+        } else {
+            rig.emit(0, PtyEvent::NotStarted("it did not answer".into()));
+        }
         p.disk.flush();
         holder(&rig, 0).goes(&mut rig);
         assert!(answer.try_recv().unwrap().is_ok());
         assert!(rig.list()[0].alive);
         assert_eq!(rig.backend.births.lock().unwrap().len(), 2);
         let text = rig.core.sessions[0].transcript.text_since(0.0);
-        assert_eq!(text.matches("was not passed on").count(), usize::from(typed), "{text}");
+        let lost = usize::from(typed && !starts);
+        assert_eq!(text.matches("was not passed on").count(), lost, "{text}");
     }
 }
 
