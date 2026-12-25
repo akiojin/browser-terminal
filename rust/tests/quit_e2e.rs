@@ -429,7 +429,13 @@ fn quitting_while_the_server_is_stopped_leaves_nothing() {
     }
     product.stop();
     assert!(tabs.iter().all(Tab::runs), "{}", product.log());
+    // What ended the terminals is on record (BT-006 FR-9), as is the stop.
+    let recorded = || fs::read_to_string(product.dir.join("audit.log")).unwrap_or_default();
+    assert_eq!(recorded().matches("\tserver stopping: Stop server in the tray\n").count(), 1);
     product.quit();
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap();
+    let said = audit.find("\tserver stopping: Quit in the tray (after Stop server)\n").expect(&audit);
+    assert!(said < audit.rfind("session closed: server stopped").expect(&audit), "{audit}");
     product.nothing_is_left(&tabs);
     product.start("");
     product.is_back(&tabs, "last words");

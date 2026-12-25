@@ -913,6 +913,9 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     world.wait_nobody_answers();
     assert_eq!(host.exit_code(Duration::from_secs(2)), None, "the process ended with the server\n{}", host.output());
     wait_for("the stop to be said", Duration::from_secs(10), || host.output().contains("stopped; the tray stays"));
+    // Why is on record (BT-006 FR-9, AC-35).
+    let recorded = || fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
+    assert!(recorded().contains("\tserver stopping: Stop server in the tray\n"), "{}", recorded());
 
     // Stopped, the menu still changes the settings: the channel is a line
     // in the config file.
@@ -956,6 +959,7 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
     assert!(world.who().is_none());
+    assert!(recorded().contains("\tserver stopping: Quit in the tray\n"), "{}", recorded());
 
     // Quit while stopped ends the process as well. (A new process reads
     // the picks from the start of the file: a new file.)
@@ -2603,6 +2607,14 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
     let shells = || -> Vec<u32> { fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect() };
     let said = || format!("{when:?}\n{}\n{}", host.output(), world.trial_log());
     wait_for("every shell to end", Duration::from_secs(60), || world.who().is_none() && !shells().iter().any(|pid| stub_runs(*pid)));
+    // Why is on record (BT-006 FR-9), by each that was asked or told.
+    let audit = fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
+    let reasons: Vec<_> = audit.lines().filter_map(|line| line.split_once("\tserver stopping: ").map(|(_, why)| why)).collect();
+    let expected: &[&str] = match when {
+        Quit::HandedOver => &["Quit in the tray (during the handover: the next process ends too)", "Quit, or a signal, during the update"],
+        _ => &["Quit in the tray"],
+    };
+    assert_eq!(reasons, expected, "{}", said());
     // (Also not a moment later.)
     std::thread::sleep(Duration::from_secs(2));
     assert!(world.who().is_none(), "{}", said());

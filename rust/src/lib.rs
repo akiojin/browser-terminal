@@ -30,6 +30,7 @@
 //!   the housekeeping the fixed launcher leaves to the product
 //! * [`launcher_swap`] — replacing the launcher's entry binaries
 //! * [`installer`] — installing, and the switch from the Node version
+//! * [`stop_reason`] — who sent the signal that stops the server (Unix)
 //! * [`tray`] — the tray icon and its menu, in the product's own process
 //! * [`autostart`] — start at login: the registration of the fixed entry
 //!
@@ -67,6 +68,8 @@ pub mod split;
 pub mod server;
 pub mod session_lock;
 pub mod stages;
+#[cfg(unix)]
+pub mod stop_reason;
 pub mod store;
 pub mod supervisor;
 pub mod tabs;

@@ -225,7 +225,8 @@ fn replace_launcher(new_builds: &std::path::Path, expect_version: Option<&str>) 
     }
 }
 
-/// A future that resolves when the process is asked to stop: Ctrl+C, and
+/// A future that resolves when the process is asked to stop, with what
+/// asked (for the audit log, BT-006 FR-9): Ctrl+C, and
 /// the other ways an operating system ends a console program — Ctrl+Break,
 /// the console window closing, a logoff, a system shutdown (Windows);
 /// SIGTERM and SIGHUP (Unix).
@@ -240,7 +241,7 @@ fn replace_launcher(new_builds: &std::path::Path, expect_version: Option<&str>) 
 /// future is first polled, as with `tokio::signal::ctrl_c()`), and a
 /// registration failure is returned instead of being mistaken for a
 /// request to stop. Call inside the runtime.
-fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>> {
+fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = String>> {
     #[cfg(windows)]
     {
         use tokio::signal::windows;
@@ -260,16 +261,17 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
         let mut logoff = windows::ctrl_logoff()?;
         let mut shutdown = windows::ctrl_shutdown()?;
         Ok(async move {
-            tokio::select! {
-                _ = ctrl_c.recv() => {}
-                _ = ctrl_break.recv() => {}
+            let asked = tokio::select! {
+                _ = ctrl_c.recv() => "Ctrl+C",
+                _ = ctrl_break.recv() => "Ctrl+Break",
                 _ = close.recv() => {
                     #[cfg(all(feature = "supervisor-lab", debug_assertions))]
                     comparison::window_closed();
+                    "the console window was closed"
                 }
-                _ = logoff.recv() => {}
-                _ = shutdown.recv() => {}
-            }
+                _ = logoff.recv() => "logoff",
+                _ = shutdown.recv() => "system shutdown",
+            };
             // The listeners stay for as long as the process lives. With
             // none left, the next Ctrl+C would go to the system's default
             // handler, which ends the process on the spot (exit code
@@ -288,48 +290,64 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = ()>
                     }
                 }
             });
+            asked.to_string()
         })
     }
     #[cfg(unix)]
     {
+        use browser_terminal::stop_reason;
         use tokio::signal::unix::{signal, SignalKind};
+        stop_reason::note_senders();
         let mut interrupt = signal(SignalKind::interrupt())?;
         let mut terminate = signal(SignalKind::terminate())?;
         let mut hangup = signal(SignalKind::hangup())?;
         Ok(async move {
             tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-                _ = hangup.recv() => {}
+                _ = interrupt.recv() => stop_reason::describe("SIGINT", libc::SIGINT),
+                _ = terminate.recv() => stop_reason::describe("SIGTERM", libc::SIGTERM),
+                _ = hangup.recv() => stop_reason::describe("SIGHUP", libc::SIGHUP),
             }
         })
     }
 }
 
+/// What the audit log calls these two in the tray (BT-006 FR-9).
+const QUIT: &str = "Quit in the tray";
+const STOP: &str = "Stop server in the tray";
+/// Said by the version before this one, which knows what it was.
+const MEANWHILE: &str = "Quit, or a signal, during the update";
+
 /// Whether the process was asked to end, by whatever [`interrupt_listener`]
 /// hears. One listener for as long as the process lives: a signal that comes
 /// while the server is on its way from serving to stopped, or back, counts too.
 #[derive(Clone)]
-struct Interrupt(tokio::sync::watch::Receiver<bool>);
+struct Interrupt(tokio::sync::watch::Receiver<Option<String>>);
 impl Interrupt {
     fn listen() -> std::io::Result<Interrupt> {
         let asked = interrupt_listener()?;
-        let (tell, heard) = tokio::sync::watch::channel(false);
+        let (tell, heard) = tokio::sync::watch::channel(None);
         tokio::spawn(async move {
-            asked.await;
-            tell.send_replace(true);
+            tell.send_replace(Some(asked.await));
             // (Kept: the end of the sender would be no answer.)
             tell.closed().await;
         });
         Ok(Interrupt(heard))
     }
     fn is_asked(&self) -> bool {
-        *self.0.borrow()
+        self.0.borrow().is_some()
     }
-    async fn asked(mut self) {
-        if self.0.wait_for(|asked| *asked).await.is_err() {
-            std::future::pending::<()>().await;
+    /// What asked.
+    async fn asked(mut self) -> String {
+        if let Ok(asked) = self.0.wait_for(Option::is_some).await {
+            return asked.clone().unwrap_or_default();
         }
+        std::future::pending().await
+    }
+    /// The same where [`restart::asked_to_end`] says that it was: that is known
+    /// a moment before it is heard here, or it came before anybody listened.
+    async fn asked_early(self) -> String {
+        let heard = tokio::time::timeout(std::time::Duration::from_millis(200), self.asked()).await;
+        heard.unwrap_or_else(|_| "a signal (SIGINT, SIGTERM or SIGHUP)".to_string())
     }
 }
 
@@ -426,8 +444,11 @@ fn reside(args: Args) {
                 std::process::exit(code);
             }
             Served::Paused => {
-                if !runtime.block_on(while_stopped(&mut resident)) {
+                if let Some(why) = runtime.block_on(while_stopped(&mut resident)) {
                     if let Some(kept) = resident.kept.take() {
+                        // (That the server stopped is on record. This is what
+                        // ends the terminals that went on.)
+                        kept.audit.record("server", "server", &format!("server stopping: {why} (after Stop server)"));
                         runtime.block_on(kept.quit());
                     }
                     #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
@@ -512,6 +533,7 @@ struct KeptOn {
     coordinator: Coordinator,
     backend: Arc<dyn pty::PtyBackend>,
     disk: DiskQueue,
+    audit: AuditLog,
     /// Whether they are saved. That is settled for as long as they go on.
     persist: bool,
     /// The coordinator has them. (Not where the restore was on hold: then
@@ -634,10 +656,11 @@ fn enter(args: &Args) -> Resident {
 }
 
 /// The server is stopped and the tray is up: wait for "Start server"
-/// (`true`), or for Quit or a request to end the process (`false`). What
+/// (`None`), or for Quit or a request to end the process (what it was). What
 /// the menu offers meanwhile — the token, the settings — is carried out.
-async fn while_stopped(resident: &mut Resident) -> bool {
-    let interrupt = resident.interrupt.clone().expect("it has served").asked();
+async fn while_stopped(resident: &mut Resident) -> Option<String> {
+    let heard = resident.interrupt.clone().expect("it has served");
+    let interrupt = heard.clone().asked();
     tokio::pin!(interrupt);
     let tray = resident.tray.clone();
     let measuring = tray.keep_measured(None);
@@ -651,18 +674,18 @@ async fn while_stopped(resident: &mut Resident) -> bool {
     tokio::pin!(counting);
     loop {
         if restart::asked_to_end() {
-            return false;
+            return Some(heard.asked_early().await);
         }
         let pick = tokio::select! {
-            _ = &mut interrupt => return false,
+            asked = &mut interrupt => return Some(asked),
             never = &mut measuring => match never {},
             never = &mut counting => match never {},
             pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => pick,
             pick = resident.picks.recv(), if resident.picked.is_empty() => pick,
         };
         match pick {
-            Some(ItemId::Start) => return true,
-            Some(ItemId::Quit) | None => return false,
+            Some(ItemId::Start) => return None,
+            Some(ItemId::Quit) | None => return Some(QUIT.to_string()),
             Some(ItemId::Stop) => {}
             Some(pick) => {
                 if let Err(why) = resident.tray.handle(pick, None).await {
@@ -1129,7 +1152,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         version,
         ready,
         pending: pending.clone(),
-        audit: Some(audit),
+        audit: Some(audit.clone()),
         perf: Some(PerfLog::in_dir(&config_dir, disk.clone())),
         backlog: backlog.clone(),
         sockets: sockets.clone(),
@@ -1242,15 +1265,29 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
     };
     tokio::pin!(ends_after_trial);
-    let stop = loop {
+    // Who asked for the end while something else is still under way.
+    let mut asked_by = None;
+    // Why, for the audit log. `None` where that is on record already: a
+    // handover (the coordinator's `update:` lines), a candidate that gave
+    // up (its trial log).
+    let (stop, why) = loop {
         if restart::asked_to_end() {
-            break Stop::Asked(Ok(()));
+            break (Stop::Asked(Ok(())), Some(heard.clone().asked_early().await));
         }
         let event = tokio::select! {
-            result = &mut serving => break Stop::Asked(result),
-            _ = &mut interrupt, if !trial_asked.load(Ordering::Acquire) => Event::Picked(ItemId::Quit),
-            _ = &mut ends_after_trial => break Stop::Asked(Ok(())),
-            Some((why, predecessor_gone)) = gave_up.recv() => break Stop::GaveUp { why, predecessor_gone },
+            result = &mut serving => {
+                let why = result.as_ref().err().map_or("the listener ended".to_string(), |e| format!("server error: {e}"));
+                break (Stop::Asked(result), Some(why));
+            }
+            asked = &mut interrupt, if !trial_asked.load(Ordering::Acquire) => {
+                asked_by = Some(asked);
+                Event::Picked(ItemId::Quit)
+            }
+            // (Without a name it is the version before this one that was asked.)
+            _ = &mut ends_after_trial => {
+                break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
+            }
+            Some((why, predecessor_gone)) = gave_up.recv() => break (Stop::GaveUp { why, predecessor_gone }, None),
             Some(request) = handover_rx.recv() => Event::Handover(request),
             pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => Event::Picked(pick.expect("there is one")),
             Some(pick) = resident.picks.recv(), if resident.picked.is_empty() => Event::Picked(pick),
@@ -1258,19 +1295,22 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let request = match event {
             Event::Handover(request) => request,
             Event::Picked(ItemId::Quit) if trial_state.as_ref().is_some_and(|trial| trial.on_trial()) => {
+                asked_by.get_or_insert(QUIT.to_string());
                 trial_asked.store(true, Ordering::Release);
                 coordinator.ends();
                 continue;
             }
-            Event::Picked(ItemId::Quit) => break Stop::Asked(Ok(())),
-            Event::Picked(ItemId::Stop) if coordinator.running().borrow().is_none() => break Stop::Paused,
+            Event::Picked(ItemId::Quit) => break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(QUIT.to_string()))),
+            Event::Picked(ItemId::Stop) if coordinator.running().borrow().is_none() => {
+                break (Stop::Paused, Some(STOP.to_string()));
+            }
             Event::Picked(ItemId::Stop) => {
                 let update = state.update.as_ref();
                 if let Some(update) = update {
                     update.stopping(&coordinator, true);
                 }
                 match coordinator.stop_serving().await {
-                    Some(restored) => break Stop::PausedAlone(restored),
+                    Some(restored) => break (Stop::PausedAlone(restored), Some(STOP.to_string())),
                     None => {
                         if let Some(update) = update {
                             update.stopping(&coordinator, false);
@@ -1378,11 +1418,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             let ends = quit.load(Ordering::Acquire);
             tokio::select! {
                 handed = &mut attempt => break handed.unwrap_or_else(|e| Err(e.to_string())),
-                _ = &mut interrupt, if !ends => {}
-                Some(pick) = resident.picks.recv() => if pick != ItemId::Quit {
-                    resident.picked.push_back(pick);
-                    continue;
-                },
+                asked = &mut interrupt, if !ends => { asked_by.get_or_insert(asked); }
+                Some(pick) = resident.picks.recv() => {
+                    if pick != ItemId::Quit {
+                        resident.picked.push_back(pick);
+                        continue;
+                    }
+                    asked_by.get_or_insert(QUIT.to_string());
+                }
             }
             quit.store(true, Ordering::Release);
             // At once, also for a candidate that this process will not hear of
@@ -1396,7 +1439,8 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Ok(_) => {
                 resident.handed_over = Some(run_id.map_or(HandedOver::Restart, HandedOver::Update));
                 resident.quit_picked = quit;
-                break Stop::HandedOver;
+                let ends_too = |asked| format!("{asked} (during the handover: the next process ends too)");
+                break (Stop::HandedOver, asked_by.take().filter(|_| quit).map(ends_too));
             }
             Err(why) => {
                 // Not handed over: this version stays. The port again, a
@@ -1443,7 +1487,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                         *host.restart_failed.lock().unwrap() = Some(deferred.map_or(why.clone(), |reason| format!("{why}\n{reason}")));
                     }
                     if quit {
-                        break Stop::Asked(Ok(()));
+                        break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
                     }
                     continue;
                 };
@@ -1470,7 +1514,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 })
                 .await;
                 if quit {
-                    break Stop::Asked(Ok(()));
+                    break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
                 }
             }
         }
@@ -1492,6 +1536,12 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     tray_task.abort();
     experiments_task.abort();
     measure_task.abort();
+    // Before the shells are ended: a stop that is itself cut short has
+    // still said why. (Not on standard output as well: after a hangup the
+    // terminal is gone, and `println!` would panic before the final save.)
+    if let Some(why) = why.filter(|_| !still_on_trial) {
+        audit.record("server", "server", &format!("server stopping: {why}"));
+    }
 
     if let Stop::PausedAlone(restored) = stop {
         // Nothing of the tabs ends here (BT-005 FR-19): the pages go, and
@@ -1507,7 +1557,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
         backlog.remove_own();
         drop(port_hold);
-        resident.kept = Some(KeptOn { coordinator, backend, disk, persist: cfg.persist_sessions, restored });
+        resident.kept = Some(KeptOn { coordinator, backend, disk, audit, persist: cfg.persist_sessions, restored });
         resident.tray.stopped();
         log_info!("stopped, and the terminals go on; the tray stays (Start server serves them again)");
         return Served::Paused;
