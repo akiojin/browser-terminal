@@ -254,6 +254,14 @@ mod tests {
         fn answers(&self) -> bool {
             UnixStream::connect(self.socket()).is_ok()
         }
+        /// Comes once more, and waits until it was served: on macOS nobody is
+        /// who has gone before it was looked at.
+        fn ends_with_one(&self, done: std::thread::JoinHandle<()>) {
+            let mut link = connect(self.0, std::process::id()).unwrap();
+            let end = first_byte(&mut link, Some(Duration::from_secs(10)));
+            assert!(end.is_err(), "it was not served: {end:?}");
+            ends(done);
+        }
         fn comes(&self) {
             let until = Instant::now() + Duration::from_secs(10);
             while !self.socket().exists() {
@@ -283,6 +291,14 @@ mod tests {
             }
         }
     }
+    fn ends(done: std::thread::JoinHandle<()>) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !done.is_finished() {
+            assert!(Instant::now() < until, "it does not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        done.join().unwrap();
+    }
     impl Drop for Tried {
         fn drop(&mut self) {
             cleanup(self.0);
@@ -295,8 +311,7 @@ mod tests {
         let listener = tried.listener();
         let done = std::thread::spawn(move || listener.serve(|_, _| true));
         tried.is_cleaned();
-        connect(tried.0, std::process::id()).unwrap();
-        done.join().unwrap();
+        tried.ends_with_one(done);
     }
 
     /// The same while a host is connected for days: the next one finds it.
@@ -339,7 +354,7 @@ mod tests {
         std::thread::sleep(SOON * 5);
         assert!(!tried.1.exists());
         drop(third);
-        done.join().unwrap();
+        ends(done);
         assert!(!tried.1.exists());
     }
 
@@ -356,8 +371,7 @@ mod tests {
             tried.gets_younger(comes);
         }
         *over.lock().unwrap() = true;
-        comes();
-        done.join().unwrap();
+        tried.ends_with_one(done);
     }
 
     #[test]
