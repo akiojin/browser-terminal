@@ -164,6 +164,8 @@ pub trait Retained: Send + Sync {
     fn lock(&self) -> io::Result<Option<Option<Lock>>>;
     /// Where its output began. Blocks.
     fn origin(&self) -> io::Result<Point>;
+    /// How far (`raw`) its output goes by now. Blocks.
+    fn reaches(&self) -> io::Result<u64>;
     /// The proof of a place that a recovery record names. `None`: the output
     /// cannot be gone on with from there. Blocks.
     fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>>;

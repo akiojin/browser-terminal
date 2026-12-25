@@ -7,6 +7,7 @@
 use super::super::{
     holder::{forget_visitors, Controller, Over},
     shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word, LOST},
+    terminal,
     Writer, RECORDS, STATE,
 };
 use crate::update::build;
@@ -194,8 +195,9 @@ fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<S
 /// What is left of a start that is confirmed to be over.
 pub(super) fn clear_away(controller: &Controller, area: &Path, target: &Target) -> io::Result<()> {
     controller.over(target, true)?;
-    let record = format!("{}.json", target.birth);
-    match fs::remove_file(area.join(STATE).join(RECORDS).join(record)) {
+    let (records, record) = (area.join(STATE).join(RECORDS), format!("{}.json", target.birth));
+    terminal::file::forget(&records, target.birth.into_bytes(), None);
+    match fs::remove_file(records.join(record)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
