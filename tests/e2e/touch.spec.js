@@ -193,8 +193,13 @@ test("a glide is of the tab it began in: another tab, switched to meanwhile, sta
   await page.keyboard.type(`node "${say}" 300`);
   await page.keyboard.press("Enter");
   await expect.poll(() => allText(page), { timeout: 60000 }).toContain("PRINTED-300");
+  // (The first tab is shown at once as it was left, and its screen is replaced
+  // when the server's answer has been read. A finger that is down then, or
+  // its glide, was of the screen before: the flick waits for the new one.)
+  await page.evaluate((id) => { window.leftScreen = screens.get(id).term; }, first);
   await tab(page, first).locator(".tname").click();
   await expect(tab(page, first)).toHaveClass(/active/);
+  await expect.poll(() => page.evaluate((id) => screenSession === id && term !== window.leftScreen, first), { timeout: 30000 }).toBe(true);
   await expect.poll(() => allText(page), { timeout: 30000 }).toContain("PRINTED-600");
   // A flick in the first — and, while it glides, over to the second.
   const f = await finger(page), mid = await middle(page);
