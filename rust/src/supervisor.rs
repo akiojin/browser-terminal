@@ -246,6 +246,9 @@ pub mod terminal;
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
+// BT-005 FR-22. The holder does not watch its login yet.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod login;
 pub mod identity;
 
 // `bt supervisor …` (BT-006 FR-30).
