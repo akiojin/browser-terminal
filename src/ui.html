@@ -268,6 +268,7 @@
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
   .tab .tdot { width: 7px; height: 7px; margin-top: 5px; border-radius: 50%; flex: none; background: var(--ok); }
   .tab.exited .tdot { background: var(--idle); }
+  .tab.held .tdot { background: var(--warn); }
   /* A tab nobody is looking at says what happened in it (BT-003 FR-68):
      there was output; the bell rang. */
   .tab[data-mark="output"] .tdot, .tgroup[data-mark="output"]::after { background: #58a6ff; box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.28); }
@@ -3385,6 +3386,12 @@ function sessionTabTitle(s) {
   if (base) return base + " · " + label;
   return "browser-terminal — " + label;
 }
+// Why no shell was started in it after a restart of the server, "": it is
+// not on hold. What it had may still run (BT-003 FR-86): it is not over.
+function sessionHeld(s) { return s && !s.alive && typeof s.held === "string" ? s.held : ""; }
+function heldNote(why) {
+  return "On hold: " + why + ". What it ran may still be running. Restart the server to check it again, or close the tab to end it. If it cannot be closed, restart the computer first.";
+}
 function sessionTabParts(s) {
   // Parts of the tab label (Issue #108):
   // the name the user gave it, if any, the label the session was made
@@ -3401,7 +3408,7 @@ function sessionTabParts(s) {
     label: (s && s.name) || "",
     user,
     title: user ? "" : sessionTitle(s),
-    state: s && s.alive ? "" : " (exited)",
+    state: s && s.alive ? "" : sessionHeld(s) ? " (on hold)" : " (exited)",
   };
 }
 // The title the program in the session gave its terminal (OSC 0 / 2), as
@@ -3420,7 +3427,7 @@ function sessionTitle(s) {
 function sessionTabTip(s) {
   const title = sessionTitle(s);
   return sessionOptionLabel(s) + (s && typeof s.profile === "string" && s.profile ? " (" + s.profile + ")" : "") + (title ? " — " + title : "")
-    + (s && s.pinned === true ? " — pinned" : "");
+    + (s && s.pinned === true ? " — pinned" : "") + (sessionHeld(s) ? " — " + heldNote(s.held) : "");
 }
 function sessionOptionLabel(s) {
   // The same as one string (the tab's tooltip, the close button's name).
@@ -4731,7 +4738,7 @@ function groupKeyTarget(groups, at, dir) {
 }
 // How many sessions of the group have ended.
 function groupExited(group, sessions) {
-  const ended = new Set((sessions || []).filter((s) => s && !s.alive).map((s) => s.id));
+  const ended = new Set((sessions || []).filter((s) => s && !s.alive && !sessionHeld(s)).map((s) => s.id));
   return group.sessions.filter((id) => ended.has(id)).length;
 }
 // The sessions and the groups as the server holds them (BT-003 FR-77,
@@ -6117,6 +6124,24 @@ async function programCopies(screen, text) {
   } catch (e) { /* (said below) */ }
   progNote(done ? osc52Said(Array.from(text).length) : "A program tried to copy to the clipboard, but the browser did not let this page write to it (the page must be the one in front).", done ? 4000 : 9000);
 }
+// --- experiments (BT-006 FR-35) ----------------------------------------------
+// Which are on is the server's to say: in its hello, and when it changes.
+// What belongs to one is made while it is on, and is not in the page while
+// it is off.
+var experiments = [];
+function experimentOn(id) { return experiments.includes(id); }
+function noteExperiments(on) {
+  experiments = Array.isArray(on) ? on : []; // (a server without experiments says nothing)
+  const sample = document.getElementById("expsample");
+  if (sample && !experimentOn("sample")) sample.remove();
+  else if (!sample && experimentOn("sample")) {
+    const row = document.createElement("div");
+    row.id = "expsample";
+    row.className = "setrow";
+    row.textContent = "Sample experiment";
+    document.getElementById("setkeys").before(row);
+  }
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7108,11 +7133,12 @@ let ws = null;
 let inputSocket = null, lastHello = null;
 let linkOn = null;        // last setStatus state: true on, false off, null busy
 let currentAlive = false; // the attached session's shell is still running
+let currentHeld = false; // none was started in it: it is on hold
 function updateControlStates() {
   // Input-sending controls are meaningless on a dead or disconnected
   // session; disable them instead of letting clicks go nowhere.
   const canInput = linkOn === true && currentAlive;
-  const reason = linkOn === true ? "session ended" : "not connected";
+  const reason = linkOn === true ? (currentHeld ? "session on hold" : "session ended") : "not connected";
   for (const button of document.querySelectorAll('#ctrlc, #ctrld, #paste, [data-action="paste"]')) {
     button.disabled = !canInput;
     button.dataset.reason = canInput ? "" : reason;
@@ -7123,7 +7149,8 @@ function setStatus(text, on) {
   connection.textContent = text || "";
   linkOn = on;
   const exited = on === true && /\(exited\)/.test(text || "");
-  currentAlive = on === true && !exited;
+  currentHeld = on === true && /\(on hold\)/.test(text || "");
+  currentAlive = on === true && !exited && !currentHeld;
   updateControlStates();
 }
 // --- the loading display: its state and its paint (Issue #119) --------------
@@ -7645,7 +7672,9 @@ function connect() {
           // server that does not say has nothing older to give.
           helloHistory = historyPositions(msg);
           noteHistoryHello(msg);
-          setStatus("connected — " + msg.name + (msg.alive ? "" : " (exited)"), true);
+          noteExperiments(msg.experiments);
+          setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
+          if (sessionHeld(msg)) tabNote(heldNote(msg.held));
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
           // (a session that has printed nothing yet), or a server that
@@ -7702,6 +7731,8 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "profiles_changed") {
           loadProfiles();
+        } else if (msg.type === "experiments") {
+          noteExperiments(msg.experiments);
         } else if (msg.type === "input-rejected" && msg.code === "assignment_mismatch") {
           tabNote("Input refused. Check the target profiles before typing again.");
           castIds.clear();
@@ -7713,6 +7744,9 @@ function connect() {
           refreshSessions();
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
+        } else if (msg.type === "not_saved") {
+          // The new tab works, and the store does not have it yet (BT-003 FR-91).
+          tabNote("This new tab could not be saved yet. It works, and the server goes on trying. Until then it may not come back after a crash.");
         } else if (msg.type === "history_lost") {
           noteHistoryLost(msg);
         } else if (msg.type === "update-notice") {
@@ -8981,7 +9015,7 @@ function renderTabs() {
     if (groupList.some((g) => g.id === groupRename.id)) { paintTabMarks(); return; }
     groupRename = null;
   }
-  const signature = JSON.stringify([profileView, sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, viewOf(s), profileState(s), s.lock?.revision, ownsLock(s), sessionOptionLabel(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
+  const signature = JSON.stringify([profileView, sessionId, pastSupported, groupNaming, groupsOff, sessionList.map((s) => [s.id, s.subtitle, viewOf(s), profileState(s), s.lock?.revision, ownsLock(s), sessionOptionLabel(s), sessionHeld(s), closingTabs.has(s.id), s.pinned === true, s.color || ""]),
     groupList.map((g) => [g.id, g.name, g.color, g.collapsed, g.sessions])]);
   if (signature === tabsSignature) { paintTabMarks(); return; }
   tabsSignature = signature;
@@ -9018,7 +9052,8 @@ function renderTabs() {
     const tab = document.createElement("div");
     const closing = closingTabs.has(s.id);
     const moving = tabDrag && tabDrag.active && (tabDrag.group ? !!group && group.id === tabDrag.group : tabDrag.id === s.id);
-    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : " exited") + (closing ? " closing" : "")
+    const held = sessionHeld(s);
+    tab.className = "tab" + (active ? " active" : "") + (s.alive ? "" : held ? " held" : " exited") + (closing ? " closing" : "")
       + (moving ? " moving" : "") + (group && !plain ? " grouped" : "");
     if (group) {
       tab.dataset.group = group.id;
@@ -9039,7 +9074,7 @@ function renderTabs() {
     tab.setAttribute("aria-controls", "termwrap");
     tab.tabIndex = s.id === stopId ? 0 : -1;
     tab.dataset.id = s.id;
-    tab.dataset.state = s.alive ? "live" : "exited";
+    tab.dataset.state = s.alive ? "live" : held ? "held" : "exited";
     tab.title = label;
     const dotEl = document.createElement("span");
     dotEl.className = "tdot";
@@ -10331,6 +10366,7 @@ async function refreshSessions() {
     if (cur) {
       if (cur.alive) setCwd(cur.cwd || "");
       currentAlive = !!cur.alive;
+      currentHeld = !!sessionHeld(cur);
       // Keep the tab title in step with renames made elsewhere and
       // with cwd drift the poll observes.
       currentLabel = cur.name || currentLabel;

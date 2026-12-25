@@ -30,8 +30,9 @@ use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
+use crate::supervisor::replay::{Loss, Point};
 use crate::restore::{
-    cap_persist_scrollback, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
+    cap_persist_scrollback, no_shell_suffix, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
 };
 use crate::scrollback::History;
@@ -42,7 +43,7 @@ use crate::tabs::{self, Group, Layout};
 use crate::transcript::{strip_ansi, Transcript, TranscriptView};
 use serde::Serialize;
 use crate::session_lock::{Action, Close, Denied, Lock, Outcome};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use crate::profiles::{Catalog, runtime::{self, Binding, Choice, Launch}};
 use serde_json::Value as Json;
@@ -50,6 +51,8 @@ pub mod group_close;
 mod profile_actions;
 mod restart;
 mod recovery;
+mod created;
+mod kept;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -105,8 +108,11 @@ pub struct StoreTarget {
     pub disk: DiskQueue,
     /// The snapshot waiting to be written, if any. A newer snapshot takes
     /// one the disk thread has not got to yet into itself, so a slow disk
-    /// holds back at most one — they do not pile up.
-    pending: Arc<Mutex<Option<Snapshot>>>,
+    /// holds back at most one — they do not pile up. With the number of
+    /// the write that is queued for it: another one leaves it alone.
+    pending: Arc<Mutex<Option<(u64, Snapshot)>>>,
+    /// The number the next write is queued under.
+    next_write: Arc<AtomicU64>,
     /// What is on disk: the disk thread's.
     writer: Arc<Mutex<split::Writer>>,
     /// Counted up when what a save brought did not fit what is on disk:
@@ -115,6 +121,21 @@ pub struct StoreTarget {
     /// Whether histories are kept whole, as the last save found the
     /// disk ([`split::Valve`]).
     valve: Arc<split::Valve>,
+    /// PTYs to let go with the next save that is written: the disk
+    /// thread's.
+    over: Arc<Mutex<Vec<split::Link>>>,
+    /// What could not be written of the tabs whose PTY a holder keeps.
+    unwritten: Arc<Mutex<split::Unwritten>>,
+    /// How many bytes had to be given up, by the tabs' ids: to be said.
+    lost: Arc<Mutex<Vec<(String, u64)>>>,
+}
+
+/// What a save has on disk.
+struct Wrote {
+    all: bool,
+    index: bool,
+    /// Whose history is not there.
+    left_out: HashSet<String>,
 }
 
 impl StoreTarget {
@@ -128,7 +149,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), writer, resync, valve }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -147,10 +168,40 @@ impl StoreTarget {
         });
     }
 
-    fn write(writer: &Mutex<split::Writer>, snapshot: &Snapshot) -> std::io::Result<()> {
+    fn write(&self, snapshot: &mut Snapshot) -> Wrote {
+        let mut over = self.over.lock().unwrap();
+        over.append(&mut snapshot.over);
+        // (An older snapshot: a place of theirs has nobody any more.)
+        snapshot.kept.retain(|kept| !kept.link.0.released());
+        let (links, mut places): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.kept).into_iter().map(|k| (k.link.0, k.place)).unzip();
+        let retained = links.iter().chain(over.iter().map(|over| &over.0)).map(|link| link.id().to_owned()).collect();
+        let mut unwritten = self.unwritten.lock().unwrap();
         let from = Instant::now();
-        let (saved, write_ms) = stages::timed(|| writer.lock().unwrap().save(snapshot));
-        let saved = saved?;
+        let ((saved, settled, index, left_out), write_ms) = stages::timed(|| {
+            let mut writer = self.writer.lock().unwrap();
+            unwritten.join(&mut writer, snapshot, &mut places);
+            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places) };
+            let left_out = writer.left_out(snapshot, &retained);
+            (saved, settled, writer.indexed(), left_out)
+        });
+        self.lost.lock().unwrap().extend(unwritten.keep(snapshot, &left_out, &retained, &settled));
+        // One goes when the last of its own tab is on disk. (Those that stay
+        // are tried again with the next save.)
+        over.retain(|over| {
+            let stays = !index || left_out.contains(over.0.id());
+            if !stays {
+                over.0.release();
+            }
+            stays
+        });
+        drop((over, unwritten));
+        let saved = match saved {
+            Ok(saved) => saved,
+            Err(e) => {
+                crate::log_warn!("session persistence: save failed: {e}");
+                return Wrote { all: false, index, left_out };
+            }
+        };
         crate::log_debug!(
             "store: saved {} open and {} past sessions in {} ms ({} bytes added, {} rewritten)",
             snapshot.open.len(),
@@ -175,53 +226,95 @@ impl StoreTarget {
                 ],
             );
         }
-        Ok(())
+        Wrote { all: true, index, left_out }
+    }
+
+    /// The save of tabs whose PTYs a holder keeps: their places go with it,
+    /// and only what is on disk with its place is given up by the holder
+    /// (BT-003 FR-87).
+    /// Answers too which tabs have their receipt.
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained]) -> (std::io::Result<split::Saved>, HashSet<String>) {
+        // (One data directory has one place for them.)
+        let records = links.first().map(|link| link.records()).unwrap_or_default();
+        if let Err(e) = (!links.is_empty()).then(|| split::recovery::create_records(&records)).transpose() {
+            // The histories do not wait for it. Without a record the holders
+            // are told nothing, and go on keeping what they have.
+            crate::log_warn!("session persistence: no place for the recovery records: {e}");
+            return (writer.save(snapshot), Default::default());
+        }
+        let kept = writer.save_retained(snapshot, path, &records, places);
+        let mut settled = HashSet::new();
+        for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
+            match done {
+                Ok(receipt) => {
+                    // (Nothing came yet: there is nothing to give up.)
+                    if (receipt.raw, receipt.out) != (0, 0) {
+                        link.saved(receipt.raw, receipt.out);
+                    }
+                    settled.insert(place.seat.id.clone());
+                }
+                Err(e) => crate::log_warn!("session persistence: the place of {} was not saved: {e}", place.seat.id),
+            }
+        }
+        (kept.saved, settled)
     }
 
     /// Hand a snapshot to the disk thread. One that is still waiting is
     /// older: what it brought goes into this one.
     fn save(&self, mut snapshot: Snapshot) {
-        {
+        let number = {
             let mut pending = self.pending.lock().unwrap();
-            if let Some(earlier) = pending.take() {
+            if let Some((number, earlier)) = pending.take() {
                 if snapshot.take_over(&earlier) > 0 {
                     self.resync.fetch_add(1, Ordering::AcqRel);
                 }
-                *pending = Some(snapshot);
+                *pending = Some((number, snapshot));
                 return; // a write is already queued: it will take this one
             }
-            *pending = Some(snapshot);
-        }
-        let (pending, writer) = (self.pending.clone(), self.writer.clone());
+            let number = self.next_write.fetch_add(1, Ordering::AcqRel);
+            *pending = Some((number, snapshot));
+            number
+        };
+        let target = self.clone();
         self.disk.run(move || {
-            let Some(snapshot) = pending.lock().unwrap().take() else { return };
-            if let Err(e) = Self::write(&writer, &snapshot) {
-                crate::log_warn!("session persistence: save failed: {e}");
-            }
+            // Its own only: what is waiting now may have been handed over
+            // after a snapshot that is queued behind this write
+            // ([`StoreTarget::save_and_report`]) and be newer than it.
+            let Some((_, mut snapshot)) = target.pending.lock().unwrap().take_if(|(waiting, _)| *waiting == number) else { return };
+            target.write(&mut snapshot);
         });
     }
 
+    /// PTYs of which nothing more is to be saved go behind the saves that are
+    /// queued: one of those can still name them.
+    fn release(&self, over: Vec<split::Link>) {
+        if !over.is_empty() {
+            self.disk.run(move || over.iter().for_each(|link| link.0.release()));
+        }
+    }
+
     /// The final save of a handover (BT-004 FR-11, FR-12): this snapshot,
-    /// written by itself, and `done` is told whether it is on disk.
-    fn save_and_report(&self, mut snapshot: Snapshot, done: impl FnOnce(bool) + Send + 'static) {
+    /// written by itself, and `done` is told whether it is on disk. `tab`:
+    /// whether that tab is, whatever became of the others.
+    fn save_and_report(&self, mut snapshot: Snapshot, tab: Option<String>, done: impl FnOnce(bool) + Send + 'static) {
         // A snapshot still waiting is older than this one: the write
         // queued for it finds nothing and this one is written after it,
         // with what that one brought.
-        if let Some(earlier) = self.pending.lock().unwrap().take() {
+        if let Some((_, earlier)) = self.pending.lock().unwrap().take() {
             if snapshot.take_over(&earlier) > 0 {
                 self.resync.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let (writer, resync) = (self.writer.clone(), self.resync.clone());
-        let before = resync.load(Ordering::Acquire);
+        let target = self.clone();
+        let before = self.resync.load(Ordering::Acquire);
         self.disk.run(move || {
-            let saved = Self::write(&writer, &snapshot);
-            if let Err(e) = &saved {
-                crate::log_warn!("session persistence: the final save failed: {e}");
-            }
+            let wrote = target.write(&mut snapshot);
             // (A history that did not fit what is on disk was not
             // written: that is not a save of what was confirmed.)
-            done(saved.is_ok() && resync.load(Ordering::Acquire) == before);
+            done(match tab {
+                Some(tab) => wrote.index && !wrote.left_out.contains(&tab),
+                None => wrote.all && target.resync.load(Ordering::Acquire) == before,
+            });
         });
     }
 }
@@ -302,6 +395,14 @@ pub struct SessionInfo {
     pub lock: Option<crate::session_lock::Info>,
     pub created_at: String,
     pub alive: bool,
+    /// The tab is not over, though no shell is there: why it waits
+    /// (BT-003 FR-86).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// Only in the answer to who opened the tab: `false`, it is not in the
+    /// store yet (BT-003 FR-91).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved: Option<bool>,
     pub cwd: String,
     /// There was output since the tab was last looked at, while nobody
     /// was looking (BT-003 FR-68).
@@ -416,6 +517,9 @@ struct Hello<'a> {
     user_name: Option<&'a str>,
     machine: &'a str,
     alive: bool,
+    /// As in the list of the sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    held: Option<&'a str>,
     restored: bool,
     cwd: &'a str,
     /// The size of the replay that follows this hello, in bytes; 0 when
@@ -438,6 +542,18 @@ struct Hello<'a> {
     /// says so.
     cast: bool,
     assignment: &'a Json,
+    /// The experiments that are on (BT-006 FR-35). None: the field is not
+    /// there, and the hello is what it was before there were any.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    experiments: &'a [&'static str],
+}
+
+/// To every page, when what is on of the experiments has changed.
+#[derive(Serialize)]
+struct ExperimentsMsg<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    experiments: &'a [&'static str],
 }
 
 /// To every page, when histories stop being kept whole and when they
@@ -625,8 +741,16 @@ pub enum Command {
     Older { session: String, before: u64, reply: oneshot::Sender<Option<OlderView>> },
     Whole { session: String, reply: oneshot::Sender<Option<WholeView>> },
     RestartSaved { generation: uuid::Uuid, saved: bool },
+    /// The PTY before is gone, or was not in time.
+    RestartFree { generation: uuid::Uuid, gone: bool },
+    RestartOverdue { generation: uuid::Uuid },
     PtyOutput { id: String, generation: uuid::Uuid, data: Waiting },
+    /// Output that a holder keeps until it was saved, where it ends, and
+    /// what was lost in front of it.
+    KeptOutput { id: String, generation: uuid::Uuid, data: Waiting, end: Box<Point>, loss: Option<Loss> },
     PtyExited { id: String, generation: uuid::Uuid },
+    Opened { id: String, saved: bool },
+    PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
     /// A request to apply an update: the ticket for the sessions as they
@@ -638,6 +762,8 @@ pub enum Command {
     /// A message for every attached page (the notice of an update that
     /// is about to be applied, BT-004 FR-23). Changes nothing.
     TellPages { text: String },
+    /// These experiments are on from now on (BT-006 FR-35).
+    Experiments { on: Vec<&'static str> },
     /// The disk thread's report on the final save.
     FinalSaved { saved: bool },
     /// The handover did not happen: take up service again.
@@ -674,6 +800,14 @@ struct Session {
     created_at: String,
     alive: bool,
     pty: Option<PtyWorker>,
+    /// Its PTY is kept by a holder.
+    kept: Option<KeptSeat>,
+    /// Why the tab waits: an earlier host's PTY may still be there, and it
+    /// is not certain that it can be gone on with (BT-003 FR-86).
+    held: Option<String>,
+    /// So many bytes of its output were lost while no page showed it: the next
+    /// one is told.
+    lost_unsaid: u64,
     cwd: String,
     osc7: Osc7Tracker,
     /// The title the program gave its terminal (BT-003 FR-72), read out
@@ -733,7 +867,9 @@ struct Session {
     last_active: Option<chrono::DateTime<chrono::Local>>,
     /// The product ended this session's shell ([`Core::quiesce`]), not the
     /// shell itself and not the user. The tab stays open and is restored
-    /// with a fresh shell (BT-003 FR-33).
+    /// with a fresh shell (BT-003 FR-33). Also set while a tab has no
+    /// shell because none could be started for it: the next start tries
+    /// again (FR-92).
     stopped_by_product: bool,
     /// The shell has reported its working directory at least once (OSC 7).
     /// One that never does is restored where it started (BT-004 FR-15).
@@ -756,6 +892,16 @@ struct Session {
     /// as text at the sizes it was drawn for (BT-003 FR-55). The store
     /// gets them as marks.
     sizes: Vec<(u64, (u16, u16))>,
+}
+
+/// What a tab knows of the holder that keeps its PTY.
+struct KeptSeat {
+    link: split::Link,
+    /// Where the output of this PTY begins in the tab's stream, and the end
+    /// of what the tab has of it. `None`: that is not known.
+    place: Option<(u64, Point)>,
+    /// There may be no recovery record yet: nothing of it was saved.
+    started: bool,
 }
 
 /// How many changes of a session's size are remembered in memory.
@@ -781,6 +927,42 @@ impl Session {
         }
         self.sizes.push((at, (cols, rows)));
         self.scrollback.mark_size(cols, rows);
+    }
+
+    /// Its shell was started. (What the tab holds up to now is not this
+    /// one's: it begins with the first output.)
+    fn started(&mut self, worker: PtyWorker) {
+        self.kept = worker.retained().map(|link| KeptSeat::started(link.clone()));
+        self.pty = Some(worker);
+        self.keep_lock();
+    }
+
+    /// The end of its output in the save that is being made, if a holder
+    /// keeps it.
+    fn kept_save(&self) -> Option<split::KeptSave> {
+        let kept = self.kept.as_ref()?;
+        let (_, point) = kept.place.as_ref()?;
+        let start = kept.starts_at((self.scrollback.base() + self.scrollback.len()) as u64);
+        let who = kept.link.0.identity();
+        Some(split::KeptSave {
+            link: kept.link.clone(),
+            place: split::recovery::Retained {
+                seat: split::recovery::Seat {
+                    area: who.area,
+                    boot: who.boot,
+                    holder: who.holder,
+                    id: self.id.clone(),
+                    birth: who.birth.into_bytes(),
+                    assignment: self.binding.assignment.clone(),
+                    launch_revision: self.binding.launch_revision.clone(),
+                    lock_revision: self.lock.as_ref().map(|lock| lock.info.revision.clone()),
+                    history_start: start,
+                },
+                point: point.clone(),
+                started: kept.started,
+                lost_to: None,
+            },
+        })
     }
 
     fn input_activity(&mut self) {
@@ -831,7 +1013,7 @@ impl Session {
             cwd: self.cwd.clone(),
             created_at: self.created_at.clone(),
             // A shell the product ended is restored like a live one.
-            alive: self.alive || self.stopped_by_product || self.binding.profile_pending,
+            alive: self.alive || self.stopped_by_product || self.binding.profile_pending || self.held.is_some(),
             binding: if self.restarting {
                 Some(restart::interrupted(self.binding.clone(), "restart_interrupted"))
             } else {
@@ -860,6 +1042,8 @@ impl Session {
             lock: self.lock.as_ref().map(|l| l.info.clone()),
             created_at: self.created_at.clone(),
             alive: self.alive,
+            held: self.held.clone(),
+            saved: None,
             cwd: self.cwd.clone(),
             unseen: self.unseen,
             bell: self.bell,
@@ -985,6 +1169,8 @@ struct NewSession {
     group: Option<String>,
     created_at: Option<String>,
     restored: Option<Restored>,
+    /// Its PTY was left by an earlier host.
+    kept: Option<kept::KeptNow>,
 }
 
 /// Local time, RFC 3339 with milliseconds (the Node server's `nowRfc3339`).
@@ -1047,6 +1233,17 @@ pub struct Core {
     /// saved: a save before the restore would replace the stored sessions
     /// with whatever exists so far (BT-003 FR-20).
     restore_executed: bool,
+    /// PTYs that a holder keeps, of tabs that are gone: the next save takes
+    /// them along.
+    over: Vec<split::Link>,
+    /// A tab is being made: whether a save was asked for meanwhile.
+    opening: Option<bool>,
+    /// New tabs whose first save is under way.
+    waiting: Vec<created::Waiting>,
+    /// Those that are open and not in the store.
+    unsaved: Vec<String>,
+    /// The one of them whose save was asked for again, until the answer.
+    asked_again: Option<String>,
     /// When the delayed save is due, while one is pending.
     persist_due: Option<Instant>,
     /// The store was unusable and could not be preserved: nothing is
@@ -1065,6 +1262,8 @@ pub struct Core {
     /// Histories are not kept whole (the disk is short of space), as the
     /// pages were told last.
     history_stopped: bool,
+    /// The experiments that are on, as the pages were told last.
+    experiments: Vec<&'static str>,
     /// The session guard (BT-004): the ticket's generation, and whether a
     /// handover is under way.
     guard: Guard,
@@ -1101,6 +1300,11 @@ impl Core {
             next_client: 0,
             id_source: Box::new(random_session_id),
             restore_executed: false,
+            over: Vec::new(),
+            opening: None,
+            waiting: Vec::new(),
+            unsaved: Vec::new(),
+            asked_again: None,
             persist_due: None,
             saves_blocked: false,
             #[cfg(test)]
@@ -1109,6 +1313,7 @@ impl Core {
             save_count: 0,
             resync_seen: 0,
             history_stopped: false,
+            experiments: Vec::new(),
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
@@ -1144,6 +1349,16 @@ impl Core {
         for session in &mut self.sessions {
             session.broadcast(msg);
         }
+    }
+
+    /// The pages that are here are told, if anything has changed; one that
+    /// comes later reads it in its hello.
+    fn set_experiments(&mut self, on: Vec<&'static str>) {
+        if on == self.experiments {
+            return;
+        }
+        self.broadcast_all(&Outbound::Text(json(&ExperimentsMsg { kind: "experiments", experiments: &on })));
+        self.experiments = on;
     }
 
     /// Going on with a ticket (BT-004 FR-9, FR-10). The comparison and the
@@ -1195,7 +1410,7 @@ impl Core {
         let snapshot = self.snapshot();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
-            target.save_and_report(snapshot, move |saved| {
+            target.save_and_report(snapshot, None, move |saved| {
                 let _ = events.send(Command::FinalSaved { saved });
             });
         }
@@ -1205,6 +1420,11 @@ impl Core {
         match self.guard.final_save(saved) {
             Some(FinalSave::Saved) => {
                 self.audit("server", "server", "update: final save complete, waiting for shells to exit");
+                // What ended meanwhile is not in it, and no save follows.
+                let over = std::mem::take(&mut self.over);
+                if let Some(target) = &self.cfg.store {
+                    target.release(over);
+                }
                 // Saved: now the shells end (FR-13). The tabs stay tabs.
                 self.quiesce();
                 self.handover_shells_ended();
@@ -1260,15 +1480,19 @@ impl Core {
                 self.audit(&id,"server",&format!("profile: start pending ({reason})"));
                 continue;
             }
-            let generation = uuid::Uuid::new_v4();
-            let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref()));
+            let mut generation = uuid::Uuid::new_v4();
+            let worker = self.spawn_shell(&id, generation, &cwd, launch.as_ref()).or_else(|_| {
+                generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
+                self.spawn_shell(&id, generation, &self.cfg.home, launch.as_ref())
+            });
             let cap = self.cfg.scrollback_cap;
+            let kept = self.cfg.store.is_some();
             let session = &mut self.sessions[index];
             match worker {
                 Ok(worker) => {
                     session.generation = generation;
                     session.apply_launch(launch.as_ref());
-                    session.pty = Some(worker);
+                    session.started(worker);
                     session.alive = true;
                     // What follows is a new shell's output: say so, in the
                     // history and to the pages that are attached.
@@ -1295,6 +1519,17 @@ impl Core {
                     if session.binding.managed_id().is_some() {
                         session.binding.profile_pending = true;
                         session.binding.profile_pending_reason = Some("spawn_failed".into());
+                    } else {
+                        // Still a tab to start a shell for, and it says so
+                        // (BT-003 FR-92).
+                        session.stopped_by_product = true;
+                        let note = no_shell_suffix(&session.scrollback, restore_suffix, &e.to_string(), kept);
+                        if !note.is_empty() {
+                            session.scrollback.append_marker(&note);
+                            session.transcript.feed(&note, cap.saturating_mul(4));
+                            session.restored_replay = true;
+                            session.broadcast(&Outbound::Binary(note));
+                        }
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
                     crate::log_warn!("{line}");
@@ -1339,21 +1574,30 @@ impl Core {
     /// here, in order with every other state change; writing it is the
     /// disk thread's work.
     fn persist_now(&mut self) {
+        match &mut self.opening {
+            Some(asked) => *asked = true,
+            None => drop(self.persist(None)),
+        }
+    }
+
+    /// [`Core::persist_now`]; `tell`: a tab, and who hears whether it is on
+    /// disk after this. `false`: nothing is saved now.
+    fn persist(&mut self, tell: Option<(String, created::Saved)>) -> bool {
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if crate::supervisor::save_probe::defer() {
-            return;
+            return false;
         }
         if !self.restore_executed || self.saves_blocked || !self.guard.accepts_work() {
             // (During a handover the final save is the last one: what it
             // holds is what was confirmed, and what the next version
             // reads — BT-004 FR-11.)
-            return;
+            return false;
         }
         // Retention is evaluated when the store is saved (BT-003 FR-27).
         self.expire_past(chrono::Utc::now());
         self.prune_deleted_profiles();
         if self.cfg.store.is_none() {
-            return;
+            return false;
         }
         #[cfg(test)]
         { self.save_count += 1; }
@@ -1362,7 +1606,7 @@ impl Core {
         // server's `sessionRecords` asks the same way).
         self.refresh_cwds();
         let (snapshot, copy_ms) = stages::timed(|| self.snapshot());
-        let Some(target) = &self.cfg.store else { return };
+        let Some(target) = &self.cfg.store else { return false };
         if let Some(copy_ms) = copy_ms {
             // (In the coordinator's thread: nothing else moves meanwhile.)
             stages::line(
@@ -1375,7 +1619,11 @@ impl Core {
                 ],
             );
         }
-        target.save(snapshot);
+        match tell {
+            Some((tab, done)) => target.save_and_report(snapshot, Some(tab), done),
+            None => target.save(snapshot),
+        }
+        true
     }
 
     /// What a save writes: every open tab with what the store does not
@@ -1391,8 +1639,15 @@ impl Core {
             }
         }
         let open: Vec<OpenSave> = self.sessions.iter_mut().map(Session::save).collect();
+        let kept = self.sessions.iter().filter_map(Session::kept_save).collect();
+        let over = std::mem::take(&mut self.over);
         // (Output that waited for a save longer than memory can hold.)
-        let lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
+        let mut lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
+        if let Some(target) = &self.cfg.store {
+            for (id, bytes) in target.lost.lock().unwrap().drain(..) {
+                lost.extend(self.sessions.iter().find(|s| s.id == id).map(|s| (s.name.clone(), bytes)));
+            }
+        }
         for (name, lost) in lost {
             self.audit(&name, "server", &format!("history: {lost} bytes of output are not in the store (no save could be written while they came)"));
             // (The pages of that tab are told too: nothing goes unsaid.)
@@ -1401,7 +1656,8 @@ impl Core {
             }
         }
         self.tidy_groups();
-        Snapshot { groups: self.groups.clone(), open, past: self.past.clone() }
+        let held = self.sessions.iter().filter(|s| s.held.is_some()).map(|s| s.id.clone()).collect();
+        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, held, over }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -1411,9 +1667,10 @@ impl Core {
             && !self.saves_blocked
             && self.guard.accepts_work()
             && self.cfg.store.is_some()
-            && self.persist_due.is_none()
         {
-            self.persist_due = Some(Instant::now() + PERSIST_DELAY);
+            // (A later one can be due: `created::AGAIN`.)
+            let soon = Instant::now() + PERSIST_DELAY;
+            self.persist_due = Some(self.persist_due.map_or(soon, |due| due.min(soon)));
         }
     }
 
@@ -1425,7 +1682,7 @@ impl Core {
     /// The delayed save is due.
     pub fn persist_timer_fired(&mut self) {
         self.persist_due = None;
-        self.persist_now();
+        self.save_again();
     }
 
     fn session_mut(&mut self, id: &str) -> Option<&mut Session> {
@@ -1508,33 +1765,46 @@ impl Core {
             cols: INITIAL_COLS,
             rows: INITIAL_ROWS,
         };
+        let sink = self.pty_sink(id, generation);
+        Ok(PtyWorker::start(self.backend.spawn_seat(id, generation, &spec, sink)?))
+    }
+
+    /// Where the PTY of a tab says what happens.
+    fn pty_sink(&self, id: &str, generation: uuid::Uuid) -> crate::pty::EventSink {
         let events = self.events.clone();
         let id = id.to_string();
         let waiting = OutputWaiting::default();
-        let sink = Box::new(move |event: PtyEvent| {
+        Box::new(move |event: PtyEvent| {
             let cmd = match event {
                 PtyEvent::Output(data) => {
                     // (On the shell's reader thread: the shell waits with it.)
                     waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
                     Command::PtyOutput { id: id.clone(), generation, data: waiting.hold(data) }
                 }
+                PtyEvent::Kept(chunk) => {
+                    // (On a thread of this process: the holder waits with it.)
+                    waiting.pause_for_room(OUTPUT_WAITING_BYTES, OUTPUT_WAITING_PAUSE);
+                    let chunk = *chunk;
+                    Command::KeptOutput { id: id.clone(), generation, data: waiting.hold(chunk.bytes), end: Box::new(chunk.after), loss: chunk.loss }
+                }
                 PtyEvent::Exited => Command::PtyExited { id: id.clone(), generation },
+                PtyEvent::NotStarted(why) => Command::PtyNotStarted { id: id.clone(), generation, why },
             };
             let _ = events.send(cmd);
-        });
-        Ok(PtyWorker::start(self.backend.spawn(&spec, sink)?))
+        })
     }
 
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
-    fn create_session(&mut self, new: NewSession) -> Result<usize, String> {
+    fn create_session(&mut self, mut new: NewSession) -> Result<usize, String> {
         if !self.guard.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
         if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
-        let should_start = !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
+        let should_start = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -1606,8 +1876,9 @@ impl Core {
             .unwrap_or_else(|| home.clone());
         let shell = launch.as_ref();
 
-        let generation = uuid::Uuid::new_v4();
+        let mut generation = uuid::Uuid::new_v4();
         let mut pty = None;
+        let mut no_shell = None;
         let mut cwd = start_cwd.clone();
         if !missing && should_start {
             let spawned = if new.restored.is_some() {
@@ -1621,13 +1892,19 @@ impl Core {
                     // A restored session whose cwd vanished gets one retry
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
+                    let mut why = e.to_string();
                     if start_cwd != home {
-                        if let Ok(worker) = self.spawn_shell(&id, generation, &home, shell) {
-                            pty = Some(worker);
-                            cwd = home;
+                        generation = uuid::Uuid::new_v4();
+                        match self.spawn_shell(&id, generation, &home, shell) {
+                            Ok(worker) => {
+                                pty = Some(worker);
+                                cwd = home;
+                            }
+                            Err(e) => why = e.to_string(),
                         }
                     }
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
+                    no_shell = pty.is_none().then_some(why);
                 }
             }
         }
@@ -1643,6 +1920,11 @@ impl Core {
             binding.profile_pending_reason = Some(reason.into());
             self.audit(&id,"server",&format!("profile: start pending ({reason})"));
         }
+        // (One that waits for its profile is resumed, and shown, as such.)
+        let no_shell = no_shell.filter(|_| !binding.profile_pending);
+        if let Some(why) = &no_shell {
+            self.audit(&id, "server", &format!("could not start a shell: {why}"));
+        }
         let mut session = Session {
             binding,
             generation,
@@ -1656,7 +1938,10 @@ impl Core {
             lock: new.lock,
             created_at: new.created_at.unwrap_or_else(now_rfc3339),
             alive: pty.is_some(),
-            pty,
+            pty: None,
+            kept: None,
+            held: None,
+            lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
             osc7: Osc7Tracker::default(),
             title: String::new(),
@@ -1671,7 +1956,8 @@ impl Core {
             pinned: false,
             color: None,
             group: String::new(),
-            untouched: new.restored.is_none(),
+            // (One that was found with its terminal: that is not known.)
+            untouched: new.restored.is_none() && kept.is_none(),
             bells: BellTracker::default(),
             commands: Commands::default(),
             shown: false,
@@ -1684,7 +1970,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: false,
+            stopped_by_product: no_shell.is_some(),
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -1693,18 +1979,26 @@ impl Core {
             sizes: Vec::new(),
         };
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
-        if session.pty.is_some() {
+        if let Some(worker) = pty {
+            session.started(worker);
             // (The shell that was just started draws for this size.)
             session.sized(INITIAL_COLS, INITIAL_ROWS);
         }
-        let fresh = new.restored.is_none();
-        if let Some(restored) = new.restored.filter(|r| r.mark_empty || !r.scrollback.is_empty()) {
+        let fresh = new.restored.is_none() && kept.is_none();
+        if let Some(now) = kept {
+            self.go_on(&mut session, now, new.restored.take());
+        }
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty()) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             session.adopt = restored.adopt.map(Arc::new);
             let mut sb = restored.scrollback;
             let stored = sb.len();
-            let suffix = if session.binding.profile_pending { Vec::new() } else { (restored.marker)(&sb) };
+            let suffix = match &no_shell {
+                _ if session.binding.profile_pending => Vec::new(),
+                Some(why) => no_shell_suffix(&sb, restored.marker, why, self.cfg.store.is_some()),
+                None => (restored.marker)(&sb),
+            };
             sb.reserve_exact(suffix.len());
             sb.extend_from_slice(&suffix);
             // (The marker is its end: nothing of it has to be read to
@@ -1935,7 +2229,9 @@ impl Core {
         })
     }
 
-    fn attach(&mut self, target: AttachTarget, client: ClientTx) -> Option<Attached> {
+    /// The tab that a page asks for, or a new one: its place. `None`: the page
+    /// was told why not.
+    fn for_page(&mut self, target: AttachTarget, client: &ClientTx) -> Option<usize> {
         let error = |code: &str, message: &str| {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
@@ -1946,7 +2242,7 @@ impl Core {
             error("updating", UPDATING_REFUSAL);
             return None;
         }
-        let index = match target {
+        Some(match target {
             AttachTarget::New { name, profile, cwd_of, group } => match self.create_session(NewSession { name, profile, cwd_of, group, ..Default::default() }) {
                 Ok(index) => index,
                 Err(message) => {
@@ -1963,7 +2259,11 @@ impl Core {
                     return None;
                 }
             },
-        };
+        })
+    }
+
+    fn attach(&mut self, target: AttachTarget, client: ClientTx) -> Option<Attached> {
+        let index = self.for_page(target, &client)?;
         self.next_client += 1;
         let client_id = self.next_client;
         let machine = self.cfg.machine.clone();
@@ -1987,6 +2287,7 @@ impl Core {
             user_name: session.user_name.as_deref(),
             machine: &machine,
             alive: session.alive,
+            held: session.held.as_deref(),
             restored: session.restored_replay,
             cwd: &session.cwd,
             // (What is sent, not what is kept: the page counts it.)
@@ -1996,6 +2297,7 @@ impl Core {
             history_stopped,
             cast: true,
             assignment: &session.binding.assignment,
+            experiments: &self.experiments,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2012,6 +2314,10 @@ impl Core {
                 session.restored_pending_seal = false;
                 let _ = client.send_on_attach(Outbound::Text(r#"{"type":"replay_end","restored":true}"#.to_string()));
             }
+        }
+        let lost = std::mem::take(&mut session.lost_unsaid);
+        if lost > 0 {
+            let _ = client.send_on_attach(Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
         }
         // The tab is shown: its marks go (BT-003 FR-68), and the pages
         // that list it are told. (This page lists the tabs as it attaches.)
@@ -2045,7 +2351,7 @@ impl Core {
         }
     }
 
-    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>) {
+    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>, kept: Option<(Point, Option<Loss>)>) {
         // Ignore console teardown (including OSC 7) once we have committed to stopping.
         if self.restart.as_ref().is_some_and(|r| r.stopping(generation)) { return; }
         let cap = self.cfg.scrollback_cap;
@@ -2060,7 +2366,28 @@ impl Core {
         }
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
-        let data = session.images.lift(&data);
+        // (A holder has done so already.)
+        let mut lost = 0;
+        let data = match kept {
+            None => session.images.lift(&data),
+            Some((end, loss)) => {
+                let from = (session.scrollback.base() + session.scrollback.len()) as u64;
+                if let Some(kept) = &mut session.kept {
+                    kept.place = Some((kept.starts_at(from), end));
+                }
+                lost = loss.map_or(0, |loss| loss.resume - loss.from);
+                data
+            }
+        };
+        if lost > 0 {
+            if session.clients.is_empty() {
+                session.lost_unsaid += lost;
+            }
+            session.broadcast(&Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
+            let name = session.name.clone();
+            self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
+        }
+        let Some(session) = self.session_mut(id) else { return };
         if data.is_empty() {
             return; // (all of it is an image that has not ended yet)
         }
@@ -2117,6 +2444,7 @@ impl Core {
             return;
         }
         session.alive = false;
+        let kept = session.kept.take();
         // The stream has ended: release the worker (and its thread) now
         // instead of holding it until the session is deleted.
         session.pty = None;
@@ -2124,23 +2452,66 @@ impl Core {
         // ended by it: its tab stays a tab, whoever was first.
         if session.stopped_by_product || !self.guard.accepts_work() {
             session.stopped_by_product = true;
+            self.release(kept);
             // Still an open tab; saved as one that gets a shell again.
             self.persist_now();
             self.handover_shells_ended();
             return;
         }
         self.guard.process_exited();
+        self.release(kept);
         let session = &mut self.sessions[index];
         session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
         self.close_tab(index, ClosedBy::Exit);
     }
 
+    /// The shell of an open tab did not come. (Where that is known at once, no
+    /// tab is made, or it is held in the same way.)
+    fn pty_not_started(&mut self, id: &str, why: &str) {
+        let Some(session) = self.session_mut(id).filter(|s| s.alive) else { return };
+        if session.stopped_by_product || !self.guard.accepts_work() {
+            return self.pty_exited(id);
+        }
+        let why: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let note = format!("\r\n\x1b[33m[the shell could not be started: {why}]\x1b[0m\r\n");
+        let cap = self.cfg.scrollback_cap;
+        let Some(session) = self.session_mut(id) else { return };
+        session.alive = false;
+        session.pty = None;
+        session.binding = restart::interrupted(session.binding.clone(), "spawn_failed");
+        session.scrollback.append(note.as_bytes());
+        session.transcript.feed(note.as_bytes(), cap.saturating_mul(4));
+        session.broadcast(&Outbound::Binary(note.into_bytes()));
+        let kept = session.kept.take();
+        self.release(kept);
+        self.guard.process_exited();
+        self.audit(id, "server", &format!("the shell could not be started: {why}"));
+        self.persist_now();
+        self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+    }
+
+    /// Nothing more is wanted of a PTY that a holder keeps, once what the tab
+    /// has of it is on disk: the holder and what it left go then.
+    fn release(&mut self, kept: Option<KeptSeat>) {
+        let Some(kept) = kept else { return };
+        // (Without a save to come there is nothing to wait for. A final save
+        // that is under way may fail, and others follow.)
+        let to_come = self.restore_executed && !self.saves_blocked && self.guard.state() != GuardState::Saved;
+        match &self.cfg.store {
+            Some(_) if to_come => self.over.push(kept.link),
+            Some(target) => target.release(vec![kept.link]),
+            None => kept.link.0.release(),
+        }
+    }
+
     // Update membership before a save or an early return (including a
     // discarded untouched tab). Other pages refresh through tabs_moved.
     fn remove_tab(&mut self, index: usize) -> Session {
+        self.opened_goes(index);
         let mut layout = self.layout();
-        let session = self.sessions.remove(index);
+        let mut session = self.sessions.remove(index);
+        self.release(session.kept.take());
         self.guard.session_destroyed();
         let count = layout.groups.len();
         layout.without(&session.id);
@@ -2213,6 +2584,7 @@ impl Core {
                 self.confirmations.lock_changed(id);
                 self.restart_owner_changed(id);
                 self.sessions[at].lock = lock;
+                self.sessions[at].keep_lock();
             } else if let Some(at) = past {
                 Arc::make_mut(&mut self.past[at]).lock = lock;
             }
@@ -2230,6 +2602,13 @@ impl Core {
         }
         if let Some(lock) = live.and_then(|at| self.sessions[at].lock.as_mut()) {
             lock.info.last_operation_at = now_rfc3339();
+        }
+        if matches!(action, Action::Kill(_) | Action::Close(_)) {
+            // What may still run could not be ended (BT-003 FR-90).
+            let unsure = self.sessions.iter().find(|s| s.id == id && s.kept.is_none());
+            if let Some(why) = unsure.and_then(|s| s.held.as_ref()) {
+                return Err(Denied::Shell(format!("the tab stays: {why}")));
+            }
         }
         match action {
             Action::Kill(_) => { self.destroy(id); }
@@ -2327,11 +2706,15 @@ impl Core {
         // holds is what its shell said when it started, and that is not
         // kept (BT-003 FR-82, Issue #248). A shell that ended by itself is
         // kept — what it said may be why it ended — and so is a history
-        // that is more than a shell says at its start.
+        // that is more than a shell says at its start. So is a tab that has
+        // no shell because none could be started: closing and reopening it
+        // is what it tells its user to do (FR-92). (A tab whose shell the
+        // product ended for a handover cannot be closed meanwhile.)
+        let no_shell = !session.alive && session.stopped_by_product;
         let said = session.scrollback.base() + session.scrollback.len();
         #[cfg(test)]
         let said = if self.keep_untouched { usize::MAX } else { said };
-        if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && said <= UNTOUCHED_KEPT_FROM {
+        if by == ClosedBy::Tab && session.lock.is_none() && session.untouched && !no_shell && said <= UNTOUCHED_KEPT_FROM {
             self.audit(&session.name, "server", &format!("tab closed: nothing was typed, not kept as a past session ({})", session.id));
             return;
         }
@@ -2520,6 +2903,7 @@ impl Core {
             cwd_of: None,
             group: None,
             created_at: text(&record.created_at),
+            kept: None,
             restored: Some(Restored {
                 scrollback: self.past_history(&record).into_owned(),
                 on_disk,
@@ -2573,6 +2957,7 @@ impl Core {
     /// would replace it with an empty list). The caller must let the disk
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
+        self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
@@ -2598,6 +2983,11 @@ impl Core {
                 shells.push(pty);
             }
         }
+        // (A holder may go only when the save that names its place is over:
+        // that would otherwise write a place that nobody has any more.)
+        if let Some(target) = self.cfg.store.as_ref().filter(|_| shells.iter().any(|pty| pty.retained().is_some())) {
+            target.disk.flush();
+        }
         // Every shell has been told to go; now wait until each IS gone.
         // The process exits right after this, and where a kill is a
         // request with a forced end after a grace period (POSIX) nothing
@@ -2606,6 +2996,7 @@ impl Core {
         for pty in &shells {
             pty.end();
         }
+        self.backend.settle();
     }
 
     fn list(&mut self) -> Vec<SessionInfo> {
@@ -2812,6 +3203,10 @@ impl Core {
         let mut restored = 0;
         self.reload_catalog();
         let mut migrate = false;
+        let mut kept = HashMap::new();
+        if reading.is_none() {
+            kept = self.left_by_the_former_host(None);
+        }
         if let Some(reading) = reading {
             let report = |core: &Core, line: store::OutcomeLine| {
                 if line.problem {
@@ -2835,11 +3230,13 @@ impl Core {
             }
             if reading.needs_quarantine && quarantined_to.is_none() {
                 self.saves_blocked = true;
+                self.backend.pause_saving();
                 report(self, store::saves_off_line());
             }
             for line in store::history_problem_lines(&reading) {
                 report(self, line);
             }
+            kept = self.left_by_the_former_host(Some(&reading));
             // (Taken, not copied: the histories are in memory once.)
             let plan = std::mem::take(&mut reading.plan);
             self.recovery = recovery::Recovery::read(&reading.path, &plan, reading.source != store::Source::None);
@@ -2850,7 +3247,7 @@ impl Core {
             let on_disk = std::mem::take(&mut reading.on_disk);
             self.restored_bindings = std::mem::take(&mut reading.bindings);
             self.restored_profiles = std::mem::take(&mut reading.profiles);
-            restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order));
+            restored = stages::startup_timed("restore", || self.execute_restore_from(plan, &on_disk, reading.tab_order, &mut kept));
             self.restored_profiles.clear();
             // The groups the store names, as far as their tabs came back.
             // A store from before every tab was in a group (Issue #258)
@@ -2891,13 +3288,16 @@ impl Core {
                 }
             }
         }
+        let found = self.sessions.iter().any(|s| s.kept.is_some()) || !kept.is_empty();
+        self.left_over(kept);
+        self.tidy_groups();
         self.restore_executed = true;
         if !self.saves_blocked && self.cfg.store.is_some() { self.prune_deleted_profiles(); }
         stages::startup_at("restored");
         stages::startup_done();
         // Past sessions that outlived their retention while the server was
         // not running go now, and the store is saved without them.
-        if self.expire_past(chrono::Utc::now()) > 0 || migrate {
+        if self.expire_past(chrono::Utc::now()) > 0 || migrate || found {
             self.persist_now();
         }
         restored
@@ -2909,13 +3309,13 @@ impl Core {
     #[cfg(test)]
     fn execute_restore(&mut self, plan: RestorePlan) -> usize {
         // (As a store that does not say the order of its tabs.)
-        self.execute_restore_from(plan, &[], false)
+        self.execute_restore_from(plan, &[], false, &mut HashMap::new())
     }
 
     /// [`Core::execute_restore`]… `on_disk`: where the store holds each
     /// session of the plan (empty: nowhere that a save could add to).
     /// `tab_order`: the plan's sessions are in the order of the tabs.
-    fn execute_restore_from(&mut self, plan: RestorePlan, on_disk: &[OnDisk], tab_order: bool) -> usize {
+    fn execute_restore_from(&mut self, plan: RestorePlan, on_disk: &[OnDisk], tab_order: bool, kept: &mut HashMap<String, kept::KeptNow>) -> usize {
         // The past sessions first: a label one of them holds must not be
         // generated for a new session (reopening gives it back), and its
         // id must not be issued again.
@@ -2954,6 +3354,7 @@ impl Core {
                 continue;
             }
             let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
+            let left = kept.remove(&id).and_then(|now| if alive { Some(now) } else { now.over() });
             let mut binding = self.restored_bindings.remove(&id);
             if let Some(reason) = self.recovery.reason(&id).filter(|_| alive) {
                 let mut saved = binding.unwrap_or_default();
@@ -2966,6 +3367,7 @@ impl Core {
                 profile: binding.clone().unwrap_or_default().choice(self.restored_profiles.remove(&id).as_deref()),
                 binding,
                 name: Some(name),
+                kept: left,
                 id: Some(id),
                 user_name,
                 subtitle,
@@ -2979,10 +3381,10 @@ impl Core {
             if let Ok(index) = self.create_session(new) {
                 restored += 1;
                 // A session that was alive and got no shell comes back as
-                // exited — and is saved that way from now on. Say so: the
+                // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -3006,9 +3408,17 @@ impl Core {
     /// Handle one command. Returns `false` once the actor should stop.
     pub fn handle(&mut self, cmd: Command) -> bool {
         match cmd {
-            Command::Attach { target, client, reply } => {
+            Command::Attach { target: target @ AttachTarget::Existing(_), client, reply } => {
                 let _ = reply.send(self.attach(target, client));
             }
+            Command::Attach { target, client, reply } => match self.opening(|core| core.for_page(target, &client).ok_or(())) {
+                Ok(index) => {
+                    let id = self.sessions[index].id.clone();
+                    self.opened(&id, created::Asked::Page(client, reply));
+                }
+                Err(()) => drop(reply.send(None)),
+            },
+            Command::Opened { id, saved } => self.opened_answer(&id, saved),
             Command::Detach { session, client } => {
                 if let Some(s) = self.session_mut(&session) {
                     s.clients.retain(|(id, _)| *id != client);
@@ -3040,6 +3450,12 @@ impl Core {
             }
             Command::List { reply } => {
                 let _ = reply.send(self.list());
+            }
+            Command::Act { id, key, action: action @ Action::Reopen { .. }, reply } => {
+                match self.opening(|core| core.act(&id, key.as_deref(), action)) {
+                    Ok(Outcome::Info(info)) => self.opened(&info.id, created::Asked::Reopen(reply)),
+                    other => drop(reply.send(other)),
+                }
             }
             Command::Act { id, key, action, reply } => {
                 let _ = reply.send(self.act(&id, key.as_deref(), action));
@@ -3078,11 +3494,24 @@ impl Core {
                 let _ = reply.send(self.execute_startup_restore(reading));
             }
             Command::Create { name, subtitle, profile, cwd_of, group, reply } => {
-                let _ = reply.send(self.create_in(name, subtitle, profile, cwd_of, group));
+                match self.opening(|core| core.create_in(name, subtitle, profile, cwd_of, group)) {
+                    Ok(info) => self.opened(&info.id, created::Asked::Api(reply)),
+                    Err(e) => drop(reply.send(Err(e))),
+                }
             }
             Command::Image { session, image, reply } => {
-                let found = self.sessions.iter().find(|s| s.id == session).and_then(|s| s.images.get(image)).cloned();
-                let _ = reply.send(found);
+                let Some(session) = self.sessions.iter().find(|s| s.id == session) else {
+                    let _ = reply.send(None);
+                    return true;
+                };
+                match (session.images.get(image).cloned(), &session.kept) {
+                    // (The holder has it: a request that may take its time.)
+                    (None, Some(kept)) => {
+                        let link = kept.link.clone();
+                        std::thread::spawn(move || reply.send(link.0.image(image)));
+                    }
+                    (found, _) => drop(reply.send(found)),
+                }
             }
             Command::Profiles { reply } => {
                 let _ = reply.send(self.profile_names());
@@ -3114,12 +3543,22 @@ impl Core {
                 let _ = reply.send(self.whole(&session));
             }
             Command::RestartSaved { generation, saved } => self.restart_saved(generation, saved),
+            Command::RestartOverdue { generation } => self.restart_overdue(generation),
+            Command::RestartFree { generation, gone } => self.restart_free(generation, gone),
             Command::PtyOutput { id, generation, data } => {
-                self.pty_output(&id, generation, data.take());
+                self.pty_output(&id, generation, data.take(), None);
+            }
+            Command::KeptOutput { id, generation, data, end, loss } => {
+                self.pty_output(&id, generation, data.take(), Some((*end, loss)));
             }
             Command::PtyExited { id, generation } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
                     self.pty_exited(&id);
+                }
+            }
+            Command::PtyNotStarted { id, generation, why } => {
+                if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
+                    self.pty_not_started(&id, &why);
                 }
             }
             Command::UpdateTicket { reply } => {
@@ -3127,6 +3566,7 @@ impl Core {
             }
             Command::UpdateProceed { token, reply } => self.update_proceed(token.as_ref(), reply),
             Command::TellPages { text } => self.broadcast_all(&Outbound::Text(text)),
+            Command::Experiments { on } => self.set_experiments(on),
             Command::FinalSaved { saved } => self.final_saved(saved),
             Command::UpdateResume { reply } => {
                 self.update_resume();
@@ -3167,10 +3607,15 @@ impl Coordinator {
             loop {
                 // Commands, and the delayed save when one is pending.
                 let due = core.persist_due().map(tokio::time::Instant::from_std);
+                let overdue = core.opened_due().map(tokio::time::Instant::from_std);
                 let cmd = tokio::select! {
                     cmd = rx.recv() => cmd,
                     _ = async { tokio::time::sleep_until(due.unwrap()).await }, if due.is_some() => {
                         core.persist_timer_fired();
+                        continue;
+                    }
+                    _ = async { tokio::time::sleep_until(overdue.unwrap()).await }, if overdue.is_some() => {
+                        core.opened_overdue();
                         continue;
                     }
                 };
@@ -3197,6 +3642,11 @@ impl Coordinator {
     /// Send `text` to every attached page.
     pub fn tell_pages(&self, text: String) {
         self.send(Command::TellPages { text });
+    }
+
+    /// These experiments are on from now on: every page is told.
+    pub fn set_experiments(&self, on: Vec<&'static str>) {
+        self.send(Command::Experiments { on });
     }
 
     /// Go on — with a ticket: only if the sessions are still the ones it
@@ -3404,9 +3854,17 @@ mod tests {
         os_cwd: Arc<Mutex<Option<PathBuf>>>,
         /// How often the operating system was asked.
         os_cwd_reads: Arc<Mutex<usize>>,
+        /// The data directory, when holders keep the PTYs.
+        kept_in: Mutex<Option<PathBuf>>,
+        holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
+        /// What an earlier host left; `None`: that cannot be said.
+        left: Mutex<Option<Vec<crate::pty::Left>>>,
+        /// The births that were tried: a holder takes none a second time.
+        births: Mutex<Vec<uuid::Uuid>>,
+        saving_paused: Mutex<bool>,
     }
 
-    struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>);
+    struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
 
     impl Pty for FakePty {
         fn write(&mut self, data: &[u8]) -> std::io::Result<()> {
@@ -3434,16 +3892,52 @@ mod tests {
         fn pid(&self) -> u32 {
             4242
         }
+        fn end_handle(&self) -> crate::pty::EndHandle {
+            let holder = self.3.clone();
+            Arc::new(move || if let Some(holder) = &holder { holder.told("end") })
+        }
+        fn retained(&self) -> Option<Arc<dyn crate::pty::Retained>> {
+            Some(self.3.clone()?)
+        }
     }
 
     impl PtyBackend for FakeBackend {
+        fn left(&self) -> std::io::Result<Vec<crate::pty::Left>> {
+            if self.kept_in.lock().unwrap().is_none() { return Ok(vec![]) }
+            self.left.lock().unwrap().take().ok_or_else(|| std::io::Error::other("something unknown is there"))
+        }
+        fn resume(&self, id: &str, from: Point, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            let holder = self.holders.lock().unwrap().iter().find(|h| h.is(id)).cloned().unwrap();
+            holder.follow(from)?;
+            // (Its place among the spawns is the one among the holders.)
+            let ops = self.spawns.lock().unwrap().iter().find(|s| s.spec.program == id).unwrap().ops.clone();
+            self.spawns.lock().unwrap().iter_mut().find(|s| s.spec.program == id).unwrap().sink = sink;
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
+        }
+        fn spawn_seat(&self, id: &str, birth: uuid::Uuid, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            let Some(area) = self.kept_in.lock().unwrap().clone() else { return self.spawn(spec, sink) };
+            assert!(!self.births.lock().unwrap().contains(&birth), "tried twice");
+            self.births.lock().unwrap().push(birth);
+            if self.holders.lock().unwrap().iter().any(|h| h.stays(id)) {
+                return Err(std::io::Error::other("the terminal before it is still there"));
+            }
+            self.spawn(spec, sink)?;
+            let holder = Arc::new(kept_tests::Holder::new(&area, id, birth));
+            self.holders.lock().unwrap().push(holder.clone());
+            let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
+        }
+        fn pause_saving(&self) {
+            assert!(self.spawns.lock().unwrap().is_empty());
+            *self.saving_paused.lock().unwrap() = true;
+        }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "File not found"));
             }
             let ops = Arc::new(Mutex::new(Vec::new()));
             self.spawns.lock().unwrap().push(FakeSpawn { spec: spec.clone(), sink, ops: ops.clone() });
-            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone())))
+            Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), None)))
         }
     }
 
@@ -3468,6 +3962,7 @@ mod tests {
     }
 
     mod restart_tests { include!("coordinator/restart_tests.rs"); }
+    mod kept_tests { include!("coordinator/kept_tests.rs"); }
 
     fn rig_with_cap(cap: usize) -> Rig {
         rig_with(cap, None, None)
@@ -3676,6 +4171,33 @@ mod tests {
         );
         assert_eq!(id.len(), 8);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// BT-006 FR-35, AC-38 (Issue #225): with no experiment on, nothing a
+    /// page gets differs from before (the hello byte for byte: the test
+    /// above). One that is switched on or off is told to the pages that
+    /// are here, and is in the hello of those that come later.
+    #[test]
+    fn the_pages_are_told_which_experiments_are_on() {
+        let mut rig = rig();
+        let mut c = rig.attach_new();
+        let id = c.session();
+        let Outbound::Text(before) = c.drain().remove(0) else { panic!("hello must be text") };
+        // None on, as before: nothing is said.
+        rig.core.handle(Command::Experiments { on: vec![] });
+        assert_eq!(c.drain(), []);
+        rig.core.handle(Command::Experiments { on: vec!["sample"] });
+        assert_eq!(c.drain(), [Outbound::Text(r#"{"type":"experiments","experiments":["sample"]}"#.into())]);
+        // The same again: nothing has changed.
+        rig.core.handle(Command::Experiments { on: vec!["sample"] });
+        assert_eq!(c.drain(), []);
+        // The hello of a later page: the same, with one field more.
+        let Outbound::Text(hello) = rig.attach_to(&id).drain().remove(0) else { panic!("hello must be text") };
+        assert_eq!(hello, format!(r#"{},"experiments":["sample"]}}"#, before.strip_suffix('}').unwrap()));
+        // Off: said, and the hello is the old one again.
+        rig.core.handle(Command::Experiments { on: vec![] });
+        assert_eq!(c.drain(), [Outbound::Text(r#"{"type":"experiments","experiments":[]}"#.into())]);
+        assert_eq!(rig.attach_to(&id).drain()[0], Outbound::Text(before));
     }
 
     #[test]
@@ -5210,6 +5732,7 @@ mod tests {
         assert_eq!(
             p.audit_lines(),
             [
+                "session=aaaa1111\tvia=server\tcould not start a shell: File not found".to_string(),
                 "session=server\tvia=server\tsession persistence: could not start a shell for shell-3 (aaaa1111); \
                  restored as exited"
                     .to_string(),
@@ -5633,6 +6156,156 @@ mod tests {
         *rig.backend.fail_all.lock().unwrap() = true;
         assert_eq!(rig.core.execute_restore(RestorePlan { sessions: vec![stored("s1", "shell-1", b"x\r\n", true)], past: vec![] }), 1);
         assert!(!rig.list()[0].alive);
+    }
+
+    /// Issue #254, BT-003 FR-92: a tab that got no shell at one start is
+    /// not without one for ever — the next start tries again.
+    #[test]
+    fn a_tab_that_got_no_shell_is_given_one_at_the_next_start() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"kept\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let mut rig = p.rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 2);
+        assert_eq!(rig.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [false, false]);
+        // Whatever is saved in this run, they are still tabs to start.
+        rig.core.rename("aaaa1111", Some("build".into()));
+        assert_eq!(p.saved().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        drop(rig);
+
+        let mut next = p.started();
+        assert_eq!(next.list().iter().map(|s| (s.id.as_str().to_string(), s.alive)).collect::<Vec<_>>(), [("aaaa1111".into(), true), ("bbbb2222".into(), true)]);
+        next.core.input("aaaa1111", b"claude --resume\r".to_vec(), true);
+        assert_eq!(next.ops(0, 1), [PtyOp::Write(b"claude --resume\r".to_vec())]);
+    }
+
+    /// Issue #254, BT-003 FR-92: the tab says that it has no shell, why,
+    /// and what to do — also one without any history.
+    #[test]
+    fn a_tab_that_got_no_shell_says_so_and_what_to_do() {
+        let mut rig = rig();
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let plan = RestorePlan { sessions: vec![stored("s1", "shell-1", b"kept\r\n", true), stored("s2", "shell-2", b"", true), stored("s3", "shell-3", b"old\r\n", false)], past: vec![] };
+        assert_eq!(rig.core.execute_restore(plan), 3);
+        for (id, history) in [("s1", "kept\r\n"), ("s2", "")] {
+            let got = rig.attach_to(id).drain();
+            let Outbound::Binary(replay) = &got[1] else { panic!("{id}: {got:?}") };
+            let text = String::from_utf8_lossy(replay);
+            assert!(text.starts_with(history), "{id}: {text:?}");
+            assert_eq!(text.matches("could not start a shell for this tab: File not found").count(), 1, "{id}: {text:?}");
+            // (Without a store a restart would not bring the tab back.)
+            assert!(text.contains("close it and reopen it from Past sessions ---"), "{id}: {text:?}");
+        }
+        // One that had no shell to begin with did not fail to get one.
+        let got = rig.attach_to("s3").drain();
+        assert!(!got.iter().any(|m| matches!(m, Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start"))), "{got:?}");
+        // What the text says to do does it.
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close("s1"));
+        assert!(rig.core.reopen("s1").unwrap().alive);
+    }
+
+    /// Issue #254, BT-003 FR-92: the same for a tab that gets no shell
+    /// back when an update was not applied.
+    #[test]
+    fn a_tab_that_got_no_shell_back_after_a_handover_says_so_and_is_tried_again() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        let id = rig.attach_new().session();
+        rig.output(0, b"PS> work\r\n");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.list()[0].alive);
+        let got = rig.attach_to(&id).drain();
+        assert!(matches!(&got[1], Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start a shell for this tab: File not found")), "{got:?}");
+        assert!(p.saved()[0].alive);
+        assert!(p.started().list()[0].alive);
+    }
+
+    /// The start after which no shell could be started for any tab, with
+    /// BT-003 FR-82 in force, as in the product.
+    fn started_without_shells(p: &Persisted) -> Rig {
+        let mut rig = strict(p.rig());
+        *rig.backend.fail_all.lock().unwrap() = true;
+        rig.core.execute_startup_restore(Some(store::read_store(&p.store())));
+        rig
+    }
+
+    /// BT-003 FR-92, FR-82: what the tab tells its user to do brings it
+    /// back also when nothing was ever typed into it.
+    #[test]
+    fn a_tab_that_got_no_shell_is_closed_and_reopened_though_nothing_was_typed() {
+        let p = Persisted::new();
+        let id = {
+            let mut rig = strict(p.started());
+            let id = rig.attach_new().session();
+            rig.output(0, b"PS> ");
+            rig.core.rename(&id, Some("build".into()));
+            p.disk.flush();
+            id
+        };
+        let mut rig = started_without_shells(&p);
+        assert!(!rig.list()[0].alive && rig.core.sessions[0].untouched);
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close(&id));
+        assert_eq!(rig.core.list_past().sessions.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), [id.clone()]);
+        let again = rig.core.reopen(&id).unwrap();
+        assert!(again.alive);
+        assert_eq!(again.user_name.as_deref(), Some("build"));
+
+        // The same after an update that was not applied.
+        let p = Persisted::new();
+        let mut rig = strict(p.started());
+        let id = rig.attach_new().session();
+        rig.output(0, b"PS> ");
+        let ticket = rig.core.ticket();
+        let mut answer = proceed(&mut rig, &ticket);
+        deliver_final_save(&mut rig, &p);
+        // While the product ends the shells, no tab can be closed.
+        assert!(!rig.core.close(&id));
+        rig.emit(0, PtyEvent::Exited);
+        assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+        assert!(!rig.core.close(&id));
+        *rig.backend.fail_all.lock().unwrap() = true;
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::UpdateResume { reply });
+        assert!(!rig.list()[0].alive);
+        *rig.backend.fail_all.lock().unwrap() = false;
+        assert!(rig.core.close(&id));
+        assert!(rig.core.reopen(&id).unwrap().alive);
+    }
+
+    /// BT-003 FR-92: starts that fail one after the other for the same
+    /// reason leave one note, and what is saved stays what is shown.
+    #[test]
+    fn a_tab_that_gets_no_shell_at_several_starts_says_so_once() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"kept\r\n"), stored_record("bbbb2222", "shell-2", b"")]).unwrap();
+        let mut shown = Vec::new();
+        for start in 0..4 {
+            let mut rig = started_without_shells(&p);
+            rig.core.rename("aaaa1111", Some(format!("start {start}")));
+            p.disk.flush();
+            shown.push(rig.core.sessions.iter().map(|s| s.scrollback.to_vec()).collect::<Vec<_>>());
+            assert_eq!(p.saved().iter().map(|s| s.scrollback.clone()).collect::<Vec<_>>(), shown[start], "start {start}");
+        }
+        assert!(shown.iter().all(|s| *s == shown[0]), "{:?}", shown.iter().map(|s| s.iter().map(Vec::len).collect::<Vec<_>>()).collect::<Vec<_>>());
+        let text = String::from_utf8_lossy(&shown[0][0]).into_owned();
+        assert!(text.starts_with("kept\r\n"), "{text:?}");
+        assert_eq!(text.matches("could not start a shell for this tab: File not found").count(), 1, "{text:?}");
+        assert!(text.contains("reopen it from Past sessions, or restart the server"), "{text:?}");
+        // A start that succeeds goes on after it.
+        let mut rig = p.started();
+        rig.output(0, b"PS> ");
+        let history = rig.core.sessions[0].scrollback.to_vec();
+        assert!(history.starts_with(&shown[0][0]) && history.ends_with(b"PS> "), "{:?}", String::from_utf8_lossy(&history));
+        assert!(rig.list().iter().all(|s| s.alive));
     }
 
     // --- input, resize ------------------------------------------------------
@@ -6235,6 +6908,39 @@ mod tests {
     fn deliver_final_save(rig: &mut Rig, p: &Persisted) {
         p.disk.flush();
         rig.pump();
+    }
+
+    /// Issue #391: a save that is waiting for a busy disk, one that reports
+    /// (a restart of another tab) and one more after it are written in the
+    /// order they were asked for. The last one is of a tab that ended: its
+    /// last words are kept, and it is not open again.
+    #[test]
+    fn a_save_after_one_that_reports_is_not_written_before_it() {
+        let p = Persisted::new();
+        let mut rig = p.started();
+        rig.attach_new();
+        rig.output(0, b"first ");
+        rig.core.persist_now();
+        let release = p.hold_writes();
+        rig.output(0, b"second ");
+        rig.core.persist_now();
+        let snapshot = rig.core.snapshot();
+        let (tx, reported) = std::sync::mpsc::channel();
+        rig.core.cfg.store.as_ref().unwrap().save_and_report(snapshot, None, move |saved| tx.send(saved).unwrap());
+        rig.output(0, b"third");
+        rig.emit(0, PtyEvent::Exited);
+        drop(release);
+        for next in [false, true] {
+            if next {
+                rig.core.persist_now();
+            }
+            p.disk.flush();
+            let plan = store::read_store(&p.store()).plan;
+            assert_eq!(plan.sessions.len(), 0, "after the next save: {next}");
+            let past: Vec<_> = plan.past.iter().map(|s| String::from_utf8(s.history().unwrap().to_vec()).unwrap()).collect();
+            assert!(past.len() == 1 && past[0].starts_with("first second third\r\n"), "after the next save: {next}: {past:?}");
+        }
+        assert!(reported.recv().unwrap());
     }
 
     /// BT-004 AC-1, AC-4, FR-13; Issue #81: the ticket lists the sessions,
