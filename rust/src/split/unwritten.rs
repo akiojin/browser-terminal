@@ -47,7 +47,7 @@ impl Unwritten {
             }
             let place = places.iter_mut().find(|place| place.seat.id == *id);
             if place.is_none() {
-                writer.mend(id);
+                writer.mend(id, save.from);
             }
             // The session was asked for all it has, and this is it: what is
             // still missing in front of it is nowhere any more.
@@ -106,7 +106,8 @@ impl Writer {
     /// got to the disk.
     #[cfg(test)]
     pub fn doubts(&self, id: &str) -> bool {
-        self.suspect.contains_key(&file_name("open", id))
+        let name = file_name("open", id);
+        self.suspect.contains_key(&name) || self.unread.contains(&name)
     }
 
     /// Whose history the last save did not write as the snapshot has it, by
@@ -118,7 +119,8 @@ impl Writer {
             let end = self.state(&name).map(|state| state.origin + state.len);
             // (An empty history has no file.)
             let there = end.unwrap_or(open.start) == open.end();
-            let bad = retained.contains(&open.id) && self.suspect.contains_key(&name);
+            let doubted = self.suspect.contains_key(&name) || self.unread.contains(&name);
+            let bad = retained.contains(&open.id) && doubted;
             if !there || bad || self.failed.contains(&name) {
                 out.insert(open.id.clone());
             }

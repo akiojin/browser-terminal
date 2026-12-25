@@ -453,6 +453,11 @@ pub fn observe_update(dir: &Path) -> io::Result<()> {
         .map_err(|_| io::Error::other("already owned"))
 }
 
+/// Whether this host has a seat to go on after it.
+pub fn fixture_keeps() -> bool {
+    OWNER_TARGETS.get().is_some()
+}
+
 pub fn surrender_update() -> io::Result<()> {
     if let Some(writer) = UPDATE_WRITER.get() {
         let targets = OWNER_TARGETS
