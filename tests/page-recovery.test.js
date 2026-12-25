@@ -166,7 +166,7 @@ async function open(options = {}) {
     set(target, name, value) { target[name] = value; return true; },
   });
   const api = new Function("scope", "with (scope) { " + PAGE +
-    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }," +
+    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }, set closing(id) { seatClosing = id; }," +
     " get seat() { return seat; }, get state() { return seatState; }, get why() { return seatWhy; }, get back() { return seatBack; }, get slow() { return seatSlow; }, get updating() { return serverUpdating(); } }; }")(scope);
   // The page polls the list every five seconds, seen or not.
   timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { api.refreshSessions(); } });
@@ -315,6 +315,19 @@ async function open(options = {}) {
     await t.wait(2000);
     const seen = t.page.notes[t.page.notes.length - 1] || "";
     eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /does not answer/.test(seen)], ["aaaa0001", true, !pane], (pane ? "pane: " : "") + "on hold after the break: what was not sent stays said");
+  }
+  {
+    // A quit: the tab is there again with the next server, and its shell is another.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(60000);
+    tab.run = "run-a2"; t.server.up = true;
+    await t.wait(6000);
+    eq([t.connected(), t.server.inputs], ["aaaa0001", []], "a kept tab after a quit: gone back to when the next server has started it");
   }
   {
     // A composition that the break came into, confirmed after the return.
@@ -732,6 +745,18 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(6000);
     eq(t.connected(), "aaaa0001", "kept, the same start after 200 s: back by itself");
+  }
+  for (const told of [false, true]) {
+    // The user closes it here, on the way back or just after it.
+    const t = await open();
+    t.server.cut(); t.server.resumable = null;
+    t.server.reads = !told;
+    await t.wait(700);
+    eq([!!t.page.ws, t.api.back], [true, told], "on the way back" + (told ? ", and there" : ""));
+    t.api.closing = "aaaa0001";
+    t.server.close("aaaa0001", "tab");
+    await t.wait(10);
+    eq([t.api.state === "ended", !!t.page.closedTabPending], [false, true], "closed from this window: the neighbour takes over");
   }
   {
     // Closed elsewhere while this page waits for its hello.

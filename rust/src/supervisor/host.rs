@@ -4,7 +4,14 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
+mod aside;
+mod quit;
+pub use aside::{listed, Aside};
+pub use quit::look_back;
+pub(super) use quit::{said, NOT_SEEN};
+
 use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
+use super::shutdown::{self, Save, RECLAIM_WAIT};
 use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
@@ -12,7 +19,7 @@ use crate::pty::{
     PtyBackend, PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
 use crate::session_lock::Lock;
-use crate::update::process::ProcessId;
+use crate::update::{build, process::ProcessId};
 use std::collections::HashMap;
 use std::io;
 use std::path::PathBuf;
@@ -36,8 +43,10 @@ const MAKE_WAY: Duration = Duration::from_secs(2);
 /// How long the caller waits for a new shell. One that takes longer comes to
 /// the open tab, or the tab hears that there is none.
 const START: Duration = Duration::from_secs(2);
-/// How long a host that ends waits for its seats to be gone.
-const SETTLE: Duration = Duration::from_secs(15);
+
+/// More than the clearing up after the terminals takes when nothing is in its
+/// way.
+const CLEAR_UP: Duration = Duration::from_millis(500);
 /// How long no holder is asked for after one that kept a tab waiting and did
 /// not come.
 const WITHOUT: Duration = Duration::from_secs(5 * 60);
@@ -50,6 +59,10 @@ struct Host {
     writer: Arc<Writer>,
     /// Those that are not gone.
     seats: Seats,
+    /// No program is started any more.
+    closing: AtomicBool,
+    /// Nothing is ended from here (see [`Aside`]).
+    aside: bool,
     records: PathBuf,
     area: [u8; 16],
     boot: [u8; 16],
@@ -72,6 +85,10 @@ pub struct Backend {
     /// A trial has the data directory only once it is confirmed.
     host: OnceLock<Arc<Host>>,
     keep: Mutex<Keep>,
+    quit: Mutex<Option<quit::Quit>>,
+    aside: bool,
+    /// Left with nothing kept, so that no controller knows of it.
+    left_bare: AtomicBool,
 }
 
 enum Op {
@@ -132,12 +149,32 @@ impl Backend {
             writer,
             host: OnceLock::new(),
             keep: Mutex::new(keep),
+            quit: Mutex::default(),
+            aside: false,
+            left_bare: AtomicBool::new(false),
         }
+    }
+
+    /// The starts that tabs of this host have.
+    fn taken(&self) -> std::collections::BTreeSet<Uuid> {
+        let taken = |seat: &Arc<Seat>| seat.taken.load(Ordering::Relaxed).then_some(seat.birth);
+        let host = self.host.get();
+        let seats = host.map(|host| host.seats.lock().unwrap().values().filter_map(taken).collect());
+        seats.unwrap_or_default()
+    }
+
+    /// Which start an earlier host has left there.
+    fn birth(&self, id: &str) -> io::Result<Uuid> {
+        let birth = self.host()?.seats.lock().unwrap().get(id).map(|seat| seat.birth);
+        birth.ok_or_else(|| io::Error::other("nothing was left"))
     }
 
     /// Fails where a seat could not be told apart after a restart: then
     /// nothing may be kept.
     fn host(&self) -> io::Result<&Arc<Host>> {
+        self.host_for(false)
+    }
+    fn host_for(&self, ending: bool) -> io::Result<&Arc<Host>> {
         if let Some(host) = self.host.get() {
             return Ok(host);
         }
@@ -151,14 +188,19 @@ impl Backend {
             boot: identity::boot()?,
             writer: self.writer.clone(),
             seats: Mutex::default(),
+            closing: AtomicBool::new(false),
+            aside: self.aside,
             turn: AtomicU64::new(0),
             without: Mutex::default(),
         };
-        // Known by the time that somebody wants to know.
-        let rollout = self.rollout.clone();
-        let _ = thread::Builder::new()
-            .name("terminals-kept".into())
-            .spawn(move || drop(rollout.may_start()));
+        // (Not for a quit: nothing is started any more.)
+        if !self.aside && !ending {
+            // Known by the time that somebody wants to know.
+            let rollout = self.rollout.clone();
+            let _ = thread::Builder::new()
+                .name("terminals-kept".into())
+                .spawn(move || drop(rollout.may_start()));
+        }
         Ok(self.host.get_or_init(|| Arc::new(host)))
     }
 }
@@ -351,8 +393,38 @@ impl PtyBackend for Backend {
         self.rollout.starts() && host.is_none_or(|host| host.without.lock().unwrap().is_none())
     }
 
+    fn keeps_on(&self) -> bool {
+        // (Also where new ones are not kept, or a hold leaves unknown what is
+        // there: this process stays, and with it those that are its own.)
+        true
+    }
+
+    fn quit(&self) -> bool {
+        // (A trial has no data directory.)
+        let Some(area) = self.writer.area() else {
+            return false;
+        };
+        // (Also what an earlier host has left there.)
+        let persist = *self.keep.lock().unwrap() != Keep::Memory;
+        let begun = self.host_for(true).and_then(|host| {
+            // (A start that is under way gets no program any more.)
+            host.closing.store(true, Ordering::SeqCst);
+            Ok(quit::Quit::begin(&host.controller()?, area, persist, self.taken()))
+        });
+        *self.quit.lock().unwrap() = Some(begun.unwrap_or_else(quit::Quit::refused));
+        true
+    }
+
+    fn quit_saved(&self, how: Save) {
+        if let (Some(area), Some(quit)) = (self.writer.area(), &mut *self.quit.lock().unwrap()) {
+            // What this host has no tab for is not in its save.
+            quit.saved(area, how, &self.taken());
+        }
+    }
+
     fn leave(&self) -> io::Result<()> {
         let Some(host) = self.host.get() else {
+            self.left_bare.store(true, Ordering::Release);
             return Ok(());
         };
         // One that is just ending would come back as a tab.
@@ -370,6 +442,7 @@ impl PtyBackend for Backend {
     fn retake(&self) {
         // (Refused before anything was let go: every connection is good. And
         // whoever still asks a holder that is silent is not waited for.)
+        self.left_bare.store(false, Ordering::Release);
         if !self.has_left() || !handoff::retake(&self.writer) {
             return;
         }
@@ -379,23 +452,55 @@ impl PtyBackend for Backend {
     }
 
     fn has_left(&self) -> bool {
-        handoff::has_left(&self.writer)
+        self.left_bare.load(Ordering::Acquire) || handoff::has_left(&self.writer)
     }
 
-    fn settle(&self) {
-        let Some(host) = self.host.get() else { return };
+    fn settle(&self) -> Vec<String> {
         if self.has_left() {
-            return;
+            return vec![]; // (Another host has what is kept.)
         }
+        let quit = self.quit.lock().unwrap().take();
+        let mut notes = vec![];
+        let Some(host) = self.host.get() else {
+            return quit.map_or(notes, quit::Quit::notes);
+        };
         let mut seats: Vec<_> = host.seats.lock().unwrap().values().cloned().collect();
-        seats.retain(|seat| seat.taken.load(Ordering::Relaxed) || seat.released());
+        if quit.as_ref().is_none_or(quit::Quit::accepted) {
+            // What this host never took up is not its to end. (In a quit the
+            // holder does so, and says how much output nobody has.)
+            seats.retain(|seat| seat.taken.load(Ordering::Relaxed) || seat.released());
+        }
         seats.iter().for_each(|seat| seat.release());
-        let until = Instant::now() + SETTLE;
+        let until = Instant::now() + RECLAIM_WAIT;
         for seat in seats {
-            if !seat.gone_within(until.saturating_duration_since(Instant::now())) {
-                crate::log_warn!("terminal {}: its end could not be confirmed", seat.id);
+            if seat.gone_within(until.saturating_duration_since(Instant::now())) {
+                build::die_at("quit:some-reclaimed");
+            } else {
+                notes.push(format!(
+                    "terminal {}: its end could not be confirmed",
+                    seat.id
+                ));
             }
         }
+        if let Some(quit) = quit {
+            // Apart: another start of a holder can have the install's lock for
+            // long, and a disk can take its time.
+            let (tell, told) = mpsc::channel();
+            let host = host.clone();
+            thread::spawn(move || {
+                let ended = match (host.writer.area(), host.controller()) {
+                    (Some(area), Ok(controller)) => quit.end(&controller, area, until),
+                    _ => quit.notes(),
+                };
+                let _ = tell.send(ended);
+            });
+            let left = until.saturating_duration_since(Instant::now()) + CLEAR_UP;
+            match told.recv_timeout(left) {
+                Ok(ended) => notes.extend(ended),
+                Err(_) => notes.push("quit: what is left is cleared away at the next start".into()),
+            }
+        }
+        notes
     }
 
     fn pause_saving(&self) {
@@ -453,7 +558,8 @@ impl Seat {
         let since = Instant::now();
         let begun = (|| {
             let controller = self.host.controller()?;
-            let status = controller.start(&self.id, self.birth, spec, keep)?;
+            let open = || !self.host.closing.load(Ordering::SeqCst);
+            let status = controller.start_while(open, &self.id, self.birth, spec, keep)?;
             // (Known before the seat counts as started.)
             let origin = controller.origin(&self.id, self.birth);
             let _ = origin.map(|origin| self.origin.set(origin));
@@ -523,6 +629,7 @@ impl Seat {
                     pause = AGAIN;
                     locked = Some(lock);
                 }
+                Some(Op::End | Op::Release) if self.host.aside => continue,
                 Some(Op::End) => {
                     pause = AGAIN;
                     ending = true;
@@ -583,6 +690,10 @@ impl Seat {
                 return Err(e);
             }
             controller.clear(&self.id, self.birth)?;
+            if let Some(area) = self.host.writer.area().filter(|_| self.who.get().is_some()) {
+                // (Only a quit that asked for its end hears it.)
+                let _ = shutdown::gone(area, self.birth, shutdown::LOST);
+            }
         }
         let records = &self.host.records;
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));

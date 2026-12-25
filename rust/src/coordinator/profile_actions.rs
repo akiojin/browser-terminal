@@ -13,8 +13,7 @@ impl Session {
         self.profile = launch.map(|l| l.profile.name.clone());
         // (Straight to them: also a page that waits for the terminal's state
         // may have come back to a tab that it knows.)
-        let waited = self.terminal.as_ref().is_some_and(|t| !t.is_served());
-        let renewed = std::mem::take(&mut self.kept_said) | waited;
+        let renewed = std::mem::take(&mut self.kept_said) | self.is_waited_for();
         for (_, tx) in self.clients.drain(..) {
             if renewed {
                 let _ = tx.send(Outbound::Text(RENEWED_MSG.into()));
@@ -100,7 +99,7 @@ impl Core {
     }
 
     pub(super) fn manage(&mut self, op: &str, body: Json, key: Option<&str>) -> Result {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Error::Unavailable);
         }
         self.reload_catalog();

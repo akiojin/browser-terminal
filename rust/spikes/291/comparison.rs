@@ -1440,6 +1440,65 @@ fn product_holder_changed_after_commit_keeps_service_closed() {
     });
 }
 
+/// Issue #400: the server serves again after an update that was not applied,
+/// and is stopped then. The port and the open connections go at once, also
+/// those of the handover, and the terminals stay.
+#[test]
+fn product_holder_stop_after_an_update_that_was_not_applied() {
+    let world = World::new();
+    let picks = world.picks();
+    let (host, before) = world.host_with_two_tabs(&[
+        ("BT_DEBUG_KEEP_TERMINALS", "1"),
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready"),
+    ]);
+    let open = || {
+        let mut browser = TcpStream::connect(world.address()).unwrap();
+        browser.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(browser, "GET /version HTTP/1.1\r\nHost: {}\r\n\r\n", world.address()).unwrap();
+        assert!(browser.read(&mut [0; 4096]).unwrap() > 0);
+        browser
+    };
+    let ends = |mut browser: TcpStream| while browser.read(&mut [0; 4096]).expect("it is still open") > 0 {};
+    // (A test that fails leaves nothing running either.)
+    struct Ends(Vec<PathBuf>);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            for startup in &self.0 {
+                let startup = fs::read(startup).unwrap_or_default();
+                let startup = serde_json::from_slice::<Value>(&startup).unwrap_or_default();
+                if let Ok(holder) = serde_json::from_value::<ProcessId>(startup["process"].clone()) {
+                    holder.kill();
+                }
+            }
+        }
+    }
+    let seats = world.config_dir.join("pty-supervisor");
+    let _ends = Ends(before.iter().map(|tab| seats.join(&tab.0).join("startup")).collect());
+    let first = open();
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version to resume", Duration::from_secs(90), || {
+        host.output().contains("update: service resumed as")
+    });
+    ends(first);
+    world.wait_serving(OLD);
+    let second = open();
+    let from = Instant::now();
+    world.pick("stop");
+    wait_for("the stop", Duration::from_secs(30), || host.output().contains("the tray stays"));
+    assert!(from.elapsed() < Duration::from_secs(5), "{:?}", from.elapsed());
+    ends(second);
+    world.pick("start");
+    world.wait_serving(OLD);
+    let after = world.sessions();
+    assert_eq!(after, before);
+    let mut host = host;
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
 fn restart_command(lab: &Lab) -> (String, i32) {
     let out = Command::new(lab.world.install.join(CONSOLE_ENTRY))
         .args(["restart", "--config"])
@@ -1620,7 +1679,7 @@ impl OtherHolder {
         }));
         save("result", json!({"mediator":me,"started":me,"error":null}));
         save("secret", json!("secret"));
-        let status = Status { holder: me, shell: me, birth: birth.to_string(), bytes: 0, exited: false };
+        let status = Status { holder: me, shell: me, birth: birth.to_string(), bytes: 0, ready: None, exited: false };
         fs::write(lab.dir.join("targets.json"), json!([query::target("a1000001", &status)]).to_string()).unwrap();
         fs::write(lab.dir.join("product-holder"), []).unwrap();
         let speaks = Arc::new(AtomicUsize::new(0));

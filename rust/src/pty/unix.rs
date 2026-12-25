@@ -377,8 +377,7 @@ fn end_all(shell: &Arc<Shell>, may_be_ended: &dyn Fn(libc::pid_t) -> bool) -> io
             nothing_left = false;
         }
         if now >= until {
-            let pids: Vec<_> = left.ours.iter().map(|(pid, _)| pid.to_string()).collect();
-            return Err(io::Error::other(format!("still running after it was ended: PID {}", pids.join(", "))));
+            return Err(io::Error::other(super::StillRuns(left.ours.iter().map(|(pid, _)| *pid as u32).collect())));
         }
         let ours = left.ours.iter().filter(|(pid, _)| may_be_ended(*pid));
         if now >= at {

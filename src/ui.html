@@ -8258,8 +8258,9 @@ function connect() {
           noteHistoryRetention(msg);
         } else if (msg.type === "renewed") {
           // It gets another shell now, on somebody's word, or because
-          // nothing could keep the one that was to come: that one is gone
-          // back to, should this connection be closed for it or break.
+          // nothing could keep the one that was to come, or (after a quit)
+          // with the next server: that one is gone back to, should this
+          // connection be closed for it or break.
           if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).
@@ -9909,7 +9910,7 @@ function leaveClosedTab(sock) {
   if (ws !== sock || !sessionId) return;
   // Closed right after it came back, before the user went on in it, or while
   // its hello is still to come: as if it had ended while it was away (FR-50).
-  if (seatBack || (seatState === "lost" && seat.shown && seatClosing !== sessionId)) { seatEnded(); refreshSessions(); refreshPast(); return; }
+  if (seatClosing !== sessionId && (seatBack || (seatState === "lost" && seat.shown))) { seatEnded(); refreshSessions(); refreshPast(); return; }
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   // A group close sends the same frame as a single close. Invalidate older

@@ -4,6 +4,7 @@
 //! Two channels per seat. One takes requests, a connection each: a host, a
 //! trial and the operator all come this way. The other carries the output
 //! to the one host that owns the seat, for as long as that host lives.
+use super::shutdown::{self, Outcome, Reason};
 use super::{
     output::{Keep, Output, LIMITS},
     replay::Point,
@@ -46,11 +47,14 @@ mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
 pub mod handoff;
+mod held;
+pub use held::{Life, Over};
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;
 pub(super) use placement::forget_visitors;
 pub mod query;
+mod reclaim;
 mod stream;
 mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
@@ -183,6 +187,10 @@ struct Request {
     protocol: u32,
     secret: String,
     action: Action,
+    /// Who asks is no bt that serves: it is not told of the time without one,
+    /// and that goes on.
+    #[serde(default)]
+    aside: bool,
 }
 #[derive(Serialize, Deserialize, Debug)]
 pub struct Status {
@@ -190,6 +198,10 @@ pub struct Status {
     pub shell: ProcessId,
     pub birth: String,
     pub bytes: u64,
+    /// So far a host can have it now: what is still inside a control string
+    /// comes with its end. `None`: a holder that does not say it.
+    #[serde(default)]
+    pub ready: Option<u64>,
     pub exited: bool,
 }
 
@@ -216,12 +228,15 @@ struct Reply {
     away_ms: Option<u64>,
 }
 
+const CLOSING: &str = "the server is ending";
 /// So long a new terminal waits for its holder, at the most: the system may
 /// look into a program that it has not seen before it runs.
 const FIRST_ANSWER: Duration = Duration::from_secs(10);
 
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
+/// The end of the program is confirmed, and of all that it had started.
+const FINISHED: &str = "finished";
 
 /// No holder could be had for a new terminal, and it is certain that no
 /// program was started.
@@ -276,20 +291,37 @@ impl<'a> Controller<'a> {
         spec: SpawnSpec,
         keep: Keep,
     ) -> io::Result<Status> {
+        self.start_while(|| true, seat, birth, spec, keep)
+    }
+    /// No program is started once `open` says no. A seat that was there before
+    /// it did has a holder that can be named.
+    pub fn start_while(
+        &self,
+        open: impl Fn() -> bool,
+        seat: &str,
+        birth: Uuid,
+        spec: SpawnSpec,
+        keep: Keep,
+    ) -> io::Result<Status> {
         let _owner = self.active()?;
         let dir = seat_dir(self.area, seat)?;
         placement::free(&dir, self.area, seat)?;
         let start = Action::Start(spec, keep);
         // Up to where it is told what to start no program can come of it.
-        let asked = placement::launch(&self.install, &dir, self.area, seat, birth)
+        let asked = placement::launch(&open, &self.install, &dir, self.area, seat, birth)
             .and_then(|()| load::<Intent>(&dir.join("intent")))
             .and_then(|intent| {
-                Ok((
-                    self.reach(&dir, &intent, intent.endpoint()?, start)?,
-                    intent,
-                ))
+                require(open(), CLOSING)?;
+                let reached = self.reach(&dir, &intent, intent.endpoint()?, start)?;
+                #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                fixture::slow(self.area, "slow-reach");
+                // (That can have taken long.)
+                require(open(), CLOSING)?;
+                Ok((reached, intent))
             })
-            .map_err(|e| self.not_launched(&dir, seat, &e));
+            .map_err(|e| self.not_launched(&dir, seat, &e))
+            // (Then it gets no shell elsewhere either.)
+            .map_err(|e| if open() { e } else { io::Error::other(CLOSING) });
         let ((mut link, holder, request), intent) = asked?;
         send(&mut link, &request)
             .and_then(|()| Self::answer(link, holder, &intent, |_, _| Ok(())))
@@ -305,7 +337,7 @@ impl<'a> Controller<'a> {
             _ if there => Err(io::Error::other("its holder does not end")),
             Ok(intent) => placement::abandon(&self.install, dir, &intent, nobody, nobody),
             Err(_) => match dir.try_exists() {
-                Ok(true) => self.judge(seat, &mut None).map(drop),
+                Ok(true) => self.judge(seat, &mut None, true).map(drop),
                 there => there.map(drop),
             },
         };
@@ -407,11 +439,11 @@ impl<'a> Controller<'a> {
         intent.check(&dir)?;
         require(intent.birth == birth, "seat was replaced")?;
         let holder = identity(&dir)?;
-        if !dir.join("finished").try_exists()? {
+        if !dir.join(FINISHED).try_exists()? {
             let reply = self.exchange(&dir, &intent, Action::Stop, |_, _| Ok(()))?;
             ended(seat, &reply)?;
         }
-        let done: Status = load(&dir.join("finished"))?;
+        let done: Status = load(&dir.join(FINISHED))?;
         require(
             done.exited && done.birth == birth && done.holder == holder,
             "unconfirmed shutdown",
@@ -518,6 +550,7 @@ impl<'a> Controller<'a> {
             protocol: PROTOCOL,
             secret: load(&dir.join("secret"))?,
             action,
+            aside: self.writer.aside.load(Ordering::Relaxed),
         };
         Ok((link, holder, req))
     }
@@ -644,6 +677,11 @@ struct Seat {
     kept: Arc<Kept>,
     exit: mpsc::Receiver<()>,
     exited: bool,
+    /// Its folder.
+    dir: PathBuf,
+    /// What another user has in it, and nobody else can end. Known only when
+    /// the rest is ended.
+    others: Option<String>,
 }
 impl Seat {
     fn start(
@@ -689,7 +727,13 @@ impl Seat {
         #[cfg(windows)]
         let (pty, end_all) = pty::conpty::retained(&spec, sink)?;
         #[cfg(unix)]
-        let (pty, end_all) = pty::unix::retained(&spec, sink)?;
+        let (pty, end_all) = {
+            #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+            let started = pty::unix::retained_where(&spec, sink, fixture::ends(&gate.intent.area));
+            #[cfg(not(all(feature = "supervisor-lab", debug_assertions)))]
+            let started = pty::unix::retained(&spec, sink);
+            started?
+        };
         let pid = pty.pid();
         let shell = ProcessId {
             pid,
@@ -703,6 +747,8 @@ impl Seat {
             kept,
             exit,
             exited: false,
+            dir: gate.dir.clone(),
+            others: None,
         })
     }
     fn status(&mut self, birth: &str) -> Status {
@@ -712,32 +758,47 @@ impl Seat {
             shell: self.shell,
             birth: birth.to_owned(),
             bytes: self.bytes.load(Ordering::Relaxed),
+            ready: Some(self.kept.output.lock().unwrap().ready()),
             exited: self.exited,
         }
     }
     /// The end of the program with all that it started, and of its output.
     fn end(&mut self) -> io::Result<Option<String>> {
-        let others = (self.end_all)()?;
+        let others = (self.end_all)().inspect_err(|e| self.note_running(e))?;
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
         }
-        let pids: Vec<_> = others.iter().map(u32::to_string).collect();
-        Ok((!pids.is_empty())
-            .then(|| format!("PID {} of another user was not ended", pids.join(", "))))
+        if !others.is_empty() {
+            let pids: Vec<_> = others.iter().map(u32::to_string).collect();
+            self.others = Some(format!("PID {} of another user was not ended", pids.join(", ")));
+        }
+        Ok(self.others.clone())
+    }
+    /// For a host that has to do without this holder.
+    fn note_running(&self, why: &io::Error) {
+        let still = why.get_ref().and_then(|e| e.downcast_ref::<pty::StillRuns>());
+        let Some(pty::StillRuns(pids)) = still else {
+            return;
+        };
+        let running = pids.iter().filter_map(|&pid| Some(ProcessId { pid, created: created_at(pid)? }));
+        if let Err(e) = save(&self.dir.join(left::RUNNING), &running.collect::<Vec<_>>()) {
+            crate::log_warn!("what still runs is not on record: {e}");
+        }
     }
     fn act(
         &mut self,
         action: Action,
         birth: &str,
         host: ProcessId,
+        aside: bool,
     ) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
         let mut done = true;
         let mut witness = None;
         let mut payload = vec![];
         let mut why = None;
-        let asks = matches!(action, Action::Inspect);
+        let asks = matches!(action, Action::Inspect) && !aside;
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) | Action::Type => {
@@ -758,13 +819,14 @@ impl Seat {
                 Err(e) => (done, why) = (false, Some(e.to_string())),
             },
         }
+        let status = self.status(birth); // (It looks at the output too.)
         let output = kept.output.lock().unwrap();
         let alone = asks
             .then(|| kept.alone.lock().unwrap().tell(host))
             .flatten();
         let reply = Reply {
             away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
-            status: self.status(birth),
+            status,
             done,
             witness,
             lost: output.lost(),
@@ -921,7 +983,10 @@ pub fn run() -> io::Result<()> {
                 std::process::exit(1);
             }
         })?;
-    let mut seat: Option<Seat> = None;
+    // (Never locked while a host is waited for: the end by a request on disk
+    // does not depend on one.)
+    let seat: Arc<Mutex<Option<Seat>>> = Arc::default();
+    let mut unsaid = None;
     requests.serve(|link, peer| {
         let mut finished = false;
         let mut exchange = || -> io::Result<()> {
@@ -932,20 +997,23 @@ pub fn run() -> io::Result<()> {
             // (it can consume the exit) or dispatch a writer action.
             if let Action::Query { seat: id } = &request.action {
                 require(id == &gate.intent.seat, "wrong seat")?;
-                let active = seat
+                let (bytes, more) = seat
+                    .lock()
+                    .unwrap()
                     .as_ref()
+                    .map(|active| (active.bytes.load(Ordering::Relaxed), active.kept.more()))
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
-                let raw = active.bytes.load(Ordering::Relaxed);
-                query::reply(link, &request, raw, active.kept.more())?;
+                query::reply(link, &request, bytes, more)?;
                 return link.read_exact(&mut [0]);
             }
             gate.current(&request.generation)?;
             if matches!(request.action, Action::Detach) {
-                gate.detach(request.generation.clone(), seat.as_ref().map(|s| &*s.kept))?;
+                let kept = seat.lock().unwrap().as_ref().map(|s| s.kept.clone());
+                gate.detach(request.generation.clone(), kept.as_deref())?;
             }
             if let Action::Start(spec, keep) = &request.action {
                 require(
-                    seat.is_none() && gate.intent.host == request.generation.host,
+                    seat.lock().unwrap().is_none() && gate.intent.host == request.generation.host,
                     "duplicate launch",
                 )?;
                 // Disarm before spawning. A failed spawn ends this attempt,
@@ -955,25 +1023,52 @@ pub fn run() -> io::Result<()> {
                 let (output, typing) = channels
                     .take()
                     .ok_or_else(|| io::Error::other("no channels"))?;
+                let not_started = |e: &io::Error| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string()));
+                // (Before the program: one that nobody watches must not start.)
+                reclaim::watch(gate.clone(), birth, seat.clone()).inspect_err(not_started)?;
                 // For a host that has to do without its holder.
                 save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
-                let live = Seat::start(spec.clone(), birth, *keep, &gate, typing)
-                    .inspect_err(|e| drop(save(&gate.dir.join(NOT_STARTED), &e.to_string())))?;
-                save(&gate.dir.join(left::SHELL), &Some(live.shell))?;
-                stream::serve(gate.clone(), output, live.kept.clone())?;
-                seat = Some(live);
+                #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+                fixture::slow(&gate.intent.area, "slow-start");
+                let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing).inspect_err(not_started)?;
+                let served = save(&gate.dir.join(left::SHELL), &Some(live.shell))
+                    .and_then(|()| stream::serve(gate.clone(), output, live.kept.clone()));
+                if let Err(e) = served {
+                    live.end()?;
+                    not_started(&e);
+                    return Err(e);
+                }
+                *seat.lock().unwrap() = Some(live);
                 finished = false;
             }
             let stop = matches!(request.action, Action::Stop);
-            let (reply, payload) = seat
-                .as_mut()
-                .ok_or_else(|| io::Error::other("no active PTY"))?
-                .act(request.action, &gate.intent.birth, request.generation.host)?;
-            if stop && reply.done {
-                drop(seat.take());
-                save(&gate.dir.join("finished"), &reply.status)?;
-                finished = true;
-            }
+            let (reply, payload) = {
+                let mut seat = seat.lock().unwrap();
+                // (Without a program there is nothing to stay for.)
+                finished = stop && seat.is_none();
+                let done = seat
+                    .as_mut()
+                    .ok_or_else(|| io::Error::other("no active PTY"))?
+                    .act(request.action, &gate.intent.birth, request.generation.host, request.aside)?;
+                // (Where something of it still runs it is asked again.)
+                if stop && done.0.done {
+                    // Nothing is left to be asked for after this: the process
+                    // ends, and leaves its word behind as soon as it can.
+                    let live = seat.take().unwrap();
+                    let others = done.0.why.clone();
+                    let word = reclaim::word(&live, Reason::Asked, Outcome::Reclaimed, others);
+                    drop(live);
+                    finished = true;
+                    if let Err(e) = save(&gate.dir.join(FINISHED), &done.0.status) {
+                        unsaid = Some((done.0.status, word));
+                        return Err(e);
+                    }
+                    // (For a quit. If it fails the host sees for itself that
+                    // the seat is over.)
+                    let _ = shutdown::reclaimed(&gate.intent.area, birth, &word);
+                }
+                done
+            };
             send(link, &reply)?;
             link.write_all(&payload)?;
             // A named pipe disconnect discards unread bytes.
@@ -982,12 +1077,10 @@ pub fn run() -> io::Result<()> {
         let _ = exchange();
         finished
     });
-    #[cfg(unix)]
-    {
-        transport::cleanup(endpoint);
-        transport::cleanup(Endpoint::Output(birth));
-        transport::cleanup(Endpoint::Typing(birth));
+    if let Some((status, word)) = unsaid {
+        reclaim::say(&gate, birth, Some(&status), Some(&word));
     }
+    reclaim::leave(birth);
     Ok(())
 }
 
@@ -995,7 +1088,6 @@ pub fn run() -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// BT-003 FR-90: it may be asked again, and the seat is not given up.
     /// BT-005 FR-19: a host is told once, and whoever was there does not count
     /// as away, whether it followed or not.
     #[test]
@@ -1024,16 +1116,18 @@ mod tests {
         assert!(alone.tell(host(5)).is_none());
     }
 
-    #[test]
-    fn a_seat_whose_program_does_not_end_says_so() {
+    /// It ends when it is asked for the second time, but for two of another
+    /// user.
+    fn stubborn() -> (PathBuf, mpsc::Sender<()>, Seat) {
         let dir = env::temp_dir().join(format!("bt-seat-{}", Uuid::new_v4()));
-        fs::create_dir(&dir).unwrap();
+        fs::create_dir_all(&dir).unwrap();
         let (tx, exit) = mpsc::channel();
         let asked = AtomicU64::new(0);
-        let mut seat = Seat {
+        let seat = Seat {
             end_all: Box::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
-                0 => Err(io::Error::other("PID 7 still runs")),
-                _ => Ok(vec![8, 9]),
+                0 => Err(io::Error::other(pty::StillRuns(vec![std::process::id()]))),
+                1 => Ok(vec![8, 9]),
+                _ => Ok(vec![]), // (it was asked before)
             }),
             shell: ProcessId::current(),
             bytes: Arc::default(),
@@ -1045,17 +1139,80 @@ mod tests {
             }),
             exit,
             exited: false,
+            dir: dir.clone(),
+            others: None,
         };
-        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
+        (dir, tx, seat)
+    }
+
+    /// BT-003 FR-90: it may be asked again, and the seat is not given up.
+    #[test]
+    fn a_seat_whose_program_does_not_end_says_so() {
+        let (dir, tx, mut seat) = stubborn();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current(), false).unwrap();
         assert!(!reply.done && !reply.status.exited);
         let said = ended("a1000001", &reply).unwrap_err();
-        assert_eq!(said.to_string(), "PID 7 still runs");
+        assert!(said.to_string().ends_with(&format!("PID {}", std::process::id())), "{said}");
+        // For a host that finds this holder gone.
+        let running: Vec<ProcessId> = load(&dir.join(left::RUNNING)).unwrap();
+        assert_eq!(running, [ProcessId::current()]);
         tx.send(()).unwrap();
-        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
+        // (Of a tab that is closed: End, and then Stop.)
+        let (reply, _) = seat.act(Action::End, "birth", ProcessId::current(), false).unwrap();
+        assert!(reply.done && reply.why.is_some());
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current(), false).unwrap();
         assert!(reply.done && reply.status.exited);
         let said = reply.why.as_deref().unwrap();
         assert!(said.starts_with("PID 8, 9 of another user"), "{said}");
         ended("a1000001", &reply).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The same where the end of every terminal is asked for (BT-005 FR-21):
+    /// what is on record is what is the case, first and last.
+    #[test]
+    fn a_quit_does_not_give_up_a_seat_whose_program_does_not_end() {
+        use super::super::shutdown::{Seat as End, Target};
+        let (dir, tx, seat) = stubborn();
+        fs::create_dir(dir.join(super::super::STATE)).unwrap();
+        let (birth, me) = (Uuid::new_v4(), ProcessId::current());
+        let target = Target { seat: "a1000001".into(), birth, holder: me };
+        let request = shutdown::accept(&dir, Uuid::new_v4(), vec![target]).unwrap().remove(0);
+        let gate = Gate {
+            dir: dir.clone(),
+            intent: Intent {
+                area: dir.clone(),
+                seat: "a1000001".into(),
+                birth: birth.to_string(),
+                host: me,
+                boot: [0; 16],
+                slot: String::new(),
+                launcher: None,
+                digest: String::new(),
+                version: String::new(),
+                protocol: PROTOCOL,
+                args: vec![],
+            },
+            secret: String::new(),
+            me,
+            detached: Mutex::default(),
+            handoffs: AtomicU64::default(),
+        };
+        let mut seat = Some(seat);
+        let mut turn = || reclaim::try_out(&gate, birth, &mut seat, Reason::Saved);
+        let known = || shutdown::standing(&dir, &request).seats.remove(0).1;
+        assert!(!turn());
+        let End::Failed(first) = known() else { panic!("{:?}", known()) };
+        let why = pty::StillRuns(vec![me.pid]).to_string();
+        assert_eq!(first.outcome, Outcome::Unconfirmed(why));
+        assert!(!dir.join(FINISHED).exists());
+        tx.send(()).unwrap();
+        assert!(turn());
+        // (This process, which stands for the holder, goes on.)
+        let End::Ending(last) = known() else { panic!("{:?}", known()) };
+        assert_eq!(last.outcome, Outcome::Reclaimed);
+        assert_eq!(last.others.as_deref(), Some("PID 8, 9 of another user was not ended"));
+        assert!(dir.join(FINISHED).exists() && !turn());
         fs::remove_dir_all(&dir).unwrap();
     }
 

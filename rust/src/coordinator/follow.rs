@@ -728,6 +728,11 @@ impl Session {
         })
     }
 
+    /// Whether a page waits for the terminal's state.
+    pub(super) fn is_waited_for(&self) -> bool {
+        self.terminal.as_ref().is_some_and(|t| !t.is_served())
+    }
+
     /// Whether what `client` types goes to the program.
     pub(super) fn takes_input_of(&self, client: u64) -> bool {
         self.terminal

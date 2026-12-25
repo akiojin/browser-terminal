@@ -451,10 +451,19 @@ impl Output {
         self.finished = true;
     }
 
+    /// The place (`raw`) up to which a host that goes on from the cursor can be
+    /// given everything now.
+    pub fn ready(&self) -> u64 {
+        let from = self.place(self.cursor_at, false).from;
+        let last = self.marks.back().filter(|m| from.is_some_and(|from| m.at >= from));
+        last.map_or(0, |m| m.raw).max(self.cursor.raw)
+    }
+
     /// The program has ended, whoever has read its output or not.
     pub fn finished(&self) -> bool {
         self.finished
     }
+
     /// The host has been given the last byte there will be.
     pub fn over(&self) -> bool {
         self.finished && self.marks.back().is_none_or(|m| m.raw <= self.cursor.raw)

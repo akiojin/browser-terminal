@@ -1330,7 +1330,13 @@ fn a_page_that_waits_hears_what_becomes_of_the_tab() {
     let (_p, mut rig, _, mut page) = waits();
     rig.core.shutdown();
     let sent = page.client.as_mut().unwrap().drain();
-    assert!(matches!(&sent[..], [Outbound::Binary(_), Outbound::Close]), "{sent:?}");
+    // (It ends every terminal: the next server has another shell in the tab.)
+    let renewed = Outbound::Text(RENEWED_MSG.into());
+    assert!(matches!(&sent[..], [Outbound::Binary(_), said, Outbound::Close] if *said == renewed), "{sent:?}");
+
+    let (_p, mut rig, _, mut page) = waits();
+    assert_eq!(rig.core.stop_serving(), Some(true));
+    assert_eq!(page.client.as_mut().unwrap().drain(), [Outbound::Close]);
 
     // An update that does not come about leaves what follows the output.
     let (_p, mut rig, id, mut page) = waits();
