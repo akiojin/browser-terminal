@@ -58,6 +58,9 @@ uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+# What tokio's own signal listeners are built on: the one way to see, next
+# to them, which process sent a signal (Issue #134).
+signal-hook-registry = "1.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The tray (BT-005 FR-2), as on Windows, and what it needs of AppKit: the
