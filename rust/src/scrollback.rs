@@ -1130,6 +1130,12 @@ impl History {
         (self.len() > cap && entry <= self.len() - cap).then_some(entry)
     }
 
+    /// What is there of a control sequence that has not ended yet.
+    pub fn open_sequence(&self) -> &[u8] {
+        let begins = self.end.seq_start.checked_sub(self.base).filter(|_| self.end.state != State::Ground);
+        begins.and_then(|from| self.get(from..)).unwrap_or_default()
+    }
+
     /// Where the replay leaves frames out, what it holds after them: only
     /// that can be counted back to from its end.
     pub fn after_frames_left_out(&self, cap: usize) -> Option<&[u8]> {

@@ -483,6 +483,9 @@ impl Core {
         session.commands.feed(&bytes);
         session.bells.feed(&bytes);
         session.scrollback = History::continued(&bytes, base, cap);
+        // (What is asked by a sequence that is still open is asked when the
+        // rest of it comes: that is new, and nobody has answered it.)
+        session.asked_before = session.escapes as i64 - escapes_in(session.scrollback.open_sequence()) as i64;
         session.disk_from = disk_from;
         if saved {
             let end = base + bytes.len();

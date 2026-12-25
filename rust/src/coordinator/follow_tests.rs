@@ -1421,3 +1421,32 @@ fn what_a_kept_program_asked_before_the_crash_has_no_shell_that_is_starting() {
     rig.core.ws_input(&id, client, answer(2, b"live"));
     assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"live".to_vec())]);
 }
+
+/// The server is replaced while a question is half out. Its end is new output,
+/// and nobody has answered it. What was asked in front of it stays so.
+#[test]
+fn a_question_that_the_save_cut_in_two_is_answered() {
+    // (What can be the start of an image is not passed on yet, nor saved.)
+    let cuts = [(&b"\x1b[6"[..], &b"n"[..], -1), (b"\x1b", b"[6n", 0), (b"\x1b]11;?\x1b", b"\\", 0)];
+    for (cut, rest, before) in cuts {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        writes(&mut rig, 0, b"\x1b[5n");
+        writes(&mut rig, 0, cut);
+        save(&mut rig, &p);
+        let mut rig = after(&p, rig, here);
+        let mut page = Page::opens(&mut rig, &id);
+        page.answers(&mut rig, &id);
+        assert_eq!((&page.hello["escapes"], &page.hello["answer_after"]), (&json!(before), &json!(before)));
+        writes(&mut rig, 0, rest);
+        page.reads(&mut rig, &id);
+        let answer = |asked, data: &[u8]| WsInput { data: data.to_vec(), auto: true, asked, ..Default::default() };
+        rig.core.ws_input(&id, page.number(), answer(Some(before), b"saved"));
+        rig.core.ws_input(&id, page.number(), answer(page.escapes, b"open"));
+        rig.core.ws_input(&id, page.number(), answer(page.escapes, b"again"));
+        let last = WsInput { data: b"typed".to_vec(), ..Default::default() };
+        rig.core.ws_input(&id, page.number(), last);
+        assert_eq!(rig.ops(0, 2), [PtyOp::Write(b"open".to_vec()), PtyOp::Write(b"typed".to_vec())]);
+    }
+}

@@ -438,6 +438,18 @@ function checkAttach(slice) {
   assert.deepStrictEqual(attach({ escapes: 9, starting: true }), [7, 8, 9, 10]);
   assert.deepStrictEqual(attach({ escapes: -1 }), [0]);
   assert.deepStrictEqual(attach({ escapes: null }), [NaN], "it does not know, and says so");
+  // The state comes before a sequence that is open: the rest of it is new.
+  for (const [cut, rest, count] of [[E + "[6", "n", 1], [E + "]11;?" + E, "\\", 2]]) {
+    page.message({ type: "session", terminal: [25, 7], replay_bytes: 1, escapes: -count, answer_after: -count });
+    page.message("a" + E + "[5n");
+    page.message({ type: "terminal_state", case: 9, escapes: -count, state });
+    page.message(cut);
+    page.flush();
+    assert.deepStrictEqual(names(), []);
+    page.message(rest);
+    page.flush();
+    assert.deepStrictEqual(names(), [0]);
+  }
 }
 
 // The same by the page's own reading of its socket: the server sends the state

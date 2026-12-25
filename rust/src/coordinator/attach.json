@@ -1,5 +1,5 @@
 [
-{"type":"session","replay_bytes":180,"replay_from":0,"history_from":0,"escapes":-1,"starting":false,"answer_after":0,"terminal":[20,4]},
+{"type":"session","replay_bytes":180,"replay_from":0,"history_from":0,"escapes":-1,"starting":false,"answer_after":-1,"terminal":[20,4]},
 "これは折り返す行です。 and more\r\nこれは折り返す行です。 and more\r\nこれは折り返す行です。 and more\r\n",
 {"type":"terminal_step","what":{"size":[12,5]}},
 "\u001b[2;3Hnarrow \u001b[31mand long",
