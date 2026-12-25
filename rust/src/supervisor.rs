@@ -189,9 +189,10 @@ pub mod output;
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod shutdown;
 
-// BT-005 FR-22. The holder does not watch its login yet.
+// BT-009 FR-51/52. Followed and recorded by the writer once it retains
+// seats; until then only the tests and the comparison build it.
 #[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
-pub mod login;
+pub mod terminal;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
@@ -199,6 +200,10 @@ pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
 pub mod identity;
+
+// BT-005 FR-22. The holder does not watch its login yet.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod login;
 
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
