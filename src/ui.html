@@ -8024,8 +8024,9 @@ function connect() {
           noteHistoryRetention(msg);
         } else if (msg.type === "renewed") {
           // It gets another shell now, on somebody's word, or because
-          // nothing could keep the one that was to come: that one is gone
-          // back to, should this connection be closed for it or break.
+          // nothing could keep the one that was to come, or (after a quit)
+          // with the next server: that one is gone back to, should this
+          // connection be closed for it or break.
           if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).

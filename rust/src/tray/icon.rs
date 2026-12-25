@@ -399,6 +399,7 @@ mod tests {
             experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            running: None,
             diagnostics: None,
         };
         let icon = Icon::start(&state, |_| {}).expect("the icon starts");

@@ -70,7 +70,7 @@ fn asked_by(area: &Area, request: Request, writer: ProcessId) -> Request {
     request
 }
 fn done(reason: Reason) -> Reclaim {
-    Reclaim { reason, outcome: Outcome::Reclaimed, unsaved_bytes: 0 }
+    Reclaim { reason, outcome: Outcome::Reclaimed, unsaved_bytes: 0, others: None }
 }
 fn word_of(area: &Area, target: &Target, said: &Reclaim) -> io::Result<()> {
     reclaimed_by(target.holder, &area.0, target.birth, said)
@@ -131,8 +131,8 @@ fn an_older_shutdown_does_not_stand_in_for_this_one() {
     assert_eq!(second.targets, held);
     assert_eq!(accepted(&area, &held), second);
     // Each has its own save, and nobody speaks for the writer before.
-    assert!(saved(&area.0, &first, Save::Done).is_err());
-    saved(&area.0, &second, Save::Failed).unwrap();
+    assert!(super::saved(&area.0, &first, Save::Done, &BTreeSet::new()).is_err());
+    super::saved(&area.0, &second, Save::Failed, &BTreeSet::new()).unwrap();
     assert_eq!((standing(&area.0, &first).saved, standing(&area.0, &second).saved), (Word::None, Word::Is(Save::Failed)));
     let why = |birth| Watch::new(&area.0, birth).poll().unwrap();
     assert_eq!([why(old[1].birth), why(new[0].birth)], [Some(Reason::WriterGone), Some(Reason::Saved)]);
@@ -178,10 +178,10 @@ fn each_shutdown_has_its_own_results_and_shares_the_seats() {
     let area = Area::new();
     let targets = seats(2);
     let first = accepted(&area, &targets);
-    saved(&area.0, &first, Save::Failed).unwrap();
+    super::saved(&area.0, &first, Save::Failed, &BTreeSet::new()).unwrap();
     let second = accepted_in(Uuid::from_u128(2), &area, &targets);
     assert_ne!(first.id, second.id);
-    saved(&area.0, &second, Save::Done).unwrap();
+    super::saved(&area.0, &second, Save::Done, &BTreeSet::new()).unwrap();
     assert_eq!([&first, &second].map(|r| standing(&area.0, r).saved), [Word::Is(Save::Failed), Word::Is(Save::Done)]);
     reclaim(&area, &targets[0]).unwrap();
     word_of(&area, &targets[1], &Reclaim { outcome: Outcome::Unconfirmed("x".into()), ..done(Reason::Saved) }).unwrap();
@@ -221,7 +221,7 @@ fn two_quits_at_once_do_not_spoil_each_others_records() {
             let (area, request) = (&area, &request);
             s.spawn(move || {
                 for _ in 0..50 {
-                    saved(&area.0, request, how).unwrap();
+                    super::saved(&area.0, request, how, &BTreeSet::new()).unwrap();
                     assert!(wait(&area.0, std::slice::from_ref(request), Duration::ZERO).1.is_ok());
                 }
             });
@@ -298,7 +298,7 @@ fn what_cannot_be_relied_on_is_neither_a_request_nor_none() {
         // It does not keep the user from quitting: the seats are asked for anew.
         let again = accepted(&area, &me);
         assert_eq!(Watch::new(&area.0, me[0].birth).poll().unwrap(), None, "{name}");
-        saved(&area.0, &again, Save::Done).unwrap();
+        super::saved(&area.0, &again, Save::Done, &BTreeSet::new()).unwrap();
         assert_eq!(Watch::new(&area.0, me[0].birth).poll().unwrap(), Some(Reason::Saved), "{name}");
     }
     #[cfg(unix)]
@@ -356,7 +356,7 @@ fn a_field_more_is_read_past() {
     let file = dir(&area.0, request.id).join(SAVED);
     for (how, said) in [(Save::Done, "done"), (Save::Failed, "failed"), (Save::NotKept, "not_kept")] {
         asked_by(&area, request.clone(), request.writer);
-        saved(&area.0, &request, how).unwrap();
+        super::saved(&area.0, &request, how, &BTreeSet::new()).unwrap();
         assert_eq!(load::<serde_json::Value>(&file).unwrap(), Some(serde_json::json!({ "how": said })));
         save(&file, &serde_json::json!({ "how": said, "tabs": 3 })).unwrap();
         assert_eq!(standing(&area.0, &request).saved, Word::Is(how));
@@ -394,7 +394,7 @@ fn the_watch_goes_by_the_save_the_writers_end_or_the_grace() {
     assert_eq!(ask(&mut watch, 9011, 9999), Some((9000 + grace - 12, Reason::GraceOver)));
     // Every outcome of the save has it go ahead, a failed one too.
     for how in [Save::Done, Save::Failed, Save::NotKept] {
-        saved(&area.0, &request, how).unwrap();
+        super::saved(&area.0, &request, how, &BTreeSet::new()).unwrap();
         assert_eq!(standing(&area.0, &request).saved, Word::Is(how));
         assert_eq!(ask(&mut Watch::new(&area.0, me), 0, 0), Some((0, Reason::Saved)));
     }
@@ -428,7 +428,7 @@ fn the_seats_end_whenever_the_writer_is_lost() {
         let mut request = accepted(&area, &targets);
         let mut left = &targets[..];
         if lost_after == "some seats" {
-            saved(&area.0, &request, Save::Done).unwrap();
+            super::saved(&area.0, &request, Save::Done, &BTreeSet::new()).unwrap();
             reclaim(&area, &targets[0]).unwrap();
             left = &targets[1..];
         }
@@ -458,7 +458,7 @@ fn the_request_stays_until_every_seat_is_confirmed() {
     targets[1].holder = holder.1;
     targets[3].holder = holder.1;
     let request = accepted(&area, &targets);
-    saved(&area.0, &request, Save::Failed).unwrap();
+    super::saved(&area.0, &request, Save::Failed, &BTreeSet::new()).unwrap();
     let failed = Reclaim { outcome: Outcome::Unconfirmed("a child is left".into()), unsaved_bytes: 7, ..done(Reason::Saved) };
     reclaim(&area, &targets[0]).unwrap();
     reclaim(&area, &targets[1]).unwrap();
@@ -546,7 +546,7 @@ fn a_cleared_request_has_no_effect_on_later_starts() {
     let area = Area::new();
     let targets = seats(2);
     let request = accepted(&area, &targets);
-    saved(&area.0, &request, Save::Done).unwrap();
+    super::saved(&area.0, &request, Save::Done, &BTreeSet::new()).unwrap();
     for target in &targets {
         reclaim(&area, target).unwrap();
     }
@@ -557,7 +557,7 @@ fn a_cleared_request_has_no_effect_on_later_starts() {
     assert!(Watch::new(&area.0, targets[0].birth).poll().unwrap().is_none());
     // A late word brings nothing back.
     assert!(reclaim(&area, &targets[0]).is_err());
-    assert!(saved(&area.0, &request, Save::Done).is_err());
+    assert!(super::saved(&area.0, &request, Save::Done, &BTreeSet::new()).is_err());
     assert!(gone(&area.0, targets[0].birth, "x").is_err());
     // The next shutdown starts from nothing: no save, no seat done.
     let again = accepted(&area, &targets);
@@ -622,7 +622,7 @@ fn clearing_up_takes_nothing_from_an_open_request() {
     let bad = accepted(&area, &seats(1));
     fs::write(dir(&area.0, bad.id).join(REQUEST), "{").unwrap();
     let request = accepted(&area, &targets);
-    saved(&area.0, &request, Save::Done).unwrap();
+    super::saved(&area.0, &request, Save::Done, &BTreeSet::new()).unwrap();
     assert!(reclaim(&area, &targets[0]).is_err(), "it may be asked for there too");
     sweep(&area.0).unwrap();
     let now = standing(&area.0, &request);
