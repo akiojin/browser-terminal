@@ -268,7 +268,8 @@ impl Product {
             if Instant::now() > until {
                 let mut left = vec![];
                 everything(&area, &mut left);
-                self.wait(&format!("something was left of the terminals: {left:?}"), || false);
+                let log = fs::read_to_string(self.dir.join("log.txt")).unwrap_or_default();
+                panic!("something was left of the terminals: {left:#?}\n{log}");
             }
             thread::sleep(Duration::from_millis(50));
         }

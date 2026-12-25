@@ -195,9 +195,17 @@ thread_local! {
     static FAIL_REMOVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// How long whoever has a file open is waited for.
+const RELEASED: Duration = Duration::from_secs(2);
+
 // Windows can still deny delete sharing just after process exit. Retry
 // only the blocked operation, never replay Stop or the whole release.
 fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -> io::Result<()> {
+    remove_until(path, remove, Instant::now() + RELEASED)
+}
+/// Tried once at least.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn remove_until<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>, until: Instant) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_REMOVE.with(|p| p.borrow().as_deref() == Some(path)) {
         return Err(io::Error::other("injected removal failure"));
@@ -206,12 +214,11 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
     #[cfg(windows)]
     let result = {
         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-        let deadline = Instant::now() + Duration::from_secs(2);
         let mut result = result;
         while result
             .as_ref()
             .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
-            && Instant::now() < deadline
+            && Instant::now() < until
         {
             thread::sleep(Duration::from_millis(25));
             result = remove(path);
@@ -376,34 +383,32 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// What was recorded of a start of which nothing is left: its recovery record
-/// and the states of its terminal, which hold what its screen showed. All of
-/// them were written a moment ago, and on Windows another program (a virus
+/// What was recorded of a start of which nothing is left: the states of its
+/// terminal, which hold what its screen showed, and its recovery record. The
+/// newest were written a moment ago, and on Windows another program (a virus
 /// scanner) may have one open just then: nobody comes back for it before the
-/// next host. An error: the record is still there.
+/// next host. An error: the record is still there, as far as can be told.
 pub(in super::super) fn forget_records(records: &Path, birth: Uuid) -> io::Result<()> {
-    let entries = match fs::read_dir(records) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        entries => entries?,
-    };
-    let (prefix, mut left) = (format!("{birth}."), Ok(()));
-    for entry in entries {
-        let path = entry?.path();
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        match remove_released(&path, fs::remove_file) {
-            Err(e) if path.symlink_metadata().is_ok() => match name.ends_with(".json") {
-                true => left = Err(e),
-                false => crate::log_warn!("what was recorded of a terminal stays for now: {e}"),
-            },
-            _ => {}
-        }
+    let until = Instant::now() + RELEASED;
+    let stays = |e| crate::log_warn!("what was recorded of a terminal stays for now: {e}");
+    let (prefix, record) = (format!("{birth}."), format!("{birth}.json"));
+    let names = fs::read_dir(records).into_iter().flatten().flatten().map(|entry| entry.file_name());
+    // (All of them first: the directory changes below.)
+    let names: Vec<_> = names.filter(|name| name.to_str().is_some_and(|n| n.starts_with(&prefix) && n != record)).collect();
+    for name in names {
+        let _ = missing_is_fine(remove_until(&records.join(name), fs::remove_file, until)).map_err(stays);
     }
-    // (Another start may be about to write its own there.)
-    let _ = remove_if_empty(records);
-    left
+    let done = missing_is_fine(remove_until(&records.join(record), fs::remove_file, until));
+    forget_visitors(records);
+    // (Not where there is anything of another start.)
+    if fs::read_dir(records).is_ok_and(|mut left| left.next().is_none()) {
+        let removed = missing_is_fine(remove_until(records, fs::remove_dir, until));
+        let _ = removed.or_else(|e| if e.kind() == io::ErrorKind::DirectoryNotEmpty { Ok(()) } else { Err(e) }).map_err(stays);
+    }
+    done
+}
+fn missing_is_fine(removed: io::Result<()>) -> io::Result<()> {
+    removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
@@ -548,6 +553,24 @@ mod tests {
         forget_records(&records, other).unwrap();
         assert!(!records.exists());
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_record_that_stays_is_an_error() {
+        let records = env::temp_dir().join(Uuid::new_v4().to_string());
+        let birth = Uuid::new_v4();
+        let of = |name| records.join(format!("{birth}.{name}"));
+        for (stays, goes) in [("json", "7-9.state"), ("7-9.state", "json")] {
+            fs::create_dir_all(&records).unwrap();
+            fs::write(of(stays), b"").unwrap();
+            fs::write(of(goes), b"").unwrap();
+            FAIL_REMOVE.set(Some(of(stays)));
+            assert_eq!(forget_records(&records, birth).is_err(), stays == "json");
+            FAIL_REMOVE.set(None);
+            assert_eq!((of(stays).exists(), of(goes).exists()), (true, false));
+            forget_records(&records, birth).unwrap();
+            assert!(!records.exists());
+        }
     }
 
     #[cfg(unix)]
