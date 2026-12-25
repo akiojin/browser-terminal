@@ -4,7 +4,7 @@
 //! may take long, so that a seat that does not answer keeps nobody else
 //! waiting. What is typed goes over the seat's own connection (`Typing`), on
 //! the thread that every PTY has for it.
-use super::holder::{forget_visitors, handoff, left::Now, no_holder, Controller, Status, Typing};
+use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
 use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
@@ -291,9 +291,11 @@ impl PtyBackend for Backend {
         let _ = std::fs::remove_dir(&host.records);
         let _ = std::fs::remove_dir(host.records.parent().unwrap());
         let left = found.into_iter().map(|found| {
+            let mut away = None;
             let now = match (found.now, found.birth) {
                 (Now::Gone, _) => LeftNow::Gone,
-                (Now::Here(status), Some(birth)) => {
+                (Now::Here(status, since), Some(birth)) => {
+                    away = since;
                     let (ops, rx) = mpsc::channel();
                     let seat = Arc::new(Seat {
                         host: host.clone(),
@@ -318,12 +320,13 @@ impl PtyBackend for Backend {
                     seats.insert(found.seat.clone(), seat.clone());
                     LeftNow::Here(seat)
                 }
-                (Now::Here(_), None) => LeftNow::Unsure("it has no identity".into()),
+                (Now::Here(..), None) => LeftNow::Unsure("it has no identity".into()),
                 (Now::Unsure(why), _) => LeftNow::Unsure(why),
             };
             Ok(Left {
                 id: found.seat,
                 now,
+                away,
             })
         });
         left.collect()
@@ -463,7 +466,7 @@ impl Seat {
             WITHOUT
         };
         *self.host.without.lock().unwrap() = bare.then(|| Instant::now() + wait);
-        let late = begun.as_ref().err().map(io::Error::to_string);
+        let late = begun.as_ref().err().map(silent);
         if let Some(why) = late.as_ref().filter(|_| bare) {
             let id = &self.id;
             crate::log_warn!("terminal {id}: nothing can keep it, so it ends with bt: {why}");

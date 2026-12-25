@@ -567,6 +567,7 @@ mod tests {
         let base = || {
             vec![
                 (OsString::from("No_Color"), OsString::from("1")),
+                (OsString::from("BT_LAUNCHER_VERSION"), OsString::from("1")),
                 (OsString::from("NO_COLOR_SCHEME"), OsString::from("kept")),
                 (OsString::from("A"), OsString::from("1")),
             ]

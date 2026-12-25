@@ -173,6 +173,10 @@ impl Core {
             return Err(Error::Unavailable);
         }
         let session = &mut self.sessions[index];
+        // (Typed for the shell before, which never came to it.)
+        if session.owes_input() {
+            session.note(EARLY_LOST, self.cfg.scrollback_cap);
+        }
         session.generation = generation;
         session.apply_launch(launch.as_ref());
         session.cwd = cwd.to_string_lossy().into_owned();

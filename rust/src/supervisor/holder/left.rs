@@ -4,7 +4,7 @@
 //! seats can be. Nothing that still runs is touched. A seat of which nothing
 //! runs any more is cleared away here.
 use super::*;
-use crate::session_lock::Lock;
+use crate::{pty::Away, session_lock::Lock};
 
 /// In the seat's folder: which process the PTY was started with; null from
 /// just before that. Without it there never was a program.
@@ -18,7 +18,7 @@ pub(super) const SILENT: &str = "the process that keeps its terminal does not an
 
 pub enum Now {
     /// The holder answers, and takes this host as its writer.
-    Here(Status),
+    Here(Status, Option<Away>),
     /// Neither the holder nor anything it had started runs any more.
     Gone,
     /// Why nothing may be started in its place.
@@ -106,7 +106,7 @@ impl Controller<'_> {
         }
         match self.look(seat).now {
             Now::Gone => Ok(()),
-            Now::Here(_) => Err(io::Error::other("its holder answers")),
+            Now::Here(..) => Err(io::Error::other("its holder answers")),
             Now::Unsure(why) => Err(io::Error::other(why)),
         }
     }
@@ -175,8 +175,22 @@ impl Controller<'_> {
             return gone(nobody, nobody);
         };
         if holder.is_running() {
-            match self.request(&dir, &intent, Action::Inspect) {
-                Ok(status) => return Ok(Now::Here(status)),
+            // (The request makes this host the last one.)
+            let last = load::<Option<Generation>>(&dir.join("generation"));
+            let last = last.ok().flatten().map(|generation| generation.host);
+            match self.exchange(&dir, &intent, Action::Inspect, |_, _| Ok(())) {
+                Ok(Reply {
+                    status, away_ms, ..
+                }) => {
+                    let away = away_ms.filter(|_| last != Some(ProcessId::current()));
+                    let since = |ms| SystemTime::now().checked_sub(Duration::from_millis(ms));
+                    let away = away.and_then(since).map(|since| Away {
+                        since,
+                        let_go: last.is_none(),
+                        over: status.exited,
+                    });
+                    return Ok(Now::Here(status, away));
+                }
                 // (It may have gone just now.)
                 Err(_) if holder.is_running() => return Err(io::Error::other(SILENT)),
                 Err(_) => {}
@@ -200,12 +214,17 @@ impl Controller<'_> {
     }
 }
 
-/// For a person: what the system calls an error says little.
+/// For a person: what the system calls an answer that did not come says little.
+pub(in crate::supervisor) fn silent(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SILENT.into(),
+        _ => e.to_string(),
+    }
+}
+
+/// The same for what is found of an earlier host.
 pub(super) fn said(e: &io::Error) -> String {
-    if matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) {
+    if silent(e) == SILENT {
         return SILENT.into();
     }
     let kind = matches!(

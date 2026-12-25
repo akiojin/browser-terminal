@@ -49,15 +49,15 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
         (time, output.attach(from))
     };
     // Until this host stops answering.
-    struct Here<'a>(&'a Kept);
+    struct Here<'a>(&'a Kept, u64);
     impl Drop for Here<'_> {
         fn drop(&mut self) {
-            *self.0.alone.lock().unwrap() = Some(SystemTime::now());
+            self.0.alone.lock().unwrap().leaves(self.1);
         }
     }
     let _here = attached.then(|| {
-        *kept.alone.lock().unwrap() = None;
-        Here(kept)
+        let mut alone = kept.alone.lock().unwrap();
+        Here(kept, alone.follows(request.generation.host))
     });
     send(link, &attached)?;
     link.read_exact(&mut [0])?;

@@ -208,7 +208,14 @@ struct Reply {
     payload: u32,
     /// What could not be ended.
     why: Option<String>,
+    /// How long no host has followed the output.
+    #[serde(default)]
+    away_ms: Option<u64>,
 }
+
+/// So long a new terminal waits for its holder, at the most: the system may
+/// look into a program that it has not seen before it runs.
+const FIRST_ANSWER: Duration = Duration::from_secs(10);
 
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
@@ -474,12 +481,20 @@ impl<'a> Controller<'a> {
     ) -> io::Result<(transport::Link, ProcessId, Request)> {
         intent.check(dir)?;
         let holder = identity(dir)?;
-        let deadline = Instant::now() + spawn::RELAY_TIMEOUT;
+        // (A tab waits for a new one, and gets its shell without it.)
+        let new = matches!(action, Action::Start(..));
+        let limit = if new { FIRST_ANSWER } else { spawn::RELAY_TIMEOUT };
+        let deadline = Instant::now() + limit;
         let link = loop {
             require(holder.is_running(), "holder unavailable")?;
             match transport::connect(endpoint, holder.pid) {
                 Ok(link) => break link,
                 Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                Err(e) if new => {
+                    return Err(io::Error::other(format!(
+                        "its holder did not answer: {e}"
+                    )));
+                }
                 Err(e) => return Err(e),
             }
         };
@@ -569,15 +584,44 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
-    /// Since when no host has followed the output. A host always does,
-    /// until it has read the end.
-    alone: Mutex<Option<SystemTime>>,
+    alone: Mutex<Alone>,
+}
+
+/// Since when no host was there, as far as the next one is told (BT-005 FR-19).
+#[derive(Default)]
+struct Alone {
+    /// The host that follows the output, and which of its streams that is.
+    follower: Option<(u64, ProcessId)>,
+    streams: u64,
+    since: Option<SystemTime>,
+}
+impl Alone {
+    fn follows(&mut self, host: ProcessId) -> u64 {
+        self.streams += 1;
+        self.follower = Some((self.streams, host));
+        self.since = None;
+        self.streams
+    }
+    /// (That may be noticed when the next host is there already.)
+    fn leaves(&mut self, stream: u64) {
+        if self.follower.take_if(|(of, _)| *of == stream).is_some() {
+            self.since = Some(SystemTime::now());
+        }
+    }
+    /// Told once: a host that knows of it and does not follow, as with a tab on
+    /// hold, was there all the same.
+    fn tell(&mut self, host: ProcessId) -> Option<SystemTime> {
+        match self.follower.take_if(|(_, of)| *of != host) {
+            Some(_) => Some(SystemTime::now()),
+            None => self.since.take(),
+        }
+    }
 }
 impl Kept {
     /// For the read-only query: nothing of it is consumed.
     fn more(&self) -> query::More {
         let output = self.output.lock().unwrap();
-        let alone = *self.alone.lock().unwrap();
+        let alone = self.alone.lock().unwrap().since;
         query::More {
             exited: Some(output.finished()),
             lost: Some(output.lost()),
@@ -613,7 +657,10 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
-            alone: Mutex::new(Some(SystemTime::now())),
+            alone: Mutex::new(Alone {
+                since: Some(SystemTime::now()),
+                ..Default::default()
+            }),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -672,12 +719,18 @@ impl Seat {
         Ok((!pids.is_empty())
             .then(|| format!("PID {} of another user was not ended", pids.join(", "))))
     }
-    fn act(&mut self, action: Action, birth: &str) -> io::Result<(Reply, Vec<u8>)> {
+    fn act(
+        &mut self,
+        action: Action,
+        birth: &str,
+        host: ProcessId,
+    ) -> io::Result<(Reply, Vec<u8>)> {
         let kept = self.kept.clone();
         let mut done = true;
         let mut witness = None;
         let mut payload = vec![];
         let mut why = None;
+        let asks = matches!(action, Action::Inspect);
         match action {
             Action::Start(..) | Action::Inspect | Action::Detach => {}
             Action::Query { .. } | Action::Follow(_) | Action::Type => {
@@ -699,7 +752,11 @@ impl Seat {
             },
         }
         let output = kept.output.lock().unwrap();
+        let alone = asks
+            .then(|| kept.alone.lock().unwrap().tell(host))
+            .flatten();
         let reply = Reply {
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
             status: self.status(birth),
             done,
             witness,
@@ -903,7 +960,7 @@ pub fn run() -> io::Result<()> {
             let (reply, payload) = seat
                 .as_mut()
                 .ok_or_else(|| io::Error::other("no active PTY"))?
-                .act(request.action, &gate.intent.birth)?;
+                .act(request.action, &gate.intent.birth, request.generation.host)?;
             if stop && reply.done {
                 drop(seat.take());
                 save(&gate.dir.join("finished"), &reply.status)?;
@@ -931,6 +988,34 @@ mod tests {
     use super::*;
 
     /// BT-003 FR-90: it may be asked again, and the seat is not given up.
+    /// BT-005 FR-19: a host is told once, and whoever was there does not count
+    /// as away, whether it followed or not.
+    #[test]
+    fn only_the_time_without_any_host_is_told() {
+        let host = |pid| ProcessId { pid, created: 1 };
+        let mut alone = Alone {
+            since: Some(SystemTime::now()),
+            ..Default::default()
+        };
+        assert!(alone.tell(host(1)).is_some());
+        assert!(alone.tell(host(1)).is_none());
+        let first = alone.follows(host(1));
+        assert!(alone.tell(host(1)).is_none());
+        // Another connection of the same host.
+        let second = alone.follows(host(1));
+        alone.leaves(first);
+        assert!(alone.since.is_none());
+        alone.leaves(second);
+        // It only holds the tab, and is lost too.
+        assert!(alone.tell(host(2)).is_some());
+        assert!(alone.tell(host(3)).is_none());
+        // The next one is there before it is noticed that the last has gone.
+        let last = alone.follows(host(3));
+        assert!(alone.tell(host(4)).is_some());
+        alone.leaves(last);
+        assert!(alone.tell(host(5)).is_none());
+    }
+
     #[test]
     fn a_seat_whose_program_does_not_end_says_so() {
         let dir = env::temp_dir().join(format!("bt-seat-{}", Uuid::new_v4()));
@@ -953,12 +1038,12 @@ mod tests {
             exit,
             exited: false,
         };
-        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
         assert!(!reply.done && !reply.status.exited);
         let said = ended("a1000001", &reply).unwrap_err();
         assert_eq!(said.to_string(), "PID 7 still runs");
         tx.send(()).unwrap();
-        let (reply, _) = seat.act(Action::Stop, "birth").unwrap();
+        let (reply, _) = seat.act(Action::Stop, "birth", ProcessId::current()).unwrap();
         assert!(reply.done && reply.status.exited);
         let said = reply.why.as_deref().unwrap();
         assert!(said.starts_with("PID 8, 9 of another user"), "{said}");
