@@ -96,6 +96,10 @@ fn audit() -> io::Result<AuditInfo> {
     }
 }
 
+pub fn is_ending() -> bool {
+    false
+}
+
 pub fn current() -> io::Result<Login> {
     match audit()?.session {
         n if n > 0 => Ok(Login {
