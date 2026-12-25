@@ -7106,22 +7106,24 @@ document.getElementById("errdismiss").onclick = () => applyErrorBar("");
 // counted here.
 const updbar = document.getElementById("updbar");
 const updtext = document.getElementById("updtext");
-let updateNotice = null; // { version, until } while an update is announced
+let updateNotice = null; // { version, until, ends } while an update is announced
 let updateNoticeTimer = null;
-function updateNoticeText(version, seconds) {
-  return "Updating to v" + version + " in " + seconds + " s. Running programs end; every open tab comes back with a fresh shell.";
+function updateNoticeText(version, seconds, ends) {
+  return "Updating to v" + version + " in " + seconds + " s. " + (ends ?
+    "Running programs end; every open tab comes back with a fresh shell." :
+    "Running programs keep running; this page connects again by itself.");
 }
 function showUpdateNotice() {
   const left = updateNotice ? Math.max(0, Math.ceil((updateNotice.until - performance.now()) / 1000)) : 0;
   updbar.classList.toggle("show", !!updateNotice);
-  if (updateNotice) updtext.textContent = updateNoticeText(updateNotice.version, left);
+  if (updateNotice) updtext.textContent = updateNoticeText(updateNotice.version, left, updateNotice.ends);
 }
 function noteUpdateNotice(msg) {
   // `msg`: the server's notice, or null when it is over (cancelled, or
   // the update is being applied now).
   if (updateNoticeTimer) { clearInterval(updateNoticeTimer); updateNoticeTimer = null; }
   const seconds = msg ? Number(msg.seconds) : NaN;
-  updateNotice = msg && Number.isFinite(seconds) ? { version: String(msg.version || ""), until: performance.now() + seconds * 1000 } : null;
+  updateNotice = msg && Number.isFinite(seconds) ? { version: String(msg.version || ""), until: performance.now() + seconds * 1000, ends: msg.ends !== false } : null;
   if (updateNotice) updateNoticeTimer = setInterval(showUpdateNotice, 1000);
   showUpdateNotice();
 }
