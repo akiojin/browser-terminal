@@ -17,3 +17,4 @@ shell32.dll
 user32.dll
 winhttp.dll
 ws2_32.dll
+wtsapi32.dll
