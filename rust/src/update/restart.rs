@@ -31,7 +31,9 @@ const FORMAT: u32 = 1;
 /// For the successor to be started and to say that it can go on.
 const READY: Duration = Duration::from_secs(20);
 /// For the predecessor to be gone: its clients are told, its log is written.
-const LEAVES: Duration = Duration::from_secs(60);
+/// It has handed over everything. If it takes long all the same, somebody has
+/// to be there when it goes: what is kept would run on without a server.
+const LEAVES: Duration = super::trial::PREDECESSOR_LATE_WAIT;
 /// For what looks like a held restore to be one.
 const HELD: Duration = Duration::from_secs(5);
 
@@ -135,17 +137,26 @@ pub async fn restart(host: Option<Arc<UpdateHost>>, coordinator: &Coordinator) -
 
 /// The host's side, with the sessions saved and the seats surrendered.
 /// `Ok`: the successor waits for this process to be gone. `Err`: there is
-/// none, and the caller takes up service again.
-pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String]) -> Result<(), String> {
+/// none, and the caller takes up service again. `asked`: whether this process
+/// is to end everything. That is on record as soon as there is an order,
+/// since the system may not leave it the time for a last act.
+pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String], asked: &dyn Fn() -> bool) -> Result<(), String> {
     let order_file = order_path(install);
     let ready_file = ready_path(install);
     let mut successor: Option<ProcessId> = None;
+    let mut told = false;
+    let mut tell = || {
+        if !told && asked() {
+            told = pass_on_quit(install).is_ok();
+        }
+    };
     let mut attempt = || -> Result<(), String> {
         let order = Order { format: FORMAT, id: uuid::Uuid::new_v4().to_string(), version: build::version().into(), predecessor: ProcessId::current() };
         for old in [&ready_file, &quit_path(install)] {
             let _ = std::fs::remove_file(old);
         }
         write_atomically(&order_file, &serde_json::to_vec(&order).expect("plain data")).map_err(|e| format!("the restart could not be recorded: {e}"))?;
+        tell();
         let mut all = vec![SUCCESSOR_ARG.to_string(), order.id.clone()];
         all.extend(args.iter().cloned());
         let spec = spawn::Spec {
@@ -161,6 +172,7 @@ pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String]) -> Resu
         successor = Some(process);
         let deadline = Instant::now() + READY;
         loop {
+            tell();
             let ready = std::fs::read(&ready_file).ok().and_then(|bytes| serde_json::from_slice::<Ready>(&bytes).ok());
             if let Some(ready) = ready.filter(|ready| ready.id == order.id && ready.process == process) {
                 return ready.refused.map_or(Ok(()), |why| Err(format!("the successor cannot take over: {why}")));
@@ -179,6 +191,7 @@ pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String]) -> Resu
     if result.is_err() {
         // Without the order it does not go on, should it outlive this.
         let _ = std::fs::remove_file(&order_file);
+        let _ = std::fs::remove_file(quit_path(install));
         if let Some(process) = successor {
             process.kill();
         }
@@ -186,9 +199,13 @@ pub fn hand_over(install: &Path, slot: selection::Slot, args: &[String]) -> Resu
     result
 }
 
-/// The predecessor's last act, if it was asked to end everything while it
-/// was handing over. It has surrendered the seats: the successor ends them.
+/// The predecessor was asked to end everything while it was handing over. It
+/// has surrendered the seats: the successor ends them. Said when it is asked,
+/// and again as its last act: there may have been no order yet.
 pub fn pass_on_quit(install: &Path) -> std::io::Result<()> {
+    // (The file beside it is one per process.)
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
     let order = std::fs::read(order_path(install))?;
     write_atomically(&quit_path(install), &order)
 }
@@ -211,6 +228,7 @@ pub fn take_turn(install: &Path, id: &str, able: Result<(), String>) -> Result<b
     let order = read(&order_file)?.filter(|order| order.id == id && order.format == FORMAT && order.version == build::version());
     let order = order.ok_or("this is not the order of a restart of this install")?;
     build::die_at("successor:before-ready");
+    super::trial::wait_at(install, "successor:before-ready");
     let ready = Ready { id: order.id.clone(), process: ProcessId::current(), refused: able.clone().err() };
     write_atomically(&ready_path(install), &serde_json::to_vec(&ready).expect("plain data")).map_err(|e| format!("cannot answer the predecessor: {e}"))?;
     able?;
@@ -336,7 +354,7 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
         }
     }
     // Somebody can have asked for the end of all meanwhile: then this is it.
-    Err("no server serves in its place yet. The restart itself ends no kept session, but a quit in the meantime does; `supervisor list` shows what is there. If no server comes, start it".into())
+    Err("no server serves in its place yet. The restart itself ends no kept session, but a quit in the meantime does; `supervisor list` shows what is there. The next one waits up to 10 minutes for the one before it to be gone; if none comes after that, start it".into())
 }
 
 /// `restart` as the first argument: answer it and exit.

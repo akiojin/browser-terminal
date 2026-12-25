@@ -844,6 +844,7 @@ const PROCESS_CHECKS = [
           const arm = armInterrupt({ count: presses, gapMs });
           let sent;
           let info;
+          let served = false;
           // When the restore was over, as a client sees it: the server
           // answers 503 until then. Each probe is kept with the time it was sent.
           const probes = [];
@@ -876,6 +877,10 @@ const PROCESS_CHECKS = [
               const served = await pollFor(() => probes.some((p) => p.status === 200), (ok) => ok, 30000);
               assert(served.ok, `${round}: the restore never finished: ${JSON.stringify(probes.slice(-5))}`);
             }
+            // What was answered by now was answered before the Ctrl+C. (One
+            // that is only asked by now can get its 200 after it: a restore
+            // that the Ctrl+C cut short is over as well. Seen on CI.)
+            served = probes.some((p) => p.status === 200);
             sent = await arm.fire(server.child.pid);
             info = await Promise.race([server.exited, sleep(20000).then(() => null)]);
             probing = false;
@@ -927,7 +932,6 @@ const PROCESS_CHECKS = [
           // asked for (BT-002 FR-49): the others are as they were.
           const now = st.sessions.map((r) => markersIn(r.bytes));
           const got = now.map((m, i) => m - marks[i]);
-          const served = before.some((p) => p.status === 200);
           assert(got.every((g, i) => (g === 0 || g === 1) && g <= (got[i - 1] ?? 1)), `${round}: markers before ${marks}, after ${now}`);
           assert(!served || got.every((g) => g === 1), `${round}: the restore was over, but not all of them were restored: ${marks}, then ${now}`);
           marks = now;
