@@ -153,10 +153,11 @@ test("Alt+Shift+F opens the list; Up and Down choose, a click goes, Esc leaves t
   await page.keyboard.press("ArrowUp");
   expect(await pickedId(page), "and round the start").toBe(ids[2]);
   expect(await page.locator("#tabsq").getAttribute("aria-activedescendant")).toBe("tpick-" + ids[2]);
-  // By the number; two words must both be there.
+  // By the label; two words must both be there. (Not by the number alone: the
+  // filter looks in the directory too, whose random name can hold a digit.)
   // (The labels go on counting over the tests: ask the server for them.)
-  const number = (await labelOf(ids[2])).replace("shell-", "");
-  await page.locator("#tabsq").fill("shell " + number);
+  const label = await labelOf(ids[2]); // "shell-6"
+  await page.locator("#tabsq").fill(`three ${label}`);
   await expect(picks(page)).toHaveCount(1);
   expect(await pickedId(page)).toBe(ids[2]);
   await page.locator("#tabsq").fill("three nosuchword");
