@@ -37,12 +37,17 @@ http.createServer((req, res) => {
       env.PATH = process.env.NODE_STUB_STATE;
       flags.push('--node', process.execPath);
     }
+    // Another `node`, which hosts nobody.
+    const other = mode === 'late' && require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
     const child = require('child_process').execFile(installer, [...args, ...flags], { env, timeout: 60000 },
-      (error, stdout, stderr) => console.log(JSON.stringify({ code: error ? error.code : 0, stdout, stderr })));
+      (error, stdout, stderr) => {
+        if (other) other.kill();
+        console.log(JSON.stringify({ code: error ? error.code : 0, stdout, stderr }));
+      });
     child.stdin.end();
     // Simulate an unrelated answer at step 1 only. The next look sees
     // the real server (with or without pid) in time for step 4.
-    if (mode === 'late') firstPid = child.pid;
+    if (other) firstPid = other.pid;
   });
   process.stdin.on('end', () => process.exit(0));
 });

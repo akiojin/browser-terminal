@@ -1,4 +1,4 @@
-//! Installing, and the switch from the Node version (BT-007, version 5).
+//! Installing, and the switch from the Node version (BT-007).
 //!
 //! The installer is the product itself: [`run`] is `browser-terminal
 //! install`, a first install or the switch — one procedure of seven steps
@@ -22,13 +22,16 @@
 //! * [`registrations`] — what is registered for the login, looked at
 //!   directly, in every form the Node version can have used;
 //! * [`upgrade`] — an install of another version of the Rust product:
-//!   what the installer finds there and says (FR-19 – FR-26).
+//!   what the installer finds there and says (FR-19 – FR-26);
+//! * [`loose`] — a copy of the Rust product in no install, which the login
+//!   starts directly: moved into one (FR-30 – FR-32).
 //!
 //! Nothing here changes the Node version's files (FR-17) or writes into
 //! the config directory.
 
 pub mod backup;
 pub mod embedded;
+pub mod loose;
 pub mod node;
 pub mod place;
 pub mod probe;

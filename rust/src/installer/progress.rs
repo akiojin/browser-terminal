@@ -9,9 +9,11 @@
 //! (`<install>/switch.json`); nothing is written into the config
 //! directory (FR-17). It holds paths and states, nothing secret.
 //!
-//! How things were at the beginning is recorded ONCE and kept: a run
-//! that goes on after the Node version was stopped would otherwise find
-//! it "not running" and, on a failure, leave it stopped.
+//! How things were at the beginning is recorded before the stop and kept: a
+//! run that goes on after the Node version was stopped would otherwise find
+//! it "not running" and, on a failure, leave it stopped. It is looked at
+//! again only where nothing was stopped yet or the Node version serves (again)
+//! (FR-34): then what is seen IS the state to go back to.
 
 use serde::{Deserialize, Serialize};
 use std::io;
