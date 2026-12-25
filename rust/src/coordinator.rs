@@ -2010,9 +2010,12 @@ impl Core {
         }
         for session in &self.sessions {
             let Some((id, end)) = ends.iter().find(|(id, _)| *id == session.id) else { continue };
+            // (No program that is known: there is nothing to be missing yet.)
+            let runs = session.alive && session.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some());
             let line = match end.map(|end| self.not_taken(id, end)) {
                 Some(0) => continue,
-                Some(lost) => format!("quit: the last {lost} bytes of output did not come in time and are not saved"),
+                Some(lost) => format!("quit: at least the last {lost} bytes of output did not come in time and are not saved"),
+                None if !runs => continue,
                 None => "quit: the process that keeps the terminal did not answer; its last output may be missing".to_owned(),
             };
             crate::log_warn!("terminal {id}: {line}");

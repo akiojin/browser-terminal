@@ -781,16 +781,18 @@ fn it_is_known_whether_a_holder_has_more() {
 /// What did not come in time is on record, and only that.
 #[test]
 fn a_quit_says_what_did_not_come() {
-    for (more, answers, line) in [
-        (&b""[..], true, None),
-        (b"more", true, Some("the last 4 bytes of output did not come in time")),
-        (b"", false, Some("did not answer; its last output may be missing")),
+    for (more, answers, starting, line) in [
+        (&b""[..], true, false, None),
+        (b"", false, true, None),
+        (b"more", true, false, Some("at least the last 4 bytes of output did not come in time")),
+        (b"", false, false, Some("did not answer; its last output may be missing")),
     ] {
         let p = Persisted::new();
         let (mut rig, id) = at_work(&p);
         save(&mut rig, &p);
         let holder = holder(&rig, 0);
         holder.output.lock().unwrap().push(more);
+        holder.starting.store(starting, Ordering::Relaxed);
         let end = holder.output.lock().unwrap().reaches();
         let (reply, _said) = oneshot::channel();
         rig.core.handle(Command::Shutdown { ends: vec![(id, answers.then_some(end))], reply });
