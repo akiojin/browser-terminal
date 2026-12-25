@@ -307,6 +307,8 @@ struct World {
     /// test runs, to another world's product — and that one is not this
     /// world's to end.
     seen: Mutex<Vec<ProcessId>>,
+    /// What every host that was started has said.
+    said: Mutex<Vec<Arc<Mutex<Vec<String>>>>>,
 }
 
 fn free_port() -> u16 {
@@ -388,7 +390,7 @@ impl World {
             ),
         )
         .unwrap();
-        World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default() }
+        World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default(), said: Mutex::default() }
     }
 
     fn env(&self) -> Vec<(String, String)> {
@@ -463,6 +465,7 @@ impl World {
             .spawn()
             .unwrap();
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        self.said.lock().unwrap().push(lines.clone());
         for stream in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
             let lines = lines.clone();
             std::thread::spawn(move || {
@@ -509,13 +512,20 @@ impl World {
 
     /// Wait until `version` serves sessions; returns its pid.
     fn wait_serving(&self, version: &str) -> u32 {
-        let mut pid = 0;
-        wait_for(&format!("v{version} to serve sessions"), Duration::from_secs(90), || {
-            let Some((answering, answering_pid)) = self.who() else { return false };
-            pid = answering_pid;
-            answering == version && self.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
-        });
-        pid
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let who = self.who();
+            if let Some((_, pid)) = who.as_ref().filter(|(answering, _)| answering == version) {
+                if self.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200) {
+                    return *pid;
+                }
+            }
+            if Instant::now() >= deadline {
+                let said: Vec<_> = self.said.lock().unwrap().iter().map(|lines| lines.lock().unwrap().join("\n")).collect();
+                panic!("timed out waiting for v{version} to serve sessions; there is {who:?}\n{}\n{}", said.join("\n--- the next host\n"), self.trial_log());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn wait_nobody_answers(&self) {
