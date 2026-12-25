@@ -254,6 +254,9 @@ struct Page {
     /// What the terminal was sent (the replay, then the output).
     bytes: Arc<Mutex<Vec<u8>>>,
     closed: Arc<Mutex<bool>>,
+    // (Used where terminals are kept.)
+    #[allow(dead_code)]
+    out: TcpStream,
 }
 
 impl Page {
@@ -263,6 +266,24 @@ impl Page {
 
     fn closed(&self) -> bool {
         *self.closed.lock().unwrap()
+    }
+
+    /// Say something to the server, as a page does.
+    #[allow(dead_code)]
+    fn say(&self, what: &Value) {
+        let text = what.to_string();
+        let mut frame = vec![0x81];
+        match u16::try_from(text.len()).unwrap() {
+            short @ ..126 => frame.push(0x80 | short as u8),
+            long => {
+                frame.push(0x80 | 126);
+                frame.extend(long.to_be_bytes());
+            }
+        }
+        // (A client masks what it sends: with zeros, here.)
+        frame.extend([0; 4]);
+        frame.extend_from_slice(text.as_bytes());
+        (&self.out).write_all(&frame).unwrap();
     }
 }
 
@@ -684,6 +705,7 @@ impl World {
         let status: u16 = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let (texts, closed): (Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) = Default::default();
         let bytes: Arc<Mutex<Vec<u8>>> = Default::default();
+        let out = stream.try_clone().unwrap();
         if status == 101 {
             let (texts, closed, bytes) = (texts.clone(), closed.clone(), bytes.clone());
             std::thread::spawn(move || {
@@ -721,7 +743,7 @@ impl World {
                 *closed.lock().unwrap() = true;
             });
         }
-        Page { status, texts, bytes, closed }
+        Page { status, texts, bytes, closed, out }
     }
 
     /// Ask the host to apply, the way a client does: first for what there

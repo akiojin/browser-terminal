@@ -378,7 +378,7 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 11] = [
+const FILES: [&str; 12] = [
     "secret",
     "generation",
     "startup",
@@ -386,6 +386,7 @@ const FILES: [&str; 11] = [
     LOGIN_END,
     left::SHELL,
     left::LOCK,
+    left::ANSWERED,
     left::RUNNING,
     "finished",
     "result",
@@ -608,6 +609,7 @@ mod tests {
             LOGIN_END,
             left::SHELL,
             left::LOCK,
+            left::ANSWERED,
             left::RUNNING,
             "finished",
             "result",
@@ -676,7 +678,7 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::RUNNING] {
+            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::ANSWERED, left::RUNNING] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {

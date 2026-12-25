@@ -1,7 +1,7 @@
 //! What becomes of the tabs whose PTYs an earlier host left with their
 //! holders (BT-003 FR-86).
 use super::*;
-use crate::pty::{Away, Identity, Left, LeftNow, Retained};
+use crate::pty::{Answered, Away, Identity, Left, LeftNow, Retained};
 use crate::split::recovery::{self, Refused};
 use crate::supervisor::terminal::{file::Terminal as Recorded, Reason};
 
@@ -57,6 +57,19 @@ pub(super) struct GoOn {
     /// The store, its record and the holder do not name the same lock
     /// (BT-010 FR-18).
     lock_unsure: bool,
+    /// What the host before noted, if it handed the PTY over.
+    answered: Option<Answered>,
+}
+
+impl GoOn {
+    /// This host does not go on with it: what the one before noted is for the
+    /// next one.
+    fn gives_back(self) -> Arc<dyn Retained> {
+        if self.answered.is_some() {
+            self.link.answered(self.answered);
+        }
+        self.link
+    }
 }
 
 impl KeptNow {
@@ -74,8 +87,8 @@ impl KeptNow {
         match self {
             Self::GoOn(on) => Self::Hold {
                 why: "a restart of its shell was interrupted".into(),
-                link: Some(on.link),
                 lock_unsure: on.lock_unsure,
+                link: Some(on.gives_back()),
             },
             hold => hold,
         }
@@ -101,6 +114,11 @@ impl KeptNow {
             LeftNow::Unsure(why) => return Some(Self::hold(why, None)),
             LeftNow::Here(link) => link,
         };
+        // One that was lost answered on after what it had last noted.
+        let let_go = left.away.is_some_and(|away| away.let_go);
+        if !let_go {
+            link.answered(None);
+        }
         // Whatever becomes of the tab, a key that is not known to be the
         // newest one opens nothing: also a tab that is held can be closed.
         let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == left.id));
@@ -120,6 +138,12 @@ impl KeptNow {
         Some(match now {
             Ok(mut on) => {
                 on.lock_unsure |= !sure;
+                if let_go {
+                    on.answered = on.link.was_answered().unwrap_or_else(|e| {
+                        crate::log_warn!("terminal {}: what it was answered is not known: {e}", left.id);
+                        None
+                    });
+                }
                 Self::GoOn(on)
             }
             Err(why) => Self::Hold {
@@ -180,6 +204,7 @@ impl KeptNow {
             end: Some(found.history_end),
             terminal: follow::read(&link.records(), owner.birth, found.raw, found.out),
             lock_unsure: !asked && !found.lock_agrees,
+            answered: None,
         })
     }
 
@@ -197,6 +222,7 @@ impl KeptNow {
             // (Nobody can say at which sizes it was printed.)
             terminal: Err(Reason::NoRecord),
             lock_unsure: false,
+            answered: None,
         })
     }
 }
@@ -216,6 +242,7 @@ impl KeptSeat {
         let place = link.origin().ok().map(|origin| (0, origin));
         Self {
             link: split::Link(link),
+            at: place.is_some().then_some(0),
             place,
             started: true,
         }
@@ -399,6 +426,7 @@ impl Core {
             None => (Vec::new(), 0, 0, false),
         };
         let (mut held, mut recorded) = (None, None);
+        let mut answered = None;
         match now {
             KeptNow::Hold {
                 why,
@@ -427,16 +455,21 @@ impl Core {
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
+                        answered = on.answered.map(|answered| (answered, on.from.raw));
                         session.kept = Some(KeptSeat {
                             link: split::Link(on.link),
                             started: on.from.raw == 0 && on.from.out == 0,
+                            at: (on.from.raw == 0).then_some(0),
                             place: Some((on.start, on.from)),
                         });
                         if on.lock_unsure {
                             self.doubt_lock(session);
                         }
                     }
-                    Err(why) => held = Some((why, Some(on.link), on.lock_unsure)),
+                    Err(why) => {
+                        let lock_unsure = on.lock_unsure;
+                        held = Some((why, Some(on.gives_back()), lock_unsure));
+                    }
                 }
             }
         }
@@ -446,6 +479,7 @@ impl Core {
                 link: split::Link(link),
                 started: false,
                 place: None,
+                at: None,
             });
             session.held = Some(why);
             if lock_unsure {
@@ -486,6 +520,9 @@ impl Core {
         // (What is asked by a sequence that is still open is asked when the
         // rest of it comes: that is new, and nobody has answered it.)
         session.asked_before = session.escapes as i64 - escapes_in(session.scrollback.open_sequence()) as i64;
+        if let Some((until, raw)) = answered {
+            session.was_answered(until, raw);
+        }
         session.disk_from = disk_from;
         if saved {
             let end = base + bytes.len();

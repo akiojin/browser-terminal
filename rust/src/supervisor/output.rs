@@ -50,7 +50,7 @@ const GIVEN: usize = 4096;
 /// end inside a sequence or a character, whose rest is gone: it must not
 /// swallow what follows. (`ESC \` alone would show the `\` after `ESC (`. The
 /// same bytes are tried on the page's emulator in tests/term-core.test.js.)
-const CLOSED: &[u8] = b"\x1b\x1b\x1b\\";
+pub const CLOSED: &[u8] = b"\x1b\x1b\x1b\\";
 
 /// Where the host lets the output be kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
