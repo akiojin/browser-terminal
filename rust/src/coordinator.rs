@@ -253,7 +253,7 @@ impl StoreTarget {
             return (writer.save(snapshot), Default::default());
         }
         // (Each is there before the record that it belongs to.)
-        follow::write(&records, places, states);
+        follow::write(&records, places, states, snapshot.last);
         let kept = writer.save_retained(snapshot, path, &records, places);
         let mut settled = HashSet::new();
         for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
@@ -1516,7 +1516,7 @@ impl Core {
             return self.final_saved(false);
         }
         self.expire_past(chrono::Utc::now());
-        let snapshot = self.snapshot();
+        let snapshot = Snapshot { last: true, ..self.snapshot() };
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
             target.save_and_report(snapshot, None, move |saved| {
@@ -1787,7 +1787,7 @@ impl Core {
         }
         self.tidy_groups();
         let held = self.sessions.iter().filter(|s| s.held.is_some()).map(|s| s.id.clone()).collect();
-        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, held, over }
+        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, held, over, last: false }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output

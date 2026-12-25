@@ -16,7 +16,10 @@ pub(super) use crate::supervisor::terminal::file::About;
 type Events = tokio::sync::mpsc::UnboundedSender<Command>;
 
 /// How long a save waits for the states of its tabs, all together.
-const SAVE_WAITS: Duration = Duration::from_secs(1);
+pub(super) const SAVE_WAITS: Duration = Duration::from_secs(1);
+/// The same for the final save of a handover. (No other one makes up for a
+/// state that this one goes without.)
+const LAST_SAVE_WAITS: Duration = Duration::from_secs(5);
 
 /// So much is looked at for a sequence that is open where nothing is known.
 pub(super) const RECENT: usize = 64 * 1024;
@@ -374,7 +377,7 @@ impl Terminal {
         self.size
     }
 
-    #[cfg(test)]
+    /// No page waits for the state.
     pub(super) fn is_served(&self) -> bool {
         let waits = |p: &Page| matches!(p.step, Showing::Waits { .. });
         !self.pages.iter().any(waits)
@@ -571,8 +574,9 @@ pub(super) fn write(
     records: &Path,
     places: &[split::recovery::Retained],
     states: Vec<Option<Recorded>>,
+    last: bool,
 ) {
-    let until = Instant::now() + SAVE_WAITS;
+    let until = Instant::now() + if last { LAST_SAVE_WAITS } else { SAVE_WAITS };
     for (place, recorded) in places.iter().zip(states) {
         let Some(mut recorded) = recorded else {
             continue;

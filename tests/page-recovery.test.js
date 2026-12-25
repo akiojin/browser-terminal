@@ -92,6 +92,7 @@ async function open(options = {}) {
         this.onmessage && this.onmessage({ data: '{"type":"stream","from":0}' });
         if (!tab) { this.say({ type: "error", code: "no_such_session", message: "no such session" }); this.end(); return; }
         this.tab = tab.id;
+        if (server.reads) return; // (the state of its terminal is still being made out: no hello yet)
         const hello = server.hello ? server.hello(tab) : tab;
         this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, replay_bytes: 0 });
       } });
@@ -694,6 +695,17 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(6000);
     eq(t.connected(), "aaaa0001", "kept, the same start after 200 s: back by itself");
+  }
+  {
+    // Closed elsewhere while this page waits for its hello.
+    const t = await open();
+    t.server.cut(); t.server.resumable = null;
+    t.server.reads = true;
+    await t.wait(700);
+    eq([!!t.page.ws, t.api.state], [true, "lost"], "connected, and not told of the tab yet");
+    t.server.close("aaaa0001", "tab");
+    await t.wait(20000);
+    eq([t.page.sessionId, t.api.state, t.page.load.error], ["aaaa0001", "ended", "This session has ended."], "closed before its hello came: said, and no other tab in its place");
   }
 
   {

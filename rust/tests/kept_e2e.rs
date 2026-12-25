@@ -1114,6 +1114,7 @@ fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
     let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
     assert!(shown.contains("2 will be ended") && shown.contains("ended: 2") && !shown.contains("NOT confirmed"), "{shown}");
     assert!(!product.dir.join("pty-supervisor/quit").exists());
+    assert_eq!(product.starts_recorded().len(), 1); // (of the one that had ended)
     // Once more: there is nothing to do, and the end is still there.
     let (all, code) = product.run(&config, &["supervisor", "quit"]);
     assert!(code == 0 && all.contains("nothing had to be ended"), "{all}");

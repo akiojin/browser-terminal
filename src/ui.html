@@ -9864,9 +9864,9 @@ function leaveClosedTab(sock) {
   // The server said the attached session's tab was closed. `sock` is the
   // connection it said so on: a message of an older connection is void.
   if (ws !== sock || !sessionId) return;
-  // Closed right after it came back, before the user went on in it: as if
-  // it had ended while it was away (FR-50).
-  if (seatBack) { seatEnded(); refreshSessions(); refreshPast(); return; }
+  // Closed right after it came back, before the user went on in it, or while
+  // its hello is still to come: as if it had ended while it was away (FR-50).
+  if (seatBack || (seatState === "lost" && seat.shown)) { seatEnded(); refreshSessions(); refreshPast(); return; }
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   // A group close sends the same frame as a single close. Invalidate older

@@ -698,6 +698,23 @@ fn a_state_that_comes_late_is_saved_after_all() {
     }
 }
 
+/// The final save of a handover has no other one after it: it waits longer.
+#[test]
+fn a_handover_waits_for_a_state_that_comes_late() {
+    let p = Persisted::new();
+    let (mut rig, _) = at_work(&p);
+    save(&mut rig, &p);
+    let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+    writes(&mut rig, 0, b"more");
+    let before = states(&rig, 0);
+    rig.core.final_save();
+    std::thread::sleep(follow::SAVE_WAITS + Duration::from_millis(500));
+    drop(stuck);
+    p.disk.flush();
+    let after = states(&rig, 0);
+    assert!(after.len() == 1 && after != before, "{after:?}");
+}
+
 /// The second audit of #403, 1: another page that ends the hold proves nothing
 /// for a page that was never asked, or has not answered.
 #[test]
@@ -1235,6 +1252,12 @@ fn a_page_that_waits_hears_what_becomes_of_the_tab() {
     page.is_asked(&mut rig, &id);
     page.answers(&mut rig, &id);
     assert!(page.types(&mut rig, &id));
+
+    // Its shell is started anew: the page comes back by itself.
+    let (_p, mut rig, id, mut page) = waits();
+    rig.core.session_mut(&id).unwrap().apply_launch(None);
+    let sent = page.client.as_mut().unwrap().drain();
+    assert_eq!(sent, [Outbound::Text(RENEWED_MSG.into()), Outbound::Close]);
 
     let (_p, mut rig, id, mut page) = waits();
     rig.core.session_mut(&id).unwrap().follow_program();
