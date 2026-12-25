@@ -5,11 +5,6 @@ use super::*;
 pub fn answer_fixture() {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.first().and_then(|a| a.to_str()) {
-        Some(PROBE) => {
-            println!("{} {PROTOCOL}", build::version());
-            Ok(())
-        }
-        Some(RUN) => run(),
         Some("--fixture-seat") => driver(&args[1..]),
         _ => return,
     };
@@ -142,7 +137,7 @@ fn speed(backend: &dyn pty::PtyBackend, area: &Path) -> io::Result<serde_json::V
         let bytes = match event {
             PtyEvent::Output(bytes) => bytes,
             PtyEvent::Kept(chunk) => chunk.bytes,
-            PtyEvent::Exited | PtyEvent::NotStarted(_) => return,
+            PtyEvent::Exited | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_) => return,
         };
         let _ = tx.lock().unwrap().send((Instant::now(), bytes));
     });
