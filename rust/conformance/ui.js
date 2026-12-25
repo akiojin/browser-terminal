@@ -1458,7 +1458,7 @@ const UI_CHECKS = [
     },
   },
   {
-    id: 'U37', title: 'BT-009 FR-53: what a program asks its terminal is answered once, by one page, and never from the history (Issue #411)',
+    id: 'U39', title: 'BT-009 FR-53: what a program asks its terminal is answered once, by one page, and never from the history (Issue #411)',
     async run({ page }) {
       let s = await startServer();
       const context = await page.context().browser().newContext({ viewport: { width: 1200, height: 800 } });
