@@ -6199,6 +6199,41 @@ function noteExperiments(on) {
     document.getElementById("setkeys").before(row);
   }
 }
+// Sessions outlive the server from now on (BT-005 FR-19): said once in each
+// browser, when somebody can see it.
+const KEEPS_TOLD_KEY = "bt.keepsTold";
+function noteKeeps() {
+  if (PANE || document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
+  storeSetting(KEEPS_TOLD_KEY, "1");
+  tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
+}
+// There was no server for a while, and sessions ran on (BT-005 FR-19): said
+// once in each browser.
+const ABSENCE_TOLD_KEY = "bt.absenceTold";
+// The notice holds one text, and says `unsent` already (seatUnsent()): the
+// next goes after it. (In a side pane only what is the pane's own is seen.)
+function noteAfter(unsent, text) {
+  if (!unsent) tabNote(text);
+  else if (!PANE) tabNote(unsent + " " + text, true);
+}
+function noteAbsence(absence, unsent) {
+  if (PANE || document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
+  storeSetting(ABSENCE_TOLD_KEY, String(absence.to));
+  noteAfter(unsent, absenceNote(absence));
+  return true;
+}
+function absenceNote({ from, to, kept, ended }) {
+  const minutes = Math.round((to - from) / 60000);
+  const lasted = minutes < 1 ? "less than a minute"
+    : minutes < 120 ? minutes + (minutes === 1 ? " minute" : " minutes")
+    : Math.round(minutes / 60) + " hours";
+  const until = new Date(to).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+  const some = (names) => names.slice(0, 5).join(", ") + (names.length > 5 ? " and " + (names.length - 5) + " more" : "");
+  let text = "bt was not running for " + lasted + ", until " + until + ".";
+  if (kept.length) text += " Still running from before: " + some(kept) + ".";
+  if (ended.length) text += " Ended meanwhile: " + some(ended) + ".";
+  return text;
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7410,9 +7445,11 @@ function seatNote(why) {
 function seatTrying() { return (seatState === "lost" ? SEAT_KEPT : "") + "Trying again…"; }
 function seatUnsent() {
   // The notice went with the break. When something was typed during it, that
-  // it was not sent is said once more.
-  if (seatDropped) tabNote("What was typed while the connection was gone was not sent.", true);
+  // it was not sent is said once more. Gives what was said.
+  const text = seatDropped ? "What was typed while the connection was gone was not sent." : "";
+  if (text) tabNote(text, true);
   seatDropped = false;
+  return text;
 }
 function seatLost() {
   // Its connection broke, or was refused.
@@ -7424,11 +7461,13 @@ function seatLost() {
   if (!composing) { if (ime.value) seatDropped = true; ime.value = ""; }
 }
 function seatHello(msg) {
-  // The tab is on show (again).
+  // The tab is on show (again). Gives what the notice says of the break.
+  let unsent = "";
   const back = seatState === "lost" && seat.id === msg.id && seat.shown;
   seatSet({ id: msg.id, shown: true, alive: msg.alive !== false, run: msg.run, assignment: msg.assignment, kept: msg.kept === true, any: false });
-  if (back) { seatBack = true; seatSay("", ""); seatUnsent(); }
+  if (back) { seatBack = true; seatSay("", ""); unsent = seatUnsent(); }
   seatDropped = false;
+  return unsent;
 }
 function seatResumed() {
   // Its stream goes on where it stopped: the same shell, the same screen.
@@ -7865,7 +7904,7 @@ function connect() {
           }
           inputGuardUntil = 0; // the switch has settled (Issue #78)
           resetRecovery();
-          seatHello(msg);
+          const unsent = seatHello(msg);
           errorAlertArmed = false;
           sessionId = msg.id;
           castSupported = msg.cast === true;
@@ -7911,7 +7950,9 @@ function connect() {
           noteHistoryHello(msg);
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
-          if (sessionHeld(msg)) tabNote(heldNote(msg.held));
+          if (sessionHeld(msg)) noteAfter(unsent, heldNote(msg.held));
+          else if (msg.absence && noteAbsence(msg.absence, unsent)) { /* (one note at a time) */ }
+          else if (msg.keeps === true && !unsent) noteKeeps(); // (or with a later hello)
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
           // (a session that has printed nothing yet), or a server that
@@ -7982,8 +8023,9 @@ function connect() {
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
         } else if (msg.type === "renewed") {
-          // It gets another shell now, on somebody's word: that one is gone
-          // back to, when this connection has been closed for it.
+          // It gets another shell now, on somebody's word, or because
+          // nothing could keep the one that was to come: that one is gone
+          // back to, should this connection be closed for it or break.
           if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).

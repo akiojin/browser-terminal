@@ -3,14 +3,17 @@
 //! program ended with the login was closed by nobody, and is there again
 //! after the next one.
 use super::{Event, How};
-use crate::pty::{EndHandle, KillHandle};
+use crate::pty::KillHandle;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// How long the end of a program is waited for, once it was asked. (Windows
-/// gives a process about 5 s in all.)
+/// How long the end of a program, and of all that it started, is waited for
+/// once it was asked. (Windows gives a process about 5 s in all.)
 const REAPS: Duration = Duration::from_secs(4);
+/// Ends the program with all that it started, and says whether all of it has
+/// ended. It has a limit of its own.
+pub type EndAll = Arc<dyn Fn() -> bool + Send + Sync>;
 /// The system had begun to end the login when the program ended. That can
 /// still be called off: how often it is asked whether it was.
 const ASKS: Duration = Duration::from_millis(500);
@@ -19,7 +22,8 @@ const ASKS: Duration = Duration::from_millis(500);
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Note {
-    /// What the holder kept has ended, or not in time.
+    /// What the holder kept has ended, with all that it started, or not in
+    /// time.
     Ended { how: String, reaped: bool },
     /// The end will not be noticed any more. Nothing was ended for this.
     Lost(String),
@@ -29,9 +33,18 @@ pub enum Note {
 struct State {
     ended: bool,
     /// The program, from its start on, until it is asked to end.
-    program: Option<(KillHandle, EndHandle)>,
+    program: Option<(KillHandle, EndAll)>,
     started: bool,
     exited: bool,
+    /// It was asked to end with all that it started: whether that has ended.
+    asked: bool,
+    gone: Option<bool>,
+}
+impl State {
+    /// Something of it may still run.
+    fn goes_on(&self) -> bool {
+        self.started && !self.exited && self.gone != Some(false) || self.asked && self.gone.is_none()
+    }
 }
 #[derive(Default)]
 pub struct Ending {
@@ -40,12 +53,11 @@ pub struct Ending {
 }
 impl Ending {
     /// The program runs. `false`: the login has ended, and so has the program.
-    pub fn runs(&self, kill: KillHandle, end: EndHandle) -> bool {
+    pub fn runs(&self, kill: KillHandle, end: EndAll) -> bool {
         let mut state = self.state.lock().unwrap();
         state.started = true;
         if state.ended {
             drop(state);
-            kill();
             end();
             return false;
         }
@@ -94,7 +106,7 @@ impl Ending {
 
     /// Inside the notice itself: there may be no time after it. What to put
     /// on record.
-    pub fn hears(&self, event: Event) -> Note {
+    pub fn hears(self: &Arc<Self>, event: Event) -> Note {
         let how = match event {
             Event::Lost(why) => return Note::Lost(why),
             Event::Ended(How::SignOut) => "sign-out",
@@ -104,25 +116,41 @@ impl Ending {
         let mut state = self.state.lock().unwrap();
         state.ended = true;
         let program = state.program.take();
+        state.asked = program.is_some();
         drop(state);
         self.changed.notify_all();
         if let Some((kill, end)) = program {
-            // (`end` can take its time: the notice does not wait for it.)
-            kill();
-            let _ = std::thread::Builder::new()
-                .name("login-reap".into())
-                .spawn(move || end());
+            // (It can take its time, and the notice does not wait for all of
+            // that. Who had started what is looked up before anything ends.)
+            let this = self.clone();
+            let ends = move || {
+                let gone = end();
+                this.state.lock().unwrap().gone = Some(gone);
+                this.changed.notify_all();
+            };
+            let named = std::thread::Builder::new().name("login-reap".into());
+            if named.spawn(ends).is_err() {
+                kill();
+                self.state.lock().unwrap().gone = Some(false);
+            }
         }
         let state = self.state.lock().unwrap();
-        let runs = |state: &mut State| state.started && !state.exited;
+        let runs = |state: &mut State| state.goes_on();
         let (state, _) = self
             .changed
             .wait_timeout_while(state, REAPS, runs)
             .unwrap();
         Note::Ended {
             how: how.into(),
-            reaped: !state.started || state.exited,
+            reaped: !state.goes_on() && state.gone != Some(false),
         }
+    }
+
+    /// Before the holder goes: what it had asked to end has, or does not.
+    pub fn settles(&self, limit: Duration) {
+        let state = self.state.lock().unwrap();
+        let asks = |state: &mut State| state.asked && state.gone.is_none();
+        drop(self.changed.wait_timeout_while(state, limit, asks));
     }
 }
 
@@ -156,18 +184,21 @@ mod tests {
         fn exits(&self) {
             exits(&self.ending, &self.leaving, &self.told);
         }
-        /// It starts. `obeys`: it ends when it is killed.
+        /// It starts. `obeys`: it ends when it is asked to.
         fn starts(&self, obeys: bool) -> bool {
             let (killed, ended) = (self.killed.clone(), self.ended.clone());
             let its = (self.ending.clone(), self.leaving.clone(), self.told.clone());
             let kill: KillHandle = Arc::new(move || {
                 killed.fetch_add(1, Ordering::SeqCst);
+            });
+            let end: EndAll = Arc::new(move || {
                 if obeys {
                     exits(&its.0, &its.1, &its.2);
+                } else {
+                    std::thread::sleep(REAPS + Duration::from_secs(1));
                 }
-            });
-            let end: EndHandle = Arc::new(move || {
                 ended.fetch_add(1, Ordering::SeqCst);
+                obeys
             });
             self.ending.runs(kill, end)
         }
@@ -196,8 +227,7 @@ mod tests {
             let rig = Rig::default();
             assert!(rig.starts(true));
             assert!(rig.hears(how));
-            until(|| count(&rig.ended) == 1);
-            assert_eq!((count(&rig.killed), rig.told()), (1, 0));
+            assert_eq!((count(&rig.ended), count(&rig.killed), rig.told()), (1, 0, 0));
         }
     }
 
@@ -207,7 +237,10 @@ mod tests {
         assert!(rig.starts(false));
         let from = Instant::now();
         assert!(!rig.hears(How::SignOut));
-        assert!(from.elapsed() >= REAPS && from.elapsed() < REAPS + Duration::from_secs(2));
+        assert!(from.elapsed() >= REAPS && count(&rig.ended) == 0);
+        // The holder stays until that is over.
+        rig.ending.settles(Duration::from_secs(20));
+        assert_eq!(count(&rig.ended), 1);
     }
 
     #[test]
@@ -216,6 +249,7 @@ mod tests {
         assert!(rig.starts(true));
         let lost = rig.ending.hears(Event::Lost("why".into()));
         assert_eq!((lost, count(&rig.killed)), (Note::Lost("why".into()), 0));
+        assert_eq!(count(&rig.ended), 0);
         // Its own exit is told as ever, at once.
         rig.exits();
         assert_eq!(count(&rig.told), 1);
@@ -228,7 +262,7 @@ mod tests {
         assert!(rig.hears(How::Gone));
         assert!(from.elapsed() < Duration::from_secs(1));
         assert!(!rig.starts(true));
-        assert_eq!((count(&rig.killed), count(&rig.ended), rig.told()), (1, 1, 0));
+        assert_eq!((count(&rig.ended), rig.told()), (1, 0));
     }
 
     /// Windows may end the programs before the holder hears of anything.
@@ -242,7 +276,7 @@ mod tests {
         assert_eq!(rig.told(), 0);
         assert!(rig.hears(How::SignOut));
         rig.leaving.store(false, Ordering::SeqCst);
-        assert_eq!((rig.told(), count(&rig.killed)), (0, 0));
+        assert_eq!((rig.told(), count(&rig.ended)), (0, 0));
     }
 
     #[test]

@@ -17,7 +17,10 @@ use std::{
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc, Mutex,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +38,18 @@ struct Product {
     kept: bool,
     /// Its holders end with the login. (A file tells them of that.)
     watch: bool,
+}
+/// One that nobody has. Not from the system: what it gives out it may give to
+/// another product, or to a connection of one, before this one has taken it.
+fn port() -> u16 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let next = std::process::id() + NEXT.fetch_add(1, Ordering::Relaxed);
+        let port = 20_000 + (next % 10_000) as u16;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 impl Product {
     fn new(kept: bool) -> Self {
@@ -61,11 +76,7 @@ impl Product {
         fs::create_dir_all(exe.parent().unwrap()).unwrap();
         fs::copy(env!("CARGO_BIN_EXE_browser-terminal"), &exe).unwrap();
         selection::write(&install, &Selection::new(Slot::A, None).unwrap()).unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let port = port();
         fs::write(
             dir.join("config.toml"),
             format!(
@@ -508,6 +519,153 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     assert!(!shown.contains("session restored"), "{shown}");
 }
 
+/// BT-001 FR-16: the version before this one can come back. If it would start
+/// every shell a second time, or cannot be asked, no new terminal is kept.
+/// What is kept already goes on.
+#[cfg(unix)]
+#[test]
+fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut product = Product::new(true);
+    let old = product.open();
+    let told = |page: &Page| page.shown().contains("\"replay_bytes\"");
+    let page = Page::open(&product, &old);
+    product.wait("no hello", || told(&page));
+    assert!(page.shown().contains("\"keeps\":true"), "{}", page.shown());
+    let pids = product.pids(&old);
+    let install = product.dir.join("install");
+    let before = layout::product_path(&install, Slot::B);
+    fs::create_dir_all(before.parent().unwrap()).unwrap();
+    selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
+    let report = "probe=ok\\nproduct_version=0.5.6\\nlaunched=direct\\nlauncher_version=\\nlauncher_entry=\\nlaunch_id=\\nslot=\\nreason=\\n";
+    let answers = [
+        (format!("printf '{report}' > \"$2\""), false),
+        ("exit 2".to_owned(), false),
+        (
+            format!("printf '{report}kept_terminals=waits\\n' > \"$2\""),
+            true,
+        ),
+    ];
+    for (answer, kept) in answers {
+        fs::write(&before, format!("#!/bin/sh\n{answer}\n")).unwrap();
+        fs::set_permissions(&before, fs::Permissions::from_mode(0o755)).unwrap();
+        product.wait("no recovery record", || !product.recorded().is_empty());
+        product.lose_the_host();
+        product.start();
+        let new = product.made();
+        assert_eq!(
+            product.seat(&new).exists(),
+            kept,
+            "{answer}\n{}",
+            product.log()
+        );
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert_eq!(product.pids(&old), pids);
+        let page = Page::open(&product, &new);
+        product.wait("no hello", || told(&page));
+        assert_eq!(
+            page.shown().contains("\"keeps\":true"),
+            kept,
+            "{}",
+            page.shown()
+        );
+        product.call("DELETE", &format!("/sessions/{new}"), "");
+        product.wait("its seat is still there", || !product.seat(&new).exists());
+    }
+    // (One that was closed right before the host was lost is back.)
+    for tab in product.json("GET", "/sessions", "").as_array().unwrap() {
+        let path = format!("/sessions/{}", tab["id"].as_str().unwrap());
+        product.call("DELETE", &path, "");
+    }
+    product.nothing_is_left();
+}
+
+/// BT-005 FR-19, AC-13: after the host was lost, the next one says for how long
+/// there was none, and which tabs went on.
+#[test]
+fn the_time_without_a_host_is_told() {
+    let mut product = Product::new(true);
+    let id = product.open();
+    let told = |product: &Product| {
+        let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap_or_default();
+        audit.matches("bt was not there from").count()
+    };
+    product.type_line(&id, "echo he''re");
+    product.wait("no shell", || product.text(&id).contains("here"));
+    product.wait("no recovery record", || !product.recorded().is_empty());
+    assert_eq!(told(&product), 0);
+    for n in 1..=2 {
+        product.lose_the_host();
+        thread::sleep(Duration::from_secs(2));
+        product.start();
+        product.wait("not told", || told(&product) == n);
+        let page = Page::open(&product, &id);
+        product.wait("no hello", || page.shown().contains("\"replay_bytes\""));
+        let shown = page.shown();
+        assert!(shown.contains("\"absence\":{\"from\":"), "{shown}");
+    }
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap();
+    assert_eq!(
+        audit
+            .matches(&format!("({id}); ended meanwhile: none"))
+            .count(),
+        2,
+        "{audit}"
+    );
+    product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+}
+
+/// The audit of #408, A: where no holder can be started a tab opens as it did
+/// before there were any, also after a restart. What is kept already goes on,
+/// and new ones are kept again as soon as that can be.
+#[test]
+fn a_tab_opens_also_where_nothing_can_keep_it() {
+    let mut product = Product::new(true);
+    let old = product.open();
+    let pids = product.pids(&old);
+    let holders = product.dir.join("install").join("holders");
+    let digest = fs::read_dir(&holders).unwrap().next().unwrap().unwrap();
+    let copy = digest.path();
+    let aside = product.dir.join("aside");
+    // (What runs already is not touched by it.)
+    fs::rename(&copy, &aside).unwrap();
+    fs::write(&copy, "in the way").unwrap();
+    let mut own = vec![];
+    for n in 0..2 {
+        let new = product.made();
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert!(!product.seat(&new).exists(), "{}", product.log());
+        own.push(new);
+        if n == 0 {
+            // (Only the opening of a tab that is kept waits for the save.)
+            let index = product.dir.join("sessions.index.json");
+            product.wait("it is not saved", || {
+                let saved = fs::read_to_string(&index);
+                saved.is_ok_and(|saved| own.iter().all(|id: &String| saved.contains(id)))
+            });
+            product.wait("no recovery record", || !product.recorded().is_empty());
+            product.lose_the_host();
+            product.start();
+        }
+    }
+    for id in &own {
+        assert!(product.session(id).unwrap()["alive"].as_bool().unwrap());
+    }
+    assert_eq!(product.pids(&old), pids);
+    assert!(product.log().contains("nothing can keep it"));
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&aside, &copy).unwrap();
+    let kept = product.open();
+    assert!(product.seat(&kept).exists());
+    for id in own.iter().chain([&old, &kept]) {
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+    }
+    product.nothing_is_left();
+}
+
 /// A tab whose opening was answered is there after a crash at that very
 /// moment (BT-003 AC-79).
 #[test]
@@ -603,6 +761,18 @@ fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
     let ids = [product.open(), product.open()];
     let pids = ids.each_ref().map(|id| product.pids(id));
     product.wait("no recovery record", || product.recorded().len() == 2);
+    // Nor does what one of them has started stay.
+    #[cfg(unix)]
+    let child: u32 = {
+        product.type_line(&ids[0], STAYS);
+        let mut child = None;
+        product.wait("nothing was started", || {
+            let text = product.text(&ids[0]);
+            child = text.split("child-").skip(1).find_map(|t| t.split('-').next()?.parse().ok());
+            child.is_some()
+        });
+        child.unwrap()
+    };
     let login = |id: &str| {
         let startup = fs::read(product.seat(id).join("startup")).unwrap();
         serde_json::from_slice::<serde_json::Value>(&startup).unwrap()["login"].clone()
@@ -619,6 +789,8 @@ fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
     }
     // Both programs are gone, and the host was not told.
     thread::sleep(Duration::from_secs(1));
+    #[cfg(unix)]
+    assert!(!runs(child));
     for (id, [holder, program]) in ids.iter().zip(pids) {
         assert!(runs(holder) && !runs(program), "{holder} {program}");
         assert_eq!(product.session(id).unwrap()["alive"], true);
@@ -720,6 +892,28 @@ fn a_tab_with_a_damaged_record_is_held_and_can_be_closed() {
     // Another tab is as ever.
     let other = product.open();
     assert_eq!(product.session(&other).unwrap()["alive"], true);
+    // This host was there, also for the tab that it only holds: it is not
+    // taken for a time without one (BT-005 FR-19).
+    product.wait("no recovery record", || {
+        product.recorded().iter().any(|f| fs::read(f).unwrap() != b"{}")
+    });
+    thread::sleep(Duration::from_secs(3));
+    let lost = chrono::Utc::now().timestamp_millis();
+    product.lose_the_host();
+    product.start();
+    let page = Page::open(&product, &other);
+    product.wait("no hello", || page.shown().contains("\"replay_bytes\""));
+    let shown = page.shown();
+    let from = shown.split("\"absence\":{\"from\":").nth(1).unwrap();
+    let from: i64 = from.split(',').next().unwrap().parse().unwrap();
+    assert!(from >= lost - 1000, "{from} {lost}");
+    let audit = fs::read_to_string(product.dir.join("audit.log")).unwrap();
+    let told = audit.lines().filter(|l| l.contains("bt was not there from"));
+    let last = told.last().unwrap();
+    assert!(last.contains(&other) && !last.contains(&id), "{last}");
+    drop(page);
+    assert!(product.session(&id).unwrap()["held"].is_string());
+    assert_eq!(product.pids(&id), pids);
     let (status, _) = product
         .call("DELETE", &format!("/sessions/{id}"), "")
         .unwrap();
@@ -777,11 +971,9 @@ fn a_restarted_shell_leaves_no_record_of_the_one_before() {
         after.is_ok_and(|after| after != before)
     });
     assert_eq!(product.session(&id).unwrap()["alive"], true);
-    let line = "echo again";
-    product.type_line(&id, line);
-    product.wait("no shell", || {
-        product.text(&id).matches("again").count() >= 2
-    });
+    // (Only what it prints: behind a long prompt the typed line is broken.)
+    product.type_line(&id, LAST_WORDS);
+    product.wait("no shell", || product.text(&id).contains("last-words"));
     product.wait("no recovery record", || {
         fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| d.count() == 1)
     });
@@ -839,6 +1031,45 @@ fn a_tab_that_ends_slowly_holds_no_other_up() {
         });
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
+}
+
+/// BT-003 FR-90, AC-83: a tab that is closed, and one that is open when bt is
+/// quit. What was started in them is gone with them, wherever it had gone.
+#[cfg(unix)]
+#[test]
+fn nothing_that_was_started_in_a_tab_outlives_it() {
+    let mut product = Product::new(true);
+    let tabs = [product.open(), product.open()];
+    let mut all = vec![];
+    for id in &tabs {
+        product.type_line(id, STAYS);
+        product.type_line(
+            id,
+            "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
+        );
+        let mut pids: Vec<u32> = vec![];
+        product.wait("no children", || {
+            let text = product.text(id);
+            let found = text.split("child-").skip(1);
+            // (What was typed has no number there.)
+            pids = found
+                .filter_map(|t| t.split('-').next()?.parse().ok())
+                .collect();
+            pids.len() == 2
+        });
+        all.push(pids);
+    }
+    let runs = |pid: &u32| browser_terminal::update::process::created_at(*pid).is_some();
+    assert!(all.iter().flatten().all(runs));
+    product.call("DELETE", &format!("/sessions/{}", tabs[0]), "");
+    product.wait("its seat is still there", || {
+        !product.seat(&tabs[0]).exists()
+    });
+    assert!(!all[0].iter().any(runs), "{all:?}");
+    assert!(all[1].iter().all(runs), "the other tab lost something");
+    product.quit();
+    assert!(!all[1].iter().any(runs), "{all:?}");
+    assert!(!product.seat(&tabs[1]).exists());
 }
 
 #[cfg(unix)]
@@ -984,8 +1215,13 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
         thread::sleep(Duration::from_secs(35));
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
-    assert!(product.seat(&id).exists());
-    signal(holder, "-CONT");
+    // (Stopped before it had its order, it was ended, and the tab got a shell
+    // of bt's own, which is gone with it.)
+    let waits = browser_terminal::update::process::created_at(holder as u32).is_some();
+    assert_eq!(product.seat(&id).exists(), waits);
+    if waits {
+        signal(holder, "-CONT");
+    }
     product.wait("it did not go", || !product.seat(&id).exists());
 }
 

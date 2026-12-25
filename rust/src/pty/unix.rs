@@ -34,7 +34,10 @@
 //! branch used the `portable-pty` crate for this; nothing of it is reused —
 //! the terminal is opened directly here, as on Windows (spike S5).
 
-use super::{CwdReader, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub use super::family::traced;
+use super::{family::Family, CwdReader, EndAll, EndHandle, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -66,6 +69,24 @@ impl PtyBackend for UnixPtyBackend {
     fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
         spawn(spec, sink).map(|pty| Box::new(pty) as Box<dyn Pty>)
     }
+}
+
+/// The same for a terminal that is kept, and how it is ended.
+pub fn retained(spec: &SpawnSpec, sink: EventSink) -> io::Result<(Box<dyn Pty>, EndAll)> {
+    retained_where(spec, sink, |_| true)
+}
+
+/// For the tests: a process that is not to be ended stands for one that the
+/// system does not end yet.
+#[doc(hidden)]
+pub fn retained_where(
+    spec: &SpawnSpec,
+    sink: EventSink,
+    may_be_ended: impl Fn(libc::pid_t) -> bool + Send + 'static,
+) -> io::Result<(Box<dyn Pty>, EndAll)> {
+    let pty = spawn(spec, sink)?;
+    let shell = pty.shell.clone();
+    Ok((Box::new(pty), Box::new(move || end_all(&shell, &may_be_ended))))
 }
 
 fn start_thread(name: String, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
@@ -207,6 +228,8 @@ struct Shell {
     /// Set by the first kill: when the shell is ended by `SIGKILL` if the
     /// hangup has not ended it.
     kill_at: Mutex<Option<Instant>>,
+    /// What [`end_all`] is ending, until all of it has ended.
+    family: Mutex<Option<Family>>,
 }
 
 impl Shell {
@@ -311,6 +334,66 @@ fn end(shell: &Arc<Shell>) {
     }
     shell.signal(libc::SIGKILL);
     shell.reaped_by(Instant::now() + REAP_AFTER_KILL);
+}
+
+/// How long each request to [`end_all`] goes on after the grace.
+const END_ALL: Duration = Duration::from_secs(3);
+
+/// End the shell, and all that it has started ([`Family`]). Like a shell it
+/// gets [`KILL_GRACE`] to end by itself. Where the shell had ended by itself
+/// before, what the user left running on purpose (`nohup`) stays, as after
+/// any other terminal.
+fn end_all(shell: &Arc<Shell>, may_be_ended: &dyn Fn(libc::pid_t) -> bool) -> io::Result<Vec<u32>> {
+    // (Locked for the whole of it. What it knows stays for the next time.)
+    let mut known = shell.family.lock().unwrap();
+    if known.is_none() {
+        let unreaped = shell.unreaped.lock().unwrap();
+        // The number stands for the shell only until that is reaped: now it
+        // had ended by itself, or all of it was ended before.
+        if !*unreaped {
+            return Ok(vec![]);
+        }
+        *known = Some(Family::of(shell.pid));
+    }
+    let family = known.as_mut().unwrap();
+    // Before the hangup: afterwards nobody knows who had started whom.
+    family.look()?;
+    let at = kill_at(shell);
+    let until = at.max(Instant::now()) + END_ALL;
+    let mut told = false;
+    let mut nothing_left = false;
+    loop {
+        let left = family.look()?;
+        let now = Instant::now();
+        // (Those of others got the hangup too, and may be about to end.)
+        if left.ours.is_empty() && shell.reaped() && (left.others.is_empty() || now >= at) {
+            // (Twice: one look can fall between a program that ends and what
+            // it had just started.)
+            if std::mem::replace(&mut nothing_left, true) {
+                *known = None;
+                return Ok(left.others.iter().map(|pid| *pid as u32).collect());
+            }
+        } else {
+            nothing_left = false;
+        }
+        if now >= until {
+            let pids: Vec<_> = left.ours.iter().map(|(pid, _)| pid.to_string()).collect();
+            return Err(io::Error::other(format!("still running after it was ended: PID {}", pids.join(", "))));
+        }
+        let ours = left.ours.iter().filter(|(pid, _)| may_be_ended(*pid));
+        if now >= at {
+            ours.for_each(|(pid, _)| family.signal(*pid, libc::SIGKILL));
+        } else if (shell.reaped() || now + KILL_GRACE / 2 >= at) && !told {
+            // The hangup of the terminal does not reach another session. (In
+            // its own one it did, and a second one could cut short what a
+            // program does on the first.) A shell that takes long over it
+            // does not use up the time of the others.
+            told = true;
+            let apart = ours.filter(|(_, session)| *session != shell.pid);
+            apart.for_each(|(pid, _)| family.signal(*pid, libc::SIGHUP));
+        }
+        std::thread::sleep(Duration::from_millis(if now >= at { 5 } else { 20 }));
+    }
 }
 
 /// The working directory of a process of this user, read from the OS: what
@@ -615,7 +698,7 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
     let pid = child.id() as libc::pid_t;
     // The process is waited for by the waiter below, not through `Child`.
     drop(child);
-    let shell = Arc::new(Shell { pid, unreaped: Mutex::new(true), kill_at: Mutex::new(None) });
+    let shell = Arc::new(Shell { pid, unreaped: Mutex::new(true), kill_at: Mutex::new(None), family: Mutex::new(None) });
 
     // The shell is running now. If a thread below cannot be started the
     // session is not usable: the shell is ended and reaped here.

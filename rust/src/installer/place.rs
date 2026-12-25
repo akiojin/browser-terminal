@@ -281,6 +281,7 @@ mod tests {
         Ok(ProbeReport {
             product_version: "0.5.0".into(),
             launch: Some(LaunchInfo { launcher_version: "1".into(), entry: name, id: "id".into(), slot: slot.name().into(), reason: "confirmed".into() }),
+            waits_for_kept: true,
         })
     }
 
