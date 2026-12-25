@@ -37,11 +37,12 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 pub mod transport;
 use transport::Endpoint;
+pub mod absent;
 mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
@@ -55,7 +56,7 @@ mod stream;
 mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
-    answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
+    answer_fixture, check_fixture_trial, committed_update, fixture_keeps, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
 pub use stream::Stream;
@@ -490,6 +491,21 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
+    /// Since when no host has followed the output. A host always does,
+    /// until it has read the end.
+    alone: Mutex<Option<SystemTime>>,
+}
+impl Kept {
+    /// For the read-only query: nothing of it is consumed.
+    fn more(&self) -> query::More {
+        let output = self.output.lock().unwrap();
+        let alone = *self.alone.lock().unwrap();
+        query::More {
+            exited: Some(output.finished()),
+            lost: Some(output.lost()),
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
+        }
+    }
 }
 
 struct Seat {
@@ -520,6 +536,7 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
+            alone: Mutex::new(Some(SystemTime::now())),
         });
         files::serve(kept.clone())?;
         let sink_to = kept.clone();
@@ -755,7 +772,8 @@ pub fn run() -> io::Result<()> {
                 let active = seat
                     .as_ref()
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
-                query::reply(link, &request, active.bytes.load(Ordering::Relaxed))?;
+                let raw = active.bytes.load(Ordering::Relaxed);
+                query::reply(link, &request, raw, active.kept.more())?;
                 return link.read_exact(&mut [0]);
             }
             gate.current(&request.generation)?;

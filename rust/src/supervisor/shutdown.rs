@@ -37,7 +37,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const DIR: &str = "quit";
+pub(super) const DIR: &str = "quit";
 const REQUEST: &str = "request";
 const SAVED: &str = "saved";
 const LEFT: &str = "left";
