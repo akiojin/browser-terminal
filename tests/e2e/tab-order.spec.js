@@ -50,7 +50,7 @@ async function start() {
 
 async function stop() {
   const gone = new Promise((resolve) => server.once("exit", resolve));
-  // Killed, not asked to end: what is kept was saved when it was changed.
+  // Killed, not asked to end: what is kept is what the store has by now.
   server.kill("SIGKILL");
   await gone;
   server = null;
@@ -173,8 +173,11 @@ test("a tab dragged along the row stays where it was dropped: in the page, on th
   await open(page, a, 3);
   expect(await pageOrder(page)).toEqual([c, b, a]);
 
-  // The server is stopped (not asked to: killed — the order was saved
-  // when the tab was dropped) and started again.
+  // The server is stopped (not asked to: killed, once the store has the
+  // order — it is written behind the answer) and started again.
+  await expect.poll(() => {
+    try { return JSON.parse(fs.readFileSync(path.join(tmp, "sessions.index.json"), "utf8")).sessions.map((s) => s.id); } catch (e) { return null; }
+  }, { timeout: 30000 }).toEqual([c, b, a]);
   await stop();
   await start();
   expect(await serverOrder()).toEqual([c, b, a]);

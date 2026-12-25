@@ -161,6 +161,10 @@ test("the agent API opens a tab with a profile, refuses a name the config does n
   expect((await sessions()).map((s) => s.id)).toEqual([info.id]);
   // The product is started again: the tab is there, with its profile, and its program runs anew.
   await new Promise((r) => setTimeout(r, 1500)); // (the save of the output)
+  // (Stopped by a kill where there are no signals: once the store has the tab.)
+  await expect.poll(() => {
+    try { return JSON.parse(fs.readFileSync(path.join(tmp, "sessions.index.json"), "utf8")).sessions.map((s) => [s.id, s.profile]); } catch (e) { return null; }
+  }, { timeout: 30000 }).toEqual([[info.id, "said"]]);
   await stop();
   await start();
   const back = await sessions();

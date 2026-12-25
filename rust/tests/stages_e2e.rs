@@ -303,13 +303,25 @@ fn a_start_on_a_large_split_store_reads_what_it_needs_and_a_save_brings_what_is_
     assert_eq!((save["sessions"].as_u64(), save["past_sessions"].as_u64()), (Some(2), Some(PAST as u64)), "{save}");
     assert_eq!((save["rewritten"].as_u64(), save["rewritten_bytes"].as_u64()), (Some(0), Some(0)), "a history was written anew: {save}");
     assert!(save["brought_bytes"].as_u64().is_some_and(|n| n < 64 * 1024), "the save brought more than what is new: {save}");
-    // A rename: nothing of any history.
-    let before = of_kind(&all, "bt-save").len();
-    rename(port, "bbbb2222", "renamed");
-    wait_for("the save of the rename", || of_kind(&lines(&product.dir), "bt-save").len() > before);
-    let all = lines(&product.dir);
-    let save = of_kind(&all, "bt-save")[before];
-    assert_eq!((save["brought_bytes"].as_u64(), save["rewritten"].as_u64(), save["appended"].as_u64()), (Some(0), Some(0), Some(0)), "{save}");
+    // A rename: nothing of any history. (What the new shell prints comes
+    // when it comes, and may be in the same save. Then the next one tells.)
+    let mut saves = Vec::new();
+    for n in 1.. {
+        let before = of_kind(&lines(&product.dir), "bt-save").len();
+        rename(port, "bbbb2222", &format!("renamed {n}"));
+        wait_for("the save of the rename", || of_kind(&lines(&product.dir), "bt-save").len() > before);
+        let all = lines(&product.dir);
+        let save = of_kind(&all, "bt-save")[before];
+        assert_eq!((save["rewritten"].as_u64(), save["rewritten_bytes"].as_u64()), (Some(0), Some(0)), "{save}");
+        assert!(save["brought_bytes"].as_u64().is_some_and(|n| n < 64 * 1024), "the rename brought more than what is new: {save}");
+        let brought = (save["brought_bytes"].as_u64(), save["appended"].as_u64());
+        saves.push(brought);
+        if brought == (Some(0), Some(0)) {
+            break;
+        }
+        assert!(n < 20, "every rename brought something: {saves:?}");
+        std::thread::sleep(Duration::from_millis(500));
+    }
     // The full-screen program's history got this start's restore marker
     // appended, and nothing else; a closed tab's history file was not
     // written; and `sessions.json` is the file it was.
