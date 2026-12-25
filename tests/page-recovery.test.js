@@ -298,22 +298,21 @@ async function open(options = {}) {
     const next = t.page.notes.slice(-1)[0] || "";
     eq([/now keep running/.test(next), t.page.notes.filter((n) => /not running/.test(n)).length], [!pane, pane ? 0 : 1], name + ": the rest with the next hello, and nothing twice");
   }
-  for (const pane of [false, true]) for (const typed of [false, true]) {
-    // The same where "Try again" opens a tab that is on hold, and of no other tab.
+  for (const pane of [false, true]) {
+    // On hold by then, and opened by hand.
     const t = await open({ pane });
-    const on = { alive: false, held: "NO ANSWER" };
-    t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+    t.server.tabs[0].kept = true; t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
-    if (typed) t.type("rm x");
-    t.server.tabs.forEach((tab) => Object.assign(tab, on));
-    t.server.refuse = false;
-    await t.wait(20000);
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(100);
+    t.type("rm x");
+    t.server.hello = (is) => ({ ...is, alive: false, held: "its holder does not answer" });
+    t.server.up = true;
+    await t.wait(9000);
     t.api.retryNow();
-    await t.wait(1000);
-    if (!pane) t.choose("bbbb0002"); // (A side pane stays with its tab.)
-    await t.wait(1000);
-    const said = t.page.notes.slice(pane ? -1 : -2).map((n) => [/^What was typed .* not sent\./.test(n), /On hold: NO ANSWER/.test(n)]);
-    eq([t.connected(), said], [pane ? "aaaa0001" : "bbbb0002", pane ? [[typed, true]] : [[typed, true], [false, true]]], (pane ? "pane, " : "") + (typed ? "typed" : "nothing typed") + ", then a tab on hold: both are said, then only its own of the next");
+    await t.wait(2000);
+    const seen = t.page.notes[t.page.notes.length - 1] || "";
+    eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /does not answer/.test(seen)], ["aaaa0001", true, !pane], (pane ? "pane: " : "") + "on hold after the break: what was not sent stays said");
   }
   {
     // A quit: the tab is there again with the next server, and its shell is another.

@@ -2765,7 +2765,8 @@ impl Core {
                 session.generation = generation;
                 // (A page that knows this tab as one that goes on without
                 // the server knows it by the shell that never started.)
-                if std::mem::take(&mut session.kept_said) {
+                let said = std::mem::take(&mut session.kept_said);
+                if said {
                     session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
                 }
                 let (cols, rows) = session.size;
@@ -2773,6 +2774,7 @@ impl Core {
                 // (A command meant for another directory is not typed here.)
                 let early = session.early.take().filter(|held| there || held.is_empty());
                 session.started(worker);
+                session.kept_said = said && session.outlives();
                 session.pass_on(early, cap);
                 self.release(kept);
                 self.persist_now();

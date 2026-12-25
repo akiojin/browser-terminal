@@ -654,11 +654,11 @@ impl Kept {
     /// For the read-only query: nothing of it is consumed.
     fn more(&self) -> query::More {
         let output = self.output.lock().unwrap();
-        let since = self.alone.lock().unwrap().since;
+        let alone = self.alone.lock().unwrap().since;
         query::More {
             exited: Some(output.finished()),
             lost: Some(output.lost()),
-            away_ms: since.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
         }
     }
 }

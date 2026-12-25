@@ -896,11 +896,9 @@ fn a_restarted_shell_leaves_no_record_of_the_one_before() {
         after.is_ok_and(|after| after != before)
     });
     assert_eq!(product.session(&id).unwrap()["alive"], true);
-    let line = "echo again";
-    product.type_line(&id, line);
-    product.wait("no shell", || {
-        product.text(&id).matches("again").count() >= 2
-    });
+    // (Only what it prints: behind a long prompt the typed line is broken.)
+    product.type_line(&id, LAST_WORDS);
+    product.wait("no shell", || product.text(&id).contains("last-words"));
     product.wait("no recovery record", || {
         fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| d.count() == 1)
     });
