@@ -4,7 +4,7 @@
   "description": "Tests of the page (src/ui.html) that the Rust server serves: the terminal emulator's unit tests and the browser tests. Development tooling only; the product is in rust/.",
   "license": "MIT",
   "scripts": {
-    "test": "node tests/term-core.test.js && node tests/terminal-state.test.js",
+    "test": "node tests/term-core.test.js && node tests/page-recovery.test.js && node tests/terminal-state.test.js",
     "test:e2e": "playwright test"
   },
   "devDependencies": {
