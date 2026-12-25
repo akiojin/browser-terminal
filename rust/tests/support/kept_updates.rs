@@ -557,6 +557,15 @@ fn a_quit_during_an_update_ends_what_is_kept() {
     quits_during_an_update(Quit::Starting, &[KEEP]);
 }
 
+/// The same where Windows leaves 5 seconds for it.
+#[cfg(windows)]
+#[test]
+fn a_window_that_is_closed_during_an_update_ends_what_is_kept() {
+    for when in [Quit::Trying, Quit::HandedOver] {
+        quits_during_an_update(when, &[KEEP, WINDOW_CLOSES]);
+    }
+}
+
 /// BT-005 FR-21: it had let go of what it keeps when it was asked, and has what
 /// was printed since then too before it ends that.
 #[cfg(unix)]
