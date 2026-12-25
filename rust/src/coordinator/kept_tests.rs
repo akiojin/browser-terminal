@@ -539,6 +539,60 @@ fn a_tab_that_had_not_been_saved_is_found() {
     assert_eq!(p.saved()[0].scrollback, b"an agent at work");
 }
 
+/// BT-006 FR-31, BT-009 FR-50: a page knows the shell it showed again after
+/// the host was killed, is told of another one that somebody asked for, and
+/// does not take a tab on hold for one that goes on.
+#[test]
+fn a_page_knows_the_shell_of_a_kept_tab_again() {
+    fn told(client: &mut Client, kind: &str) -> serde_json::Value {
+        let texts = client.drain().into_iter().filter_map(|m| match m {
+            Outbound::Text(text) => serde_json::from_str::<serde_json::Value>(&text).ok(),
+            _ => None,
+        });
+        let mut said: Vec<_> = texts.filter(|m| m["type"] == kind).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        said.remove(0)
+    }
+    let p = Persisted::new();
+    let mut rig = restart_tests::setup(&p, true);
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    let mut page = rig.attach_new();
+    let id = page.session();
+    let first = told(&mut page, "session");
+    assert_eq!(first["kept"], true);
+    let listed = &rig.list()[0];
+    assert!(listed.kept && first["run"] == *listed.run);
+    writes(&mut rig, 0, b"of the first");
+    save(&mut rig, &p);
+
+    // Its shell is started anew before its eyes.
+    let _answer = restart_tests::restart(&mut rig, &id, None, "saved");
+    p.disk.flush();
+    while let Ok(command) = rig.rx.try_recv() {
+        rig.core.handle(command);
+    }
+    rig.emit(0, PtyEvent::Exited);
+    holder(&rig, 0).goes(&mut rig);
+    let sent = page.drain();
+    let last: Vec<_> = sent.iter().rev().take(2).rev().cloned().collect();
+    assert_eq!(last, [Outbound::Text(RENEWED_MSG.into()), Outbound::Close]);
+    let next = told(&mut rig.attach_to(&id), "session");
+    assert_eq!(next["kept"], true);
+    assert_ne!(next["run"], first["run"]);
+    writes(&mut rig, 1, b"of the second");
+    save(&mut rig, &p);
+
+    drop(rig.backend.holders.lock().unwrap().remove(0)); // (its folder went with it)
+    let mut rig = after(&p, rig, here);
+    let again = told(&mut rig.attach_to(&id), "session");
+    assert_eq!((&again["run"], &again["kept"]), (&next["run"], &next["kept"]));
+
+    let mut rig = after(&p, rig, |_| LeftNow::Unsure("its holder does not answer".into()));
+    let held = told(&mut rig.attach_to(&id), "session");
+    assert!(held["held"].is_string() && held.get("kept").is_none(), "{held}");
+    assert!(!rig.list()[0].kept);
+}
+
 #[test]
 fn a_tab_that_cannot_be_gone_on_with_waits_and_nothing_is_started() {
     let p = Persisted::new();
@@ -556,7 +610,8 @@ fn a_tab_that_cannot_be_gone_on_with_waits_and_nothing_is_started() {
     });
     assert_eq!(new_shells(&rig), 0);
     let tabs = rig.list();
-    assert!(tabs.iter().all(|t| !t.alive && t.held.is_some()));
+    // (Whether what they had goes on is not known, also where the holder answers.)
+    assert!(tabs.iter().all(|t| !t.alive && t.held.is_some() && !t.kept));
     assert_eq!(tabs[1].held.as_deref(), Some("its holder does not answer"));
     assert_eq!(shown(&mut rig, &a), b"of a");
     assert!(matches!(
@@ -1278,6 +1333,8 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
     rig.output(1, b"here");
     let shown = format!("{:?}", client.drain());
     assert!(!shown.contains("could not"), "{shown}");
+    // (The page was told that the tab is kept: it is not any more.)
+    assert!(shown.contains("renewed"), "{shown}");
     assert!(rig.core.sessions[0]
         .transcript
         .text_since(0.0)

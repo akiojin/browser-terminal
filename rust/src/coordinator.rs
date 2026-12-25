@@ -87,6 +87,10 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
+/// To the pages of a tab whose hello said that its shell outlives the server:
+/// the tab gets another one now, because somebody asked for that. They go back
+/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
 /// session's id.
@@ -456,6 +460,22 @@ pub struct SessionInfo {
     pub restarting: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cast_revision: Option<String>,
+    /// Which start of the tab's shell this is ([`run_mark`]; BT-006 FR-31).
+    pub run: String,
+    /// That shell goes on when the server's own process ends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// What tells a page one start of a tab's shell from another (BT-006
+/// FR-31): the same id can come back with another shell. Made of the
+/// start's own number, which stays inside the server (BT-011 FR-11). That
+/// number is random and never given out twice, in this data directory or in
+/// another: marks that agree also mean the same data directory.
+fn run_mark(generation: uuid::Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new_with_prefix(b"bt-run\0").chain_update(generation.as_bytes()).finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -571,6 +591,11 @@ struct Hello<'a> {
     /// says so.
     cast: bool,
     assignment: &'a Json,
+    /// As in [`SessionInfo`]: the page goes back by itself only to the
+    /// start it was showing (BT-009 FR-50).
+    run: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept: bool,
     /// The experiments that are on (BT-006 FR-35). None: the field is not
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -870,6 +895,8 @@ struct Session {
     /// What was typed before it is known whether its holder has started the
     /// shell. `None`: it was more than is held for the case that it has not.
     early: Option<Vec<u8>>,
+    /// A page was told so.
+    kept_said: bool,
     /// Why the tab waits: an earlier host's PTY may still be there, and it
     /// is not certain that it can be gone on with (BT-003 FR-86).
     held: Option<String>,
@@ -1031,6 +1058,12 @@ impl Session {
         }
     }
 
+    /// Whether its shell goes on without the server, as far as is known. (Of
+    /// a tab on hold it is not.)
+    fn outlives(&self) -> bool {
+        self.kept.is_some() && self.held.is_none()
+    }
+
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
     fn kept_save(&self) -> Option<split::KeptSave> {
@@ -1172,6 +1205,8 @@ impl Session {
             binding: self.binding.clone(),
             restarting: self.restarting,
             cast_revision: self.cast_revision.clone(),
+            run: run_mark(self.generation),
+            kept: self.outlives(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -2113,6 +2148,7 @@ impl Core {
             pty: None,
             kept: None,
             early: Some(Vec::new()),
+            kept_said: false,
             held: None,
             lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
@@ -2460,6 +2496,7 @@ impl Core {
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
+        session.kept_said |= session.outlives();
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -2477,6 +2514,8 @@ impl Core {
             history_stopped,
             cast: true,
             assignment: &session.binding.assignment,
+            run: run_mark(session.generation),
+            kept: session.outlives(),
             experiments: &self.experiments,
             keeps: self.backend.keeps(),
             absence: self.absence.as_ref().filter(|absence| absence.is_news()),
@@ -2719,6 +2758,9 @@ impl Core {
             Ok(worker) => {
                 let session = &mut self.sessions[index];
                 let kept = session.kept.take();
+                if std::mem::take(&mut session.kept_said) {
+                    session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+                }
                 session.generation = generation;
                 let (cols, rows) = session.size;
                 worker.send(PtyOp::Resize(cols, rows));
@@ -4580,11 +4622,46 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0,"run":"{}"}}"#,
+                run_mark(rig.core.session_mut(&id).unwrap().generation)
             )
         );
         assert_eq!(id.len(), 8);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// BT-006 FR-31: a page can tell the start of the shell it was showing
+    /// from another one under the same id, in the list and in the hello.
+    #[test]
+    fn a_page_is_told_which_start_of_the_shell_it_is_shown() {
+        fn said(client: &mut Client) -> String {
+            let msgs = client.drain();
+            let Some(Outbound::Text(hello)) = msgs.first() else { panic!("no hello: {msgs:?}") };
+            serde_json::from_str::<Json>(hello).unwrap()["run"].as_str().unwrap().to_string()
+        }
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let id = a.session();
+        let first = said(&mut a);
+        assert_eq!(rig.list()[0].run, first);
+        // The number itself stays inside (BT-011 FR-11).
+        let number = rig.core.session_mut(&id).unwrap().generation;
+        assert_eq!(first.len(), 32);
+        assert_ne!(first, number.simple().to_string());
+        // Another page, output, a new name: the same start.
+        rig.output(0, b"hello");
+        assert_eq!(said(&mut rig.attach(AttachTarget::Existing(id.clone()))), first);
+        // Another tab: another start.
+        assert_ne!(said(&mut rig.attach_new()), first);
+        // A new shell under the same id (a handover that did not happen).
+        let ticket = rig.core.ticket();
+        let _answer = proceed(&mut rig, &ticket);
+        rig.emit(0, PtyEvent::Exited);
+        rig.emit(1, PtyEvent::Exited);
+        rig.core.update_resume();
+        let second = said(&mut rig.attach(AttachTarget::Existing(id.clone())));
+        assert_ne!(second, first);
+        assert_eq!(rig.list().iter().find(|s| s.id == id).unwrap().run, second);
     }
 
     /// BT-006 FR-35, AC-38 (Issue #225): with no experiment on, nothing a
@@ -8806,7 +8883,11 @@ mod tests {
         let wire = serde_json::to_value(&rig.list()[1]).unwrap();
         assert_eq!(wire["title"], "other");
         // (Behind it: the pin and the colour of the tab — BT-003 FR-77, FR-78.)
-        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}"#));
+        // (And behind that: which start of its shell this is — BT-006 FR-31.)
+        let run = wire["run"].as_str().unwrap();
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(&format!(
+            r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false,"run":"{run}"}}"#
+        )));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------

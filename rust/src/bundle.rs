@@ -636,6 +636,8 @@ mod tests {
             binding: Binding::default(),
             restarting: false,
             cast_revision: None,
+            run: "run-marker".into(),
+            kept: false,
         }
     }
 
