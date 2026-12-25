@@ -1423,9 +1423,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             Handover::Restart => {
                 let (install, slot, args) = (installed.dir.clone(), installed.slot, candidate_args.clone());
+                let asked = quit.clone();
                 let attempt = tokio::task::spawn_blocking(move || {
                     left.map_err(|why| handover::with_names(&why, &names))?;
-                    restart::hand_over(&install, slot, &args)
+                    restart::hand_over(&install, slot, &args, &|| asked.load(Ordering::Acquire))
                 });
                 (attempt, None)
             }
@@ -1446,8 +1447,13 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             quit.store(true, Ordering::Release);
             // At once, also for a candidate that this process will not hear of
             // any more: it may not have the time to say it at its end.
-            if let Some(Err(e)) = run_id.as_ref().map(|run| browser_terminal::update::permit::leave_quit(&installed.dir, run)) {
-                log_warn!("update: the next version could not be told to end: {e}");
+            let told = match &run_id {
+                Some(run) => browser_terminal::update::permit::leave_quit(&installed.dir, run),
+                // (Where there is no order yet, it is told right after that.)
+                None => restart::pass_on_quit(&installed.dir),
+            };
+            if let Err(e) = told.or_else(|e| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) }) {
+                log_warn!("the next process could not be told to end: {e}");
             }
         };
         let quit = quit.load(Ordering::Acquire);
@@ -1455,6 +1461,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Ok(_) => {
                 resident.handed_over = Some(run_id.map_or(HandedOver::Restart, HandedOver::Update));
                 resident.quit_picked = quit;
+                if let Some(HandedOver::Restart) = resident.handed_over {
+                    // (Leaving may take long, and may be cut short.)
+                    let (heard, install) = (heard.clone(), installed.dir.clone());
+                    tokio::spawn(async move {
+                        heard.asked().await;
+                        let _ = restart::pass_on_quit(&install);
+                    });
+                }
                 let ends_too = || {
                     let asked = asked_by.take().unwrap_or(MEANWHILE.to_string());
                     format!("{asked} (during the handover: the next process ends too)")

@@ -940,7 +940,44 @@ fn a_quit_during_a_restart_ends_what_is_kept() {
     let _next = world.start_host(&[KEEP]);
     world.wait_serving(OLD);
     assert_eq!(world.sessions(), before);
-    assert_eq!(kept.shells().len(), 4);
+    // (The server answers before the shells are there.)
+    wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
+    kept.close();
+}
+
+/// The system does not leave it the time for that: it is killed while its
+/// successor is being started. The successor knows what it was asked for.
+#[cfg(unix)]
+#[test]
+fn a_quit_during_a_restart_is_known_also_if_the_server_is_killed_then() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let gate = world.root.join("gate");
+    fs::write(&gate, []).unwrap();
+    let (mut host, before) = world.host_with_two_tabs(&[
+        KEEP,
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "successor:before-ready"),
+    ]);
+    let shells = kept.shells();
+    assert_eq!(world.post("/restart", json!({})).status, 202);
+    wait_for("the successor", Duration::from_secs(20), || world.trial_log().contains("waiting at successor:before-ready"));
+    let signal = |what: &str| assert!(Command::new("kill").args([what, &host.child.id().to_string()]).status().unwrap().success());
+    signal("-TERM");
+    let noted = world.install.join("update/restart.quit.json");
+    wait_for("the request to be on record", Duration::from_secs(20), || noted.exists());
+    signal("-KILL");
+    assert_eq!(host.exit_code(Duration::from_secs(10)), None, "{}", host.output());
+    fs::remove_file(&gate).unwrap();
+    wait_for("the programs to end", Duration::from_secs(40), || {
+        !shells.iter().any(|pid| stub_runs(*pid)) && !kept.state().exists()
+    });
+    world.wait_nobody_answers();
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before);
+    // (The server answers before the shells are there.)
+    wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
     kept.close();
 }
 
