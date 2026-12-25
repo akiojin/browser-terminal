@@ -30,7 +30,7 @@ use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
-use crate::supervisor::replay::{Loss, Point};
+use crate::supervisor::{replay::{Loss, Point}, shutdown::Save};
 use crate::restore::{
     cap_persist_scrollback, no_shell_suffix, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
@@ -56,7 +56,7 @@ mod kept;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
@@ -88,8 +88,9 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
 /// To the pages of a tab whose hello said that its shell outlives the server:
-/// the tab gets another one now, because somebody asked for that. They go back
-/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+/// the tab gets another one, now or (after a quit) with the next server. They
+/// go back to it by themselves, though it is not the one they know (BT-009
+/// FR-50).
 pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
@@ -128,6 +129,8 @@ pub struct StoreTarget {
     /// PTYs to let go with the next save that is written: the disk
     /// thread's.
     over: Arc<Mutex<Vec<split::Link>>>,
+    /// Whether the last save put all of it on disk.
+    whole: Arc<AtomicBool>,
     /// What could not be written of the tabs whose PTY a holder keeps.
     unwritten: Arc<Mutex<split::Unwritten>>,
     /// How many bytes had to be given up, by the tabs' ids: to be said.
@@ -153,7 +156,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -203,6 +206,7 @@ impl StoreTarget {
             Ok(saved) => saved,
             Err(e) => {
                 crate::log_warn!("session persistence: save failed: {e}");
+                self.whole.store(false, Ordering::Release);
                 return Wrote { all: false, index, left_out };
             }
         };
@@ -230,6 +234,7 @@ impl StoreTarget {
                 ],
             );
         }
+        self.whole.store(index && left_out.is_empty(), Ordering::Release);
         Wrote { all: true, index, left_out }
     }
 
@@ -845,9 +850,28 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// Nobody is served any more, and the terminals go on. Answers whether
+    /// the restore was executed; `None`: an update is being applied, and
+    /// nothing has changed.
+    StopServing { reply: oneshot::Sender<Option<bool>> },
+    /// After that: with the config as it is now.
+    ServeAgain { cfg: Box<CoreConfig>, reply: oneshot::Sender<()> },
+    /// The actor ends, and touches no terminal.
+    Abandon { reply: oneshot::Sender<()> },
+    /// Whatever arrived before it is in this save.
+    Save { reply: oneshot::Sender<Save> },
     /// The tabs, as a handover knows them.
     UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
+}
+
+/// How many terminals go on without the server, and end with Quit (BT-005
+/// FR-19, FR-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Running {
+    Tabs(usize),
+    /// Nobody has looked: the restore is not executed.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -1427,6 +1451,8 @@ pub struct Core {
     /// saved: a save before the restore would replace the stored sessions
     /// with whatever exists so far (BT-003 FR-20).
     restore_executed: bool,
+    /// Between [`Command::StopServing`] and [`Command::ServeAgain`].
+    stopped: bool,
     /// PTYs that a holder keeps, of tabs that are gone: the next save takes
     /// them along.
     over: Vec<split::Link>,
@@ -1500,6 +1526,7 @@ impl Core {
             next_client: 0,
             id_source: Box::new(random_session_id),
             restore_executed: false,
+            stopped: false,
             over: Vec::new(),
             ended: Vec::new(),
             away: Vec::new(),
@@ -1570,6 +1597,11 @@ impl Core {
     /// shells follow from it, one event at a time.
     fn update_proceed(&mut self, token: Option<&Token>, reply: oneshot::Sender<HandoverStep>) {
         if self.restart.is_some() {
+            let _ = reply.send(HandoverStep::AlreadyUnderWay);
+            return;
+        }
+        // (There is nobody who could hand over.)
+        if self.stopped {
             let _ = reply.send(HandoverStep::AlreadyUnderWay);
             return;
         }
@@ -2032,14 +2064,16 @@ impl Core {
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
     fn create_session(&mut self, mut new: NewSession) -> Result<usize, String> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
         if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let should_start = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let starts = self.backend.starts();
+        let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -2188,6 +2222,8 @@ impl Core {
             images: Images::numbered_apart(),
             profile: profile.map(|p| p.name.clone()).or_else(|| match &new.profile {
                 Some(Choice::Managed(id)) => self.catalog.as_ref()?.deleted_name(id).map(str::to_owned),
+                // (Whoever starts its shell looks for it, and says so.)
+                Some(Choice::Config(name) | Choice::Named(name)) if !starts => Some(name.clone()),
                 _ => None,
             }),
             pinned: false,
@@ -2211,7 +2247,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: no_shell.is_some(),
+            stopped_by_product: no_shell.is_some() || due && !starts,
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -2239,7 +2275,7 @@ impl Core {
             let mut sb = restored.scrollback;
             let stored = sb.len();
             let suffix = match &no_shell {
-                _ if session.binding.profile_pending => Vec::new(),
+                _ if session.binding.profile_pending || !starts => Vec::new(),
                 Some(why) => no_shell_suffix(&sb, restored.marker, why, self.cfg.store.is_some()),
                 None => (restored.marker)(&sb),
             };
@@ -2313,7 +2349,7 @@ impl Core {
     /// `POST /api/exec`: type `command` and Enter into the session.
     fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str, key: Option<&str>) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return ExecOutcome::Updating;
         }
         // Check and enqueue in one actor turn. A rename cannot interleave
@@ -2381,7 +2417,7 @@ impl Core {
     /// pasted it, or pressed a button for it); not so for what the page
     /// says on its own.
     fn input(&mut self, id: &str, data: Vec<u8>, typed: bool) {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return; // Quiescing: input is refused (BT-004 FR-9)
         }
         let Some(session) = self.session_mut(id) else { return };
@@ -2485,7 +2521,12 @@ impl Core {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
         };
-        if !self.guard.accepts_work() && matches!(target, AttachTarget::New { .. }) {
+        if self.stopped {
+            // Let in just before the end of the serving. The page tries again.
+            let _ = client.send(Outbound::Close);
+            return None;
+        }
+        if !self.accepts_work() && matches!(target, AttachTarget::New { .. }) {
             // Not a failure of the session: the page tries again when the
             // update is through.
             error("updating", UPDATING_REFUSAL);
@@ -2861,7 +2902,7 @@ impl Core {
     fn act_with_children(
         &mut self, id: &str, key: Option<&str>, action: Action, has_child: &dyn Fn(u32) -> bool,
     ) -> Result<Outcome, Denied> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Denied::Updating);
         }
         let live = self.sessions.iter().position(|s| s.id == id);
@@ -2971,7 +3012,7 @@ impl Core {
 
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false; // the set that was confirmed stays as it is
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -3011,7 +3052,7 @@ impl Core {
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
     fn close(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false;
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -3192,7 +3233,7 @@ impl Core {
     /// events of the shell that was killed at close may still be on their
     /// way, addressed to the old id, and must find no session.
     fn reopen(&mut self, id: &str) -> Result<SessionInfo, ReopenError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(ReopenError::Updating);
         }
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
@@ -3286,30 +3327,44 @@ impl Core {
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
         let left = self.backend.has_left();
-        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
-            // Not handed over after all, and nothing goes on without a host:
-            // an ordinary stop.
-            self.guard.resume();
-        }
         self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
         }
+        // The end of every program is asked for before that save, and does not
+        // depend on it (BT-005 FR-21). Neither does it depend on what the tabs
+        // look like in the middle of an update that was not handed over.
+        let quitting = !left && self.backend.quit();
+        if quitting && self.guard.state() != GuardState::Running {
+            // The pages wait for no next version, and what ended on its own
+            // meanwhile is over.
+            self.guard.resume();
+            self.ended_meanwhile();
+            self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
+        }
+        let handing_over = self.guard.state() == GuardState::Saved;
         self.persist_now();
+        if quitting {
+            crate::update::build::die_at("quit:saving");
+        }
         self.persist_due = None;
         let mut shells = Vec::new();
         // The end of a handover: the sessions are saved as open tabs and
         // the next version restores them. The pages are told that this is
         // an update, right before the close (BT-002 FR-32).
-        let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
             if handing_over {
                 session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
             } else {
                 // Attached clients see why the session ended, then the close.
                 session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
-                self.audit(&session.name, "server", "session closed: server stopped");
+                if quitting && session.kept_said {
+                    session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+                }
+                if self.backend.starts() {
+                    self.audit(&session.name, "server", "session closed: server stopped");
+                }
             }
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take().filter(|_| !(left && session.goes_on())) {
@@ -3322,6 +3377,9 @@ impl Core {
         if let Some(target) = self.cfg.store.as_ref().filter(|_| shells.iter().any(|pty| pty.retained().is_some())) {
             target.disk.flush();
         }
+        if quitting {
+            self.backend.quit_saved(self.final_save_outcome());
+        }
         // Every shell has been told to go; now wait until each IS gone.
         // The process exits right after this, and where a kill is a
         // request with a forced end after a grace period (POSIX) nothing
@@ -3330,7 +3388,65 @@ impl Core {
         for pty in &shells {
             pty.end();
         }
-        self.backend.settle();
+        for note in self.backend.settle() {
+            crate::log_warn!("{note}");
+            self.audit("server", "server", &note);
+        }
+    }
+
+    /// `None`: they end with the server.
+    fn running(&self) -> Option<Running> {
+        if !self.backend.keeps_on() {
+            return None;
+        }
+        // (Of one that is held it is not known that it has ended.
+        // One between two shells gets its new one.)
+        let runs = self.sessions.iter().filter(|s| s.alive || s.held.is_some() || s.restarting);
+        Some(if self.restore_executed { Running::Tabs(runs.count()) } else { Running::Unknown })
+    }
+
+    /// Whether anybody is served who could ask for something. (A request that
+    /// was let in before the end of the serving can come after it.)
+    fn accepts_work(&self) -> bool {
+        self.guard.accepts_work() && !self.stopped
+    }
+
+    /// The tabs stay as they are, and what their programs say is taken and
+    /// saved as before (BT-005 FR-19). Only the pages go.
+    fn stop_serving(&mut self) -> Option<bool> {
+        if !self.guard.accepts_work() {
+            return None;
+        }
+        // (A page that waits for its new tab gets to know which one it is, or
+        // it would ask for another one later.)
+        self.opened_end();
+        self.stopped = true;
+        for session in &mut self.sessions {
+            session.broadcast(&Outbound::Close);
+            session.clients.clear();
+            session.away.clear();
+        }
+        self.audit("server", "server", "server stopped: its terminals go on");
+        self.persist_now();
+        Some(self.restore_executed)
+    }
+
+    fn serve_again(&mut self, cfg: CoreConfig) {
+        // (Whether the sessions are saved, and where, is settled when they
+        // are taken up.)
+        self.cfg = CoreConfig { store: self.cfg.store.take(), ..cfg };
+        self.stopped = false;
+        self.reload_catalog();
+        self.audit("server", "server", "server started again: its terminals went on");
+    }
+
+    /// What became of the save that was just made. Waits for it.
+    fn final_save_outcome(&self) -> Save {
+        let Some(target) = self.cfg.store.as_ref().filter(|_| self.restore_executed && !self.saves_blocked) else {
+            return Save::NotKept;
+        };
+        target.disk.flush();
+        if target.whole.load(Ordering::Acquire) { Save::Done } else { Save::Failed }
     }
 
     fn list(&mut self) -> Vec<SessionInfo> {
@@ -3376,7 +3492,7 @@ impl Core {
     /// remembers it as the one looked at last. Saved at once; no page
     /// is told (what a page shows does not change by it).
     fn activate(&mut self, id: &str) -> Result<(), MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let mut layout = self.layout();
@@ -3393,7 +3509,7 @@ impl Core {
     /// once, and every attached page is told (BT-003 FR-61), when it
     /// changed anything.
     fn change_row<T>(&mut self, change: impl FnOnce(&mut Layout) -> Result<T, tabs::Refused>) -> Result<T, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             // (The final save of a handover is what the next version
             // reads — BT-004 FR-11: a row changed now would be lost.)
             return Err(MoveError::Updating);
@@ -3459,7 +3575,7 @@ impl Core {
     /// touched. Saved at once, and every attached page is told (once),
     /// when anything changed. The answer is the tab as it is then.
     fn mark_tab(&mut self, id: &str, pinned: Option<bool>, color: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         if !self.sessions.iter().any(|s| s.id == id) {
@@ -3502,7 +3618,7 @@ impl Core {
     // An omitted field stays as it was. A supplied null or blank clears it.
     fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
         // The successor restores the final snapshot. A later edit would be lost.
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let index = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
@@ -3719,7 +3835,7 @@ impl Core {
                 // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.backend.starts() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -3778,7 +3894,7 @@ impl Core {
             Command::PageList { reply } => {
                 // Decide in the same actor turn as the snapshot. Resume may
                 // already have run when the HTTP task reads this reply.
-                let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
+                let _ = reply.send(self.accepts_work().then(|| self.list()));
             }
             Command::SessionCounts { reply } => {
                 let _ = reply.send((self.sessions.len(), self.sessions.iter().filter(|s| s.alive).count()));
@@ -3923,6 +4039,21 @@ impl Core {
                 }
                 let _ = reply.send(());
             }
+            Command::StopServing { reply } => {
+                let _ = reply.send(self.stop_serving());
+            }
+            Command::ServeAgain { cfg, reply } => {
+                self.serve_again(*cfg);
+                let _ = reply.send(());
+            }
+            Command::Abandon { reply } => {
+                let _ = reply.send(());
+                return false;
+            }
+            Command::Save { reply } => {
+                self.persist_now();
+                let _ = reply.send(self.final_save_outcome());
+            }
             Command::Shutdown { reply } => {
                 self.shutdown();
                 let _ = reply.send(());
@@ -3938,6 +4069,7 @@ impl Core {
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
     updating: Arc<AtomicBool>,
+    running: watch::Receiver<Option<Running>>,
 }
 
 impl Coordinator {
@@ -3946,6 +4078,7 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         let updating = core.updating_flag();
+        let (tell, running) = watch::channel(core.running());
         tokio::spawn(async move {
             loop {
                 // Commands, and the delayed save when one is pending.
@@ -3966,9 +4099,31 @@ impl Coordinator {
                 if !core.handle(cmd) {
                     break;
                 }
+                let now = core.running();
+                tell.send_if_modified(|was| std::mem::replace(was, now) != now);
             }
         });
-        Coordinator { tx, updating }
+        Coordinator { tx, updating, running }
+    }
+
+    /// The terminals that go on without the server, as their number changes.
+    /// `None`, and that for good: they end with it.
+    pub fn running(&self) -> watch::Receiver<Option<Running>> {
+        self.running.clone()
+    }
+
+    /// See [`Command::StopServing`]. Only where the terminals can go on.
+    pub async fn stop_serving(&self) -> Option<bool> {
+        self.ask(|reply| Command::StopServing { reply }).await.flatten()
+    }
+
+    pub async fn serve_again(&self, cfg: CoreConfig) {
+        self.ask(|reply| Command::ServeAgain { cfg: Box::new(cfg), reply }).await;
+    }
+
+    /// Only one that never executed the restore: it has no terminals.
+    pub async fn abandon(&self) {
+        self.ask(|reply| Command::Abandon { reply }).await;
     }
 
     /// An update handover is under way: creations and input are refused.
@@ -4169,6 +4324,11 @@ impl Coordinator {
         self.ask(|reply| Command::Whole { session, reply }).await.flatten()
     }
 
+    /// Save now, and wait for what becomes of it.
+    pub async fn save(&self) -> Option<Save> {
+        self.ask(|reply| Command::Save { reply }).await
+    }
+
     /// Destroy every session and stop the actor.
     pub async fn shutdown(&self) {
         self.ask(|reply| Command::Shutdown { reply }).await;
@@ -4204,12 +4364,16 @@ mod tests {
         os_cwd_reads: Arc<Mutex<usize>>,
         /// The data directory, when holders keep the PTYs.
         kept_in: Mutex<Option<PathBuf>>,
+        /// No tab gets a shell.
+        starts_none: Mutex<bool>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
         /// What an earlier host left; `None`: that cannot be said.
         left: Mutex<Option<Vec<crate::pty::Left>>>,
         /// The births that were tried: a holder takes none a second time.
         births: Mutex<Vec<uuid::Uuid>>,
         saving_paused: Mutex<bool>,
+        /// How the end of the server was told, in order.
+        ending: Mutex<Vec<String>>,
         /// See [`PtyBackend::has_left`].
         gone: AtomicBool,
     }
@@ -4287,9 +4451,30 @@ mod tests {
             let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
             Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
         }
+        fn starts(&self) -> bool {
+            !*self.starts_none.lock().unwrap()
+        }
         fn pause_saving(&self) {
             assert!(self.spawns.lock().unwrap().is_empty());
             *self.saving_paused.lock().unwrap() = true;
+        }
+        fn keeps(&self) -> bool {
+            self.kept_in.lock().unwrap().is_some()
+        }
+        fn keeps_on(&self) -> bool {
+            self.keeps()
+        }
+        fn quit(&self) -> bool {
+            let ops = self.spawns.lock().unwrap().iter().map(|s| s.ops.lock().unwrap().len()).sum::<usize>();
+            self.ending.lock().unwrap().push(format!("quit after {ops}"));
+            self.kept_in.lock().unwrap().is_some()
+        }
+        fn quit_saved(&self, how: Save) {
+            self.ending.lock().unwrap().push(format!("{how:?}"));
+        }
+        fn settle(&self) -> Vec<String> {
+            self.ending.lock().unwrap().push("settle".to_owned());
+            self.kept_in.lock().unwrap().iter().map(|_| "a note".to_owned()).collect()
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {

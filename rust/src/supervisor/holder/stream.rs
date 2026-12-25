@@ -55,7 +55,8 @@ fn follow(link: &mut transport::Link, peer: u32, gate: &Gate, kept: &Kept) -> io
             self.0.alone.lock().unwrap().leaves(self.1);
         }
     }
-    let _here = attached.then(|| {
+    // (Nobody that serves: the time without one goes on.)
+    let _here = (attached && !request.aside).then(|| {
         let mut alone = kept.alone.lock().unwrap();
         Here(kept, alone.follows(request.generation.host))
     });
