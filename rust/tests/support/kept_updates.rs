@@ -557,6 +557,36 @@ fn a_quit_during_an_update_ends_what_is_kept() {
     quits_during_an_update(Quit::Starting, &[KEEP]);
 }
 
+/// BT-005 FR-22: the login ends while an update is being tried, and with it bt
+/// is asked to end. The programs have gone, and the tabs are open tabs still.
+#[test]
+fn a_login_that_ends_during_an_update_closes_no_tab() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let picks = world.picks();
+    let env = [KEEP, ("BT_DEBUG_WATCH_LOGIN", "1"), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("on trial"));
+    let ends = world.config_dir.join("login-ends");
+    fs::write(&ends, []).unwrap();
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
+    // (Until the old version would have seen that a holder has gone.)
+    std::thread::sleep(Duration::from_secs(1));
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the holders to go", Duration::from_secs(40), || world.who().is_none() && !kept.state().exists());
+    fs::remove_file(&ends).unwrap();
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+    wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
+    kept.close();
+}
+
 /// Only the next version is asked, and nothing is its own yet: the old one
 /// goes on.
 #[test]
