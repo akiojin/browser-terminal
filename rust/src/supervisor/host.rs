@@ -32,6 +32,8 @@ use uuid::Uuid;
 /// Between two attempts at a request that failed: it doubles up to `LATEST`.
 const AGAIN: Duration = Duration::from_millis(500);
 const LATEST: Duration = Duration::from_secs(8);
+/// How soon it is seen that this host has its seats again.
+const TURNS: Duration = Duration::from_millis(50);
 /// How long what a lost holder had started gets to end by itself.
 const LOST: Duration = Duration::from_secs(2);
 /// How long a handover waits for the end of what was closed just before.
@@ -718,6 +720,7 @@ impl Seat {
         let mut accepted = false;
         let mut said = Said::default();
         loop {
+            let turn = self.host.turn.load(Ordering::Acquire);
             let ended = (|| -> io::Result<bool> {
                 let controller = self.host.controller()?;
                 let mut stream = controller
@@ -754,7 +757,11 @@ impl Seat {
             {
                 said.say(&self.id, format!("its output is interrupted: {e}"));
             }
-            thread::sleep(AGAIN);
+            // (At once when this host has them again: a quit may be waiting.)
+            let since = Instant::now();
+            while since.elapsed() < AGAIN && self.host.turn.load(Ordering::Acquire) == turn {
+                thread::sleep(TURNS);
+            }
         }
     }
 }

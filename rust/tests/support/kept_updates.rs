@@ -557,6 +557,48 @@ fn a_quit_during_an_update_ends_what_is_kept() {
     quits_during_an_update(Quit::Starting, &[KEEP]);
 }
 
+/// BT-005 FR-21: it had let go of what it keeps when it was asked, and has what
+/// was printed since then too before it ends that.
+#[cfg(unix)]
+#[test]
+fn a_quit_during_an_update_has_what_was_printed_meanwhile() {
+    let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+    let world = &kept.0;
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let env = [KEEP, ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap())];
+    let mut host = world.start_host(&env);
+    world.wait_serving(OLD);
+    let old = world.who().unwrap().1;
+    let id = world.create_session("build");
+    let seen = world.root.join("seen");
+    let count = format!("n=0; while :; do n=$((n+1)); echo \"<$n>\"; echo $n > '{}'; sleep 0.003; done", seen.display());
+    assert_eq!(world.exec_line(&id, &count).status, 200);
+    let now = || fs::read_to_string(&seen).ok()?.trim().parse::<u32>().ok();
+    wait_for("the program to print", Duration::from_secs(30), || now() > Some(100));
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("on trial"));
+    let let_go = now();
+    wait_for("more of it", Duration::from_secs(30), || now() > let_go.map(|n| n + 200));
+    let mut printed = None;
+    wait_for("a number", Duration::from_secs(5), || {
+        printed = now();
+        printed.is_some()
+    });
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the holders to go", Duration::from_secs(40), || world.who().is_none() && !kept.state().exists());
+    fs::remove_file(&gate).unwrap();
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    let said = numbers(&world.transcript(&id));
+    let last = said.last().copied();
+    assert!(last >= printed && said.iter().copied().eq(1..=last.unwrap()), "{printed:?} {last:?}\n{}", host.output());
+    kept.close();
+}
+
 /// BT-005 FR-22: the login ends while an update is being tried, and with it bt
 /// is asked to end. The programs have gone, and the tabs are open tabs still.
 #[test]

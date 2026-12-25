@@ -261,8 +261,14 @@ pub fn nothing_runs(area: &Path) -> io::Result<bool> {
         if fs::read_dir(&dir)?.count() == placement::cut_off(&dir)?.len() {
             continue; // (Nothing had been started.)
         }
-        if load::<Intent>(&dir.join("intent"))?.boot != super::super::identity::boot()? {
+        let intent = load::<Intent>(&dir.join("intent"))?;
+        intent.check(&dir)?;
+        if intent.boot != super::super::identity::boot()? {
             continue;
+        }
+        // (First: what it writes last is read after it has gone.)
+        if identity(&dir)?.is_running() {
+            return Ok(false);
         }
         let shell = match load::<Option<ProcessId>>(&dir.join(SHELL)) {
             Ok(Some(shell)) => Some(shell),
@@ -275,8 +281,7 @@ pub fn nothing_runs(area: &Path) -> io::Result<bool> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
             running => running?,
         };
-        let holder = identity(&dir)?;
-        if [holder].iter().chain(&shell).chain(&running).any(ProcessId::is_running) {
+        if shell.iter().chain(&running).any(ProcessId::is_running) {
             return Ok(false);
         }
         if shell.map_or(Ok(false), has_session)? {

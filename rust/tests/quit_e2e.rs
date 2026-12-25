@@ -727,7 +727,7 @@ fn a_quit_right_after_a_start_has_what_came_before_it() {
         if cfg!(windows) {
             "while (!(Test-Path enough)) { sleep -m 50 }; [Console]::Write((\"0123456789`r`n\" * 200000)); echo ('last' + ' words')"
         } else {
-            "while [ ! -e enough ]; do sleep 0.05; done; seq 1000000 1700000; echo 'last'' words'; touch done"
+            "while [ ! -e enough ]; do sleep 0.05; done; yes 0123456789 | head -c 4000000; echo 'last'' words'; touch done"
         },
     );
     // (By then the shell has it.)

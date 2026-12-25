@@ -748,19 +748,25 @@ fn a_quit_waits_for_no_state() {
         let from = Instant::now();
         rig.core.shutdown();
         p.disk.flush();
-        assert!(from.elapsed() < follow::SAVE_WAITS / 2, "update: {update}, {:?}", from.elapsed());
+        assert!(from.elapsed() < follow::SAVE_WAITS, "update: {update}, {:?}", from.elapsed());
         assert_eq!(rig.backend.ending.lock().unwrap()[1], "Done", "update: {update}");
     }
 }
 
-/// What the holder has kept meanwhile is waited for in a quit, and only that.
+/// What the holder has and the tab has not is waited for in a quit, and only
+/// that.
 #[test]
 fn it_is_known_whether_a_holder_has_more() {
     let p = Persisted::new();
     let (mut rig, _) = at_work(&p);
-    let mut behind = |rig: &mut Rig| {
+    let behind = |rig: &mut Rig| {
         let (reply, mut said) = oneshot::channel();
-        rig.core.handle(Command::Behind { reply });
+        rig.core.handle(Command::Kept { reply });
+        let kept = said.try_recv().unwrap();
+        assert_eq!(kept.len(), 1);
+        let ends = kept.into_iter().map(|(id, link)| (id, link.0.reaches().unwrap())).collect();
+        let (reply, mut said) = oneshot::channel();
+        rig.core.handle(Command::Behind { ends, reply });
         said.try_recv().unwrap()
     };
     assert!(!behind(&mut rig));

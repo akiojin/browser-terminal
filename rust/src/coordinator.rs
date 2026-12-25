@@ -105,9 +105,9 @@ pub const UPDATING_REFUSAL: &str = "the server is updating";
 /// (structural changes — create, rename, kill, close, exit — are saved at
 /// once).
 pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
-/// How long a quit right after an update or a restart waits for the output
-/// that the holders kept meanwhile. (Windows leaves about 5 s for all of it
-/// where a window is closed or a person signs out.)
+/// How long a quit waits for output that the holders have and the tabs do not:
+/// right after a start or a restart, or in an update. (Windows leaves about
+/// 5 s for all of it where a window is closed or a person signs out.)
 const CATCHES_UP: Duration = Duration::from_secs(1);
 
 /// The session store, as the coordinator uses it: where it is, and the
@@ -870,9 +870,11 @@ pub enum Command {
     TerminalLate { session: String },
     /// What its holder still has did not come in time.
     TerminalBehind { session: String },
-    /// Whether a holder still has output from before this host that no tab
-    /// has yet.
-    Behind { reply: oneshot::Sender<bool> },
+    /// The PTYs that a holder keeps, by their tabs' ids, where what they put
+    /// out is saved.
+    Kept { reply: oneshot::Sender<Vec<(String, split::Link)>> },
+    /// Whether one of these tabs has not all of its output up to there.
+    Behind { ends: Vec<(String, u64)>, reply: oneshot::Sender<bool> },
     /// The program made it known again.
     TerminalKnown { session: String },
     /// What the page has made of the state it was sent (BT-009 FR-52).
@@ -2819,6 +2821,7 @@ impl Core {
             self.terminal_comes_to(id, to);
             return; // (all of it is an image that has not ended yet)
         }
+        let ends = self.ends.load(Ordering::Acquire);
         let Some(session) = self.session_mut(id) else { return };
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
@@ -2836,7 +2839,9 @@ impl Core {
         // the history is not read again (Issue #124).
         let at = session.end();
         session.scrollback.push(&data, cap);
-        if let (Some(terminal), Some(waiting)) = (&session.terminal, follows) {
+        // (Nobody will ask for its state when bt is to end, and it is slower
+        // than the output: that would wait for it.)
+        if let (Some(terminal), Some(waiting), false) = (&session.terminal, follows, ends) {
             terminal.output(at, data.clone(), waiting);
         }
         // Keep at most ~4x scrollback of plain text.
@@ -4166,9 +4171,20 @@ impl Core {
                 }
             }
             Command::TerminalBehind { session } => self.terminal_comes_to(&session, u64::MAX),
-            Command::Behind { reply } => {
-                let behind = |s: &Session| s.terminal.as_ref().is_some_and(|t| t.behind.is_some());
-                let _ = reply.send(self.sessions.iter().any(behind));
+            Command::Kept { reply } => {
+                let kept = |s: &Session| {
+                    let kept = s.kept.as_ref().filter(|kept| s.alive && kept.place.is_some())?;
+                    Some((s.id.clone(), kept.link.clone()))
+                };
+                let saved = self.cfg.store.is_some();
+                let _ = reply.send(self.sessions.iter().filter(|_| saved).filter_map(kept).collect());
+            }
+            Command::Behind { ends, reply } => {
+                let has = |id: &str| {
+                    let session = self.sessions.iter().find(|s| s.id == id && s.alive)?;
+                    Some(session.kept.as_ref()?.place.as_ref()?.1.raw)
+                };
+                let _ = reply.send(ends.iter().any(|(id, end)| has(id).is_some_and(|raw| raw < *end)));
             }
             Command::TerminalKnown { session } => self.terminal_known(&session),
             Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
@@ -4519,16 +4535,36 @@ impl Coordinator {
         self.ask(|reply| Command::Save { reply }).await
     }
 
-    /// Destroy every session and stop the actor. Where bt is to end, what
-    /// came between the server before this one and this one is taken first:
-    /// nobody has it after that (BT-005 FR-21).
-    pub async fn shutdown(&self) {
+    /// What the holders have by now, and no tab yet: all that was put out
+    /// while nobody took it, between two servers or in an update that did not
+    /// happen. Nobody has it once they go (BT-005 FR-21).
+    async fn catch_up(&self) {
+        // (After a restore that is under way: its time does not count.)
+        let kept = self.ask(|reply| Command::Kept { reply }).await.unwrap_or_default();
         let until = tokio::time::Instant::now() + CATCHES_UP;
-        while self.ends.load(Ordering::Acquire)
-            && tokio::time::Instant::now() < until
-            && self.ask(|reply| Command::Behind { reply }).await == Some(true)
-        {
+        // Side by side, and one that does not answer has nothing for us.
+        let looks: Vec<_> = kept
+            .into_iter()
+            .map(|(id, link)| (id, tokio::task::spawn_blocking(move || link.0.reaches())))
+            .collect();
+        let mut ends = Vec::new();
+        for (id, look) in looks {
+            if let Ok(Ok(Ok(end))) = tokio::time::timeout_at(until, look).await {
+                ends.push((id, end));
+            }
+        }
+        while !ends.is_empty() && tokio::time::Instant::now() < until {
+            if self.ask(|reply| Command::Behind { ends: ends.clone(), reply }).await != Some(true) {
+                return;
+            }
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Destroy every session and stop the actor.
+    pub async fn shutdown(&self) {
+        if self.ends.load(Ordering::Acquire) {
+            self.catch_up().await;
         }
         self.ask(|reply| Command::Shutdown { reply }).await;
     }
