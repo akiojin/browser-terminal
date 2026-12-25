@@ -2663,3 +2663,7 @@ fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 #[path = "../spikes/291/comparison.rs"]
 mod comparison;
+
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+#[path = "support/kept_updates.rs"]
+mod kept_updates;

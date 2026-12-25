@@ -314,12 +314,14 @@ pub(in super::super) fn forget_visitors(dir: &Path) {
         return;
     }
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&&*name) || name.starts_with("._") {
+        if visitor(&entry.file_name().to_string_lossy()) {
             let _ = fs::remove_file(entry.path());
         }
     }
+}
+
+pub(super) fn visitor(name: &str) -> bool {
+    [".DS_Store", "Thumbs.db", "desktop.ini"].contains(&name) || name.starts_with("._")
 }
 
 /// Files that bt does not know hold up nothing, and are not bt's to remove.
@@ -663,7 +665,13 @@ mod tests {
             };
             let stop = |id: &str| {
                 let writer = Writer::default();
-                writer.acquire(&root).unwrap();
+                // The one before it is gone. But a program that another test
+                // starts just now has its lock too, until it is itself.
+                let until = Instant::now() + Duration::from_secs(10);
+                while let Err(why) = writer.acquire(&root) {
+                    assert!(Instant::now() < until, "{why}");
+                    thread::sleep(Duration::from_millis(5));
+                }
                 let epoch = writer.ownership.write().unwrap().current().unwrap();
                 Controller {
                     epoch,
