@@ -320,7 +320,9 @@ impl PtyBackend for Backend {
         let births: Vec<_> = found.iter().filter_map(|f| f.birth).collect();
         for entry in std::fs::read_dir(&host.records).into_iter().flatten() {
             let path = entry?.path();
-            let birth = path.file_stem().and_then(|s| s.to_str()?.parse().ok());
+            // (Its name begins with that, a record's as a terminal state's.)
+            let name = path.file_name().and_then(|n| n.to_str());
+            let birth = name.and_then(|n| n.split('.').next()?.parse().ok());
             let gone = |f: &super::holder::left::Found| matches!(f.now, Now::Gone);
             if birth.is_some_and(|birth: Uuid| {
                 all && !births.contains(&birth)
@@ -695,6 +697,7 @@ impl Seat {
         }
         let records = &self.host.records;
         let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
+        super::terminal::file::forget(records, self.birth.into_bytes(), None);
         // (Both only if they are empty. The directory of the records is made
         // again for the next one.)
         forget_visitors(records);
@@ -806,6 +809,9 @@ impl Retained for Seat {
             return Err(io::Error::other("its program has not started yet"));
         }
         self.host.controller()?.origin(&self.id, self.birth)
+    }
+    fn reaches(&self) -> io::Result<u64> {
+        self.host.controller()?.reaches(&self.id)
     }
     fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         self.host.controller()?.witness(&self.id, raw, out)

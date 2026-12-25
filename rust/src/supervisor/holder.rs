@@ -217,6 +217,9 @@ struct Reply {
     lost: u64,
     /// The images of this PTY are numbered after it.
     images: u64,
+    /// [`Output::reaches`]
+    #[serde(default)]
+    reaches: u64,
     payload: u32,
     /// What could not be ended.
     why: Option<String>,
@@ -375,6 +378,10 @@ impl<'a> Controller<'a> {
     /// check the record with. `None`: it cannot be continued from there.
     pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
+    }
+    /// How far (`raw`) its output goes by now. 0: its holder does not say.
+    pub fn reaches(&self, seat: &str) -> io::Result<u64> {
+        Ok(self.ask(seat, Action::Inspect)?.reaches)
     }
     /// Where the output of the seat began: its first recovery record.
     pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
@@ -824,6 +831,7 @@ impl Seat {
             witness,
             lost: output.lost(),
             images: output.origin().last_id,
+            reaches: output.reaches(),
             payload: payload.len() as u32,
             why,
         };
