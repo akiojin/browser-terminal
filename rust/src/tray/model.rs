@@ -21,6 +21,7 @@
 //! Its first items are to be read, not picked: what the product measures
 //! about itself (FR-25; Issue #223).
 
+use crate::coordinator::Running;
 use crate::diagnostics::Diagnostics;
 use crate::experiments;
 
@@ -189,6 +190,9 @@ pub struct State {
     /// channel when it is a release candidate (`0.5.1-rc.1`).
     pub version: String,
     pub update: Update,
+    /// The terminals that go on while the server is stopped. `None`: they
+    /// end with it.
+    pub running: Option<Running>,
     /// What was measured last. `None`: nothing was, and in particular
     /// while Developer mode is off.
     pub diagnostics: Option<Diagnostics>,
@@ -318,11 +322,27 @@ pub fn items(state: &State) -> Vec<Item> {
                 }
                 ItemId::Open => ("Open in browser".to_string(), state.serving && state.has_config, None),
                 ItemId::CopyToken => ("Copy token".to_string(), state.has_config, None),
-                ItemId::Start => ("Start server".to_string(), !state.serving, None),
+                ItemId::Start => {
+                    let on = match state.running.filter(|_| !state.serving) {
+                        None | Some(Running::Tabs(0)) => "",
+                        Some(Running::Tabs(1)) => " (1 terminal keeps running)",
+                        Some(Running::Tabs(n)) => &format!(" ({n} terminals keep running)"),
+                        Some(Running::Unknown) => " (terminals may be running)",
+                    };
+                    (format!("Start server{on}"), !state.serving, None)
+                }
                 ItemId::Stop => ("Stop server".to_string(), state.serving, None),
                 ItemId::Autostart => ("Start at login".to_string(), state.autostart_available, Some(state.autostart)),
                 ItemId::Channel => ("Developer mode".to_string(), state.has_config, Some(state.rc)),
-                ItemId::Quit => ("Quit".to_string(), true, None),
+                ItemId::Quit => {
+                    let ends = match state.running {
+                        None | Some(Running::Tabs(0)) => "",
+                        Some(Running::Tabs(1)) => " (ends 1 terminal and the work in it)",
+                        Some(Running::Tabs(n)) => &format!(" (ends {n} terminals and the work in them)"),
+                        Some(Running::Unknown) => " (ends every terminal and the work in it)",
+                    };
+                    (format!("Quit{ends}"), true, None)
+                }
                 _ => unreachable!("not in the menu itself"),
             };
             Item { id, title, enabled, checked }
@@ -395,6 +415,7 @@ mod tests {
             experiments: Vec::new(),
             version: "0.5.1".into(),
             update: Update::UpToDate,
+            running: None,
             diagnostics: None,
         }
     }
@@ -417,6 +438,30 @@ mod tests {
             assert_eq!(ItemId::from_name(id.name()), Some(id));
         }
         assert_eq!(ItemId::from_name("status"), None);
+    }
+
+    /// BT-005 FR-19, FR-20: what goes on while the server is stopped, and
+    /// what Quit ends. Where the terminals end with the server, and where
+    /// there are none, the items say what they always said.
+    #[test]
+    fn start_and_quit_say_what_becomes_of_the_terminals() {
+        let said = |serving: bool, running: Option<Running>| {
+            let state = State { serving, running, ..state() };
+            let all = items(&state);
+            assert_eq!(all.iter().map(|item| item.id).collect::<Vec<_>>(), ItemId::ALL);
+            [ItemId::Start, ItemId::Quit].map(|id| all.iter().find(|item| item.id == id).unwrap().title.clone())
+        };
+        for serving in [true, false] {
+            assert_eq!(said(serving, None), ["Start server", "Quit"]);
+            assert_eq!(said(serving, Some(Running::Tabs(0))), ["Start server", "Quit"]);
+        }
+        assert_eq!(said(true, Some(Running::Tabs(2))), ["Start server", "Quit (ends 2 terminals and the work in them)"]);
+        assert_eq!(
+            said(false, Some(Running::Tabs(2))),
+            ["Start server (2 terminals keep running)", "Quit (ends 2 terminals and the work in them)"]
+        );
+        assert_eq!(said(false, Some(Running::Tabs(1))), ["Start server (1 terminal keeps running)", "Quit (ends 1 terminal and the work in it)"]);
+        assert_eq!(said(false, Some(Running::Unknown)), ["Start server (terminals may be running)", "Quit (ends every terminal and the work in it)"]);
     }
 
     /// FR-23 (Issue #222): what is there for developers is a submenu of
@@ -510,6 +555,7 @@ mod tests {
                     experiments: Vec::new(),
                     version: "0.5.1".into(),
                     update: update.clone(),
+                    running: None,
                     diagnostics: None,
                 };
                 let menu = items(&state);
