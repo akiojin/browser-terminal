@@ -1390,6 +1390,28 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
     assert_eq!(holder(&rig, 0).heard(), ["release"]);
 }
 
+/// The quit is under way when it is known that no shell comes: the tab is an
+/// open one all the same, and has its shell at the next start.
+#[test]
+fn a_tab_whose_shell_did_not_come_before_the_quit_stays_a_tab() {
+    for event in [PtyEvent::NotKept("no room".into()), PtyEvent::NotStarted("it was to end".into())] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        rig.attach_new();
+        rig.core.sessions[0].user_name = Some("build".into());
+        *rig.backend.kept_in.lock().unwrap() = None;
+        rig.core.ends.store(true, Ordering::Release);
+        rig.emit(0, event);
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+        rig.core.shutdown();
+        p.disk.flush();
+        let rig = p.started();
+        let tabs: Vec<_> = rig.core.sessions.iter().map(|s| (s.user_name.clone(), s.alive)).collect();
+        assert_eq!(tabs, [(Some("build".into()), true)]);
+        assert!(!rig.core.sessions[0].transcript.text_since(0.0).contains("could not be started"));
+    }
+}
+
 /// Its shell has only just started then, however long the tab has waited: a
 /// page answers what it asks at its start (BT-009 FR-53).
 #[test]

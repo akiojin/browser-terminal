@@ -252,6 +252,40 @@ impl Controller<'_> {
     }
 }
 
+/// Whether nothing of what is left runs any more, neither a holder nor what
+/// one had started. For whoever has not the writer lock: it only looks, and
+/// asks nobody. An error: it cannot be told.
+pub fn nothing_runs(area: &Path) -> io::Result<bool> {
+    for seat in super::query::seats(area)? {
+        let dir = seat_dir(area, &seat)?;
+        if fs::read_dir(&dir)?.count() == placement::cut_off(&dir)?.len() {
+            continue; // (Nothing had been started.)
+        }
+        if load::<Intent>(&dir.join("intent"))?.boot != super::super::identity::boot()? {
+            continue;
+        }
+        let shell = match load::<Option<ProcessId>>(&dir.join(SHELL)) {
+            Ok(Some(shell)) => Some(shell),
+            Ok(None) if dir.join(NOT_STARTED).try_exists()? => None,
+            Ok(None) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let running = match load::<Vec<ProcessId>>(&dir.join(RUNNING)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            running => running?,
+        };
+        let holder = identity(&dir)?;
+        if [holder].iter().chain(&shell).chain(&running).any(ProcessId::is_running) {
+            return Ok(false);
+        }
+        if shell.map_or(Ok(false), has_session)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// For a person: what the system calls an answer that did not come says little.
 pub(in crate::supervisor) fn silent(e: &io::Error) -> String {
     match e.kind() {

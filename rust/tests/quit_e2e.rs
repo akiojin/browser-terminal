@@ -694,6 +694,58 @@ fn a_seat_whose_holder_was_lost_is_over_when_nothing_of_it_runs() {
     product.finish();
 }
 
+/// Files alone are nothing that somebody has to come back for (BT-002 FR-49).
+#[test]
+fn what_no_longer_runs_does_not_go_on() {
+    use browser_terminal::supervisor::{anything_goes_on, anything_kept};
+    let mut product = Product::new("");
+    let tab = product.open();
+    let data = product.area().parent().unwrap().to_owned();
+    assert!(anything_goes_on(&data));
+    product.kill();
+    assert!(anything_goes_on(&data));
+    assert!(tab.holder.kill());
+    product.wait("the program stayed", RECLAIM, || tab.over());
+    assert!(anything_kept(&data));
+    assert!(!anything_goes_on(&data), "{:?}", product.files());
+    // (What cannot be read may be anything.)
+    fs::write(product.area().join(&tab.id).join("result"), "?").unwrap();
+    assert!(anything_goes_on(&data));
+    fs::remove_dir_all(product.area()).unwrap();
+    product.start("");
+    product.finish();
+}
+
+/// What the holders kept while there was no server is on disk before they go,
+/// also if the quit comes at once.
+#[test]
+fn a_quit_right_after_a_start_has_what_came_before_it() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.type_line(
+        &tab.id,
+        if cfg!(windows) {
+            "while (!(Test-Path enough)) { sleep -m 50 }; [Console]::Write((\"0123456789`r`n\" * 200000)); echo ('last' + ' words')"
+        } else {
+            "while [ ! -e enough ]; do sleep 0.05; done; seq 1000000 1700000; echo 'last'' words'; touch done"
+        },
+    );
+    // (By then the shell has it.)
+    product.wait("the line did not come", RECLAIM, || product.text(&tab.id).contains("enough"));
+    product.kill();
+    fs::write(product.dir.join("enough"), "").unwrap();
+    // (On Windows the console alone knows when it is through.)
+    match cfg!(windows) {
+        true => thread::sleep(Duration::from_secs(20)),
+        false => product.wait("the output did not end", START, || product.dir.join("done").exists()),
+    }
+    product.start("");
+    product.quit();
+    product.start("");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// The place where a new tab's holder is being launched, and that does not come
 /// to an end for as long as the file is there.
 fn launching() -> (Product, Tab, PathBuf) {

@@ -105,6 +105,10 @@ pub const UPDATING_REFUSAL: &str = "the server is updating";
 /// (structural changes — create, rename, kill, close, exit — are saved at
 /// once).
 pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
+/// How long a quit right after an update or a restart waits for the output
+/// that the holders kept meanwhile. (Windows leaves about 5 s for all of it
+/// where a window is closed or a person signs out.)
+const CATCHES_UP: Duration = Duration::from_secs(1);
 
 /// The session store, as the coordinator uses it: where it is, and the
 /// thread that writes it (the split layout: [`crate::split`]).
@@ -136,6 +140,8 @@ pub struct StoreTarget {
     unwritten: Arc<Mutex<split::Unwritten>>,
     /// How many bytes had to be given up, by the tabs' ids: to be said.
     lost: Arc<Mutex<Vec<(String, u64)>>>,
+    /// The terminals end with this process: no save waits for their state.
+    quits: Arc<AtomicBool>,
 }
 
 /// What a save has on disk.
@@ -157,7 +163,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default(), quits: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -193,7 +199,7 @@ impl StoreTarget {
         let ((saved, settled, index, left_out), write_ms) = stages::timed(|| {
             let mut writer = self.writer.lock().unwrap();
             unwritten.join(&mut writer, snapshot, &mut places);
-            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places, states) };
+            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places, states, &self.quits) };
             let left_out = writer.left_out(snapshot, &retained);
             (saved, settled, writer.indexed(), left_out)
         });
@@ -248,7 +254,7 @@ impl StoreTarget {
     /// and only what is on disk with its place is given up by the holder
     /// (BT-003 FR-87).
     /// Answers too which tabs have their receipt.
-    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained], states: Vec<Option<follow::Recorded>>) -> (std::io::Result<split::Saved>, HashSet<String>) {
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained], states: Vec<Option<follow::Recorded>>, quits: &AtomicBool) -> (std::io::Result<split::Saved>, HashSet<String>) {
         // (One data directory has one place for them.)
         let records = links.first().map(|link| link.records()).unwrap_or_default();
         if let Err(e) = (!links.is_empty()).then(|| split::recovery::create_records(&records)).transpose() {
@@ -258,7 +264,7 @@ impl StoreTarget {
             return (writer.save(snapshot), Default::default());
         }
         // (Each is there before the record that it belongs to.)
-        follow::write(&records, places, states, snapshot.last);
+        follow::write(&records, places, states, snapshot.last, quits);
         let kept = writer.save_retained(snapshot, path, &records, places);
         let mut settled = HashSet::new();
         for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
@@ -864,6 +870,9 @@ pub enum Command {
     TerminalLate { session: String },
     /// What its holder still has did not come in time.
     TerminalBehind { session: String },
+    /// Whether a holder still has output from before this host that no tab
+    /// has yet.
+    Behind { reply: oneshot::Sender<bool> },
     /// The program made it known again.
     TerminalKnown { session: String },
     /// What the page has made of the state it was sent (BT-009 FR-52).
@@ -2906,7 +2915,11 @@ impl Core {
     /// The shell of an open tab did not come. (Where that is known at once, no
     /// tab is made, or it is held in the same way.)
     fn pty_not_started(&mut self, id: &str, why: &str) {
+        let ends = self.ends.load(Ordering::Acquire);
         let Some(session) = self.session_mut(id).filter(|s| s.alive) else { return };
+        // (bt is to end, and nothing is started for that: the tab stays one,
+        // and has its shell at the next start.)
+        session.stopped_by_product |= ends;
         if session.stopped_by_product || !self.guard.accepts_work() {
             return self.pty_exited(id);
         }
@@ -2933,6 +2946,7 @@ impl Core {
     /// FR-16).
     fn pty_not_kept(&mut self, id: &str) {
         let Some(index) = self.sessions.iter().position(|s| s.id == id && s.alive) else { return };
+        self.sessions[index].stopped_by_product |= self.ends.load(Ordering::Acquire);
         if self.sessions[index].stopped_by_product || !self.guard.accepts_work() {
             // (An update is under way. If it is not applied, the shell that
             // comes then gets what was typed.)
@@ -3470,6 +3484,10 @@ impl Core {
             self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
         }
         let handing_over = self.guard.state() == GuardState::Saved;
+        if let Some(target) = self.cfg.store.as_ref().filter(|_| quitting) {
+            // (One from before this may be waiting for some as well.)
+            target.quits.store(true, Ordering::Release);
+        }
         self.persist_now();
         if quitting {
             crate::update::build::die_at("quit:saving");
@@ -4148,6 +4166,10 @@ impl Core {
                 }
             }
             Command::TerminalBehind { session } => self.terminal_comes_to(&session, u64::MAX),
+            Command::Behind { reply } => {
+                let behind = |s: &Session| s.terminal.as_ref().is_some_and(|t| t.behind.is_some());
+                let _ = reply.send(self.sessions.iter().any(behind));
+            }
             Command::TerminalKnown { session } => self.terminal_known(&session),
             Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
             Command::TerminalReset { session, client, key } => self.terminal_reset(&session, client, key),
@@ -4497,8 +4519,17 @@ impl Coordinator {
         self.ask(|reply| Command::Save { reply }).await
     }
 
-    /// Destroy every session and stop the actor.
+    /// Destroy every session and stop the actor. Where bt is to end, what
+    /// came between the server before this one and this one is taken first:
+    /// nobody has it after that (BT-005 FR-21).
     pub async fn shutdown(&self) {
+        let until = tokio::time::Instant::now() + CATCHES_UP;
+        while self.ends.load(Ordering::Acquire)
+            && tokio::time::Instant::now() < until
+            && self.ask(|reply| Command::Behind { reply }).await == Some(true)
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         self.ask(|reply| Command::Shutdown { reply }).await;
     }
 }

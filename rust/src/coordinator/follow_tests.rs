@@ -731,6 +731,47 @@ fn a_handover_waits_for_a_state_that_comes_late() {
     assert!(after.len() == 1 && after != before, "{after:?}");
 }
 
+/// Nobody goes on with a terminal that ends: neither the save of a quit waits
+/// for a state, nor one of a handover that did not happen and is still queued.
+#[test]
+fn a_quit_waits_for_no_state() {
+    for update in [false, true] {
+        let p = Persisted::new();
+        let (mut rig, _) = at_work(&p);
+        save(&mut rig, &p);
+        let _stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+        writes(&mut rig, 0, b"more");
+        if update {
+            let reply = oneshot::channel().0;
+            rig.core.handle(Command::UpdateProceed { token: None, reply });
+        }
+        let from = Instant::now();
+        rig.core.shutdown();
+        p.disk.flush();
+        assert!(from.elapsed() < follow::SAVE_WAITS / 2, "update: {update}, {:?}", from.elapsed());
+        assert_eq!(rig.backend.ending.lock().unwrap()[1], "Done", "update: {update}");
+    }
+}
+
+/// What the holder has kept meanwhile is waited for in a quit, and only that.
+#[test]
+fn it_is_known_whether_a_holder_has_more() {
+    let p = Persisted::new();
+    let (mut rig, _) = at_work(&p);
+    let mut behind = |rig: &mut Rig| {
+        let (reply, mut said) = oneshot::channel();
+        rig.core.handle(Command::Behind { reply });
+        said.try_recv().unwrap()
+    };
+    assert!(!behind(&mut rig));
+    save(&mut rig, &p);
+    holder(&rig, 0).output.lock().unwrap().push(b"more");
+    let mut rig = kept_tests::begins(&p, rig, here);
+    assert!(behind(&mut rig));
+    kept_tests::comes(&mut rig, 0);
+    assert!(!behind(&mut rig));
+}
+
 /// Nothing can keep its new shell: a page that waits is served, and the
 /// terminal of the one before is nobody's any more.
 #[test]
