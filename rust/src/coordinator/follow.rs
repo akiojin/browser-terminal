@@ -525,11 +525,19 @@ pub struct Recorded {
     written: bool,
 }
 impl Recorded {
-    fn wait(&self, limit: Duration) -> Option<Now> {
+    /// Not after `until`, and not once the terminals are to `end`: nobody
+    /// will go on with one (BT-005 FR-21).
+    fn wait(&self, until: Instant, ends: &AtomicBool) -> Option<Now> {
+        const LOOKS: Duration = Duration::from_millis(20);
         let (slot, come) = &*self.now;
-        let waits = |slot: &mut Slot| matches!(slot, Slot::Waiting);
-        let slot = slot.lock().unwrap();
-        let (mut slot, _) = come.wait_timeout_while(slot, limit, waits).unwrap();
+        let mut slot = slot.lock().unwrap();
+        while matches!(*slot, Slot::Waiting) && !ends.load(Ordering::Acquire) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            slot = come.wait_timeout(slot, left.min(LOOKS)).unwrap().0;
+        }
         match std::mem::replace(&mut *slot, Slot::Late) {
             Slot::Here(now) => now,
             Slot::Waiting | Slot::Late => None,
@@ -578,14 +586,14 @@ pub(super) fn write(
     places: &[split::recovery::Retained],
     states: Vec<Option<Recorded>>,
     last: bool,
+    ends: &AtomicBool,
 ) {
     let until = Instant::now() + if last { LAST_SAVE_WAITS } else { SAVE_WAITS };
     for (place, recorded) in places.iter().zip(states) {
         let Some(mut recorded) = recorded else {
             continue;
         };
-        let left = until.saturating_duration_since(Instant::now());
-        let Some(Now { mut terminal, .. }) = recorded.wait(left) else {
+        let Some(Now { mut terminal, .. }) = recorded.wait(until, ends) else {
             continue; // (it says so when it has it)
         };
         terminal.about.title = std::mem::take(&mut recorded.title);

@@ -106,6 +106,10 @@ pub const UPDATING_REFUSAL: &str = "the server is updating";
 /// (structural changes — create, rename, kill, close, exit — are saved at
 /// once).
 pub const PERSIST_DELAY: Duration = Duration::from_secs(1);
+/// How long a quit waits for output that the holders have and the tabs do not:
+/// right after a start or a restart, or in an update. (Windows leaves about
+/// 5 s for all of it where a window is closed or a person signs out.)
+const CATCHES_UP: Duration = Duration::from_secs(1);
 
 /// The session store, as the coordinator uses it: where it is, and the
 /// thread that writes it (the split layout: [`crate::split`]).
@@ -137,6 +141,8 @@ pub struct StoreTarget {
     unwritten: Arc<Mutex<split::Unwritten>>,
     /// How many bytes had to be given up, by the tabs' ids: to be said.
     lost: Arc<Mutex<Vec<(String, u64)>>>,
+    /// The terminals end with this process: no save waits for their state.
+    quits: Arc<AtomicBool>,
 }
 
 /// What a save has on disk.
@@ -158,7 +164,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default(), quits: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -194,7 +200,7 @@ impl StoreTarget {
         let ((saved, settled, index, left_out), write_ms) = stages::timed(|| {
             let mut writer = self.writer.lock().unwrap();
             unwritten.join(&mut writer, snapshot, &mut places);
-            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places, states) };
+            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places, states, &self.quits) };
             let left_out = writer.left_out(snapshot, &retained);
             (saved, settled, writer.indexed(), left_out)
         });
@@ -249,7 +255,7 @@ impl StoreTarget {
     /// and only what is on disk with its place is given up by the holder
     /// (BT-003 FR-87).
     /// Answers too which tabs have their receipt.
-    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained], states: Vec<Option<follow::Recorded>>) -> (std::io::Result<split::Saved>, HashSet<String>) {
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained], states: Vec<Option<follow::Recorded>>, quits: &AtomicBool) -> (std::io::Result<split::Saved>, HashSet<String>) {
         // (One data directory has one place for them.)
         let records = links.first().map(|link| link.records()).unwrap_or_default();
         if let Err(e) = (!links.is_empty()).then(|| split::recovery::create_records(&records)).transpose() {
@@ -259,7 +265,7 @@ impl StoreTarget {
             return (writer.save(snapshot), Default::default());
         }
         // (Each is there before the record that it belongs to.)
-        follow::write(&records, places, states, snapshot.last);
+        follow::write(&records, places, states, snapshot.last, quits);
         let kept = writer.save_retained(snapshot, path, &records, places);
         let mut settled = HashSet::new();
         for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
@@ -865,6 +871,11 @@ pub enum Command {
     TerminalLate { session: String },
     /// What its holder still has did not come in time.
     TerminalBehind { session: String },
+    /// The PTYs that a holder keeps, by their tabs' ids, where their output is
+    /// saved.
+    Kept { reply: oneshot::Sender<Vec<(String, split::Link)>> },
+    /// Whether one of these tabs has not all of its output up to there.
+    Behind { ends: Vec<(String, Option<u64>)>, reply: oneshot::Sender<bool> },
     /// The program made it known again.
     TerminalKnown { session: String },
     /// What the page has made of the state it was sent (BT-009 FR-52).
@@ -906,7 +917,8 @@ pub enum Command {
     Save { reply: oneshot::Sender<Save> },
     /// The tabs, as a handover knows them.
     UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
-    Shutdown { reply: oneshot::Sender<()> },
+    /// `ends`: up to where these tabs' holders have their output, if they said.
+    Shutdown { ends: Vec<(String, Option<u64>)>, reply: oneshot::Sender<()> },
 }
 
 /// How many terminals go on without the server, and end with Quit (BT-005
@@ -1983,6 +1995,34 @@ impl Core {
         self.persist_now();
     }
 
+    /// How much of the output up to there this tab has not.
+    fn not_taken(&self, id: &str, end: u64) -> u64 {
+        let kept = self.sessions.iter().find(|s| s.id == id && s.alive).and_then(|s| s.kept.as_ref());
+        // (No place: nothing of it has come.)
+        kept.map_or(0, |kept| end.saturating_sub(kept.place.as_ref().map_or(0, |place| place.1.raw)))
+    }
+
+    /// bt ends, and the holders with it: what no tab has by now is in no save,
+    /// and is not lost in silence (BT-005 FR-21).
+    fn say_what_is_missing(&self, ends: &[(String, Option<u64>)]) {
+        if self.backend.has_left() {
+            return; // (another host has it)
+        }
+        for session in &self.sessions {
+            let Some((id, end)) = ends.iter().find(|(id, _)| *id == session.id) else { continue };
+            // (No program that is known: there is nothing to be missing yet.)
+            let runs = session.alive && session.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some());
+            let line = match end.map(|end| self.not_taken(id, end)) {
+                Some(0) => continue,
+                Some(lost) => format!("quit: at least the last {lost} bytes of output did not come in time and are not saved"),
+                None if !runs => continue,
+                None => "quit: the process that keeps the terminal did not answer; its last output may be missing".to_owned(),
+            };
+            crate::log_warn!("terminal {id}: {line}");
+            self.audit(&session.name, "server", &line);
+        }
+    }
+
     fn audit(&self, session: &str, via: &str, line: &str) {
         if let Some(audit) = &self.cfg.audit {
             audit.record(session, via, line);
@@ -2951,6 +2991,7 @@ impl Core {
             self.terminal_comes_to(id, to);
             return; // (all of it is an image that has not ended yet)
         }
+        let ends = self.ends.load(Ordering::Acquire);
         let Some(session) = self.session_mut(id) else { return };
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
@@ -2968,7 +3009,9 @@ impl Core {
         // the history is not read again (Issue #124).
         let at = session.end();
         session.scrollback.push(&data, cap);
-        if let (Some(terminal), Some(waiting)) = (&session.terminal, follows) {
+        // (Nobody will ask for its state when bt is to end, and it is slower
+        // than the output: that would wait for it.)
+        if let (Some(terminal), Some(waiting), false) = (&session.terminal, follows, ends) {
             terminal.output(at, data.clone(), waiting);
         }
         // Keep at most ~4x scrollback of plain text.
@@ -3051,7 +3094,11 @@ impl Core {
     /// The shell of an open tab did not come. (Where that is known at once, no
     /// tab is made, or it is held in the same way.)
     fn pty_not_started(&mut self, id: &str, why: &str) {
+        let ends = self.ends.load(Ordering::Acquire);
         let Some(session) = self.session_mut(id).filter(|s| s.alive) else { return };
+        // (bt is to end, and nothing is started for that: the tab stays one,
+        // and has its shell at the next start.)
+        session.stopped_by_product |= ends;
         if session.stopped_by_product || !self.guard.accepts_work() {
             return self.pty_exited(id);
         }
@@ -3078,6 +3125,7 @@ impl Core {
     /// FR-16).
     fn pty_not_kept(&mut self, id: &str) {
         let Some(index) = self.sessions.iter().position(|s| s.id == id && s.alive) else { return };
+        self.sessions[index].stopped_by_product |= self.ends.load(Ordering::Acquire);
         if self.sessions[index].stopped_by_product || !self.guard.accepts_work() {
             // (An update is under way. If it is not applied, the shell that
             // comes then gets what was typed.)
@@ -3615,6 +3663,10 @@ impl Core {
             self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
         }
         let handing_over = self.guard.state() == GuardState::Saved;
+        if let Some(target) = self.cfg.store.as_ref().filter(|_| quitting) {
+            // (One from before this may be waiting for some as well.)
+            target.quits.store(true, Ordering::Release);
+        }
         self.persist_now();
         if quitting {
             crate::update::build::die_at("quit:saving");
@@ -4293,6 +4345,14 @@ impl Core {
                 }
             }
             Command::TerminalBehind { session } => self.terminal_comes_to(&session, u64::MAX),
+            Command::Kept { reply } => {
+                let kept = |s: &Session| Some((s.id.clone(), s.kept.as_ref().filter(|_| s.alive)?.link.clone()));
+                let saved = self.cfg.store.is_some();
+                let _ = reply.send(self.sessions.iter().filter(|_| saved).filter_map(kept).collect());
+            }
+            Command::Behind { ends, reply } => {
+                let _ = reply.send(ends.iter().any(|(id, end)| end.is_some_and(|end| self.not_taken(id, end) > 0)));
+            }
             Command::TerminalKnown { session } => self.terminal_known(&session),
             Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
             Command::TerminalReset { session, client, key } => self.terminal_reset(&session, client, key),
@@ -4351,7 +4411,8 @@ impl Core {
                 self.persist_now();
                 let _ = reply.send(self.final_save_outcome());
             }
-            Command::Shutdown { reply } => {
+            Command::Shutdown { ends, reply } => {
+                self.say_what_is_missing(&ends);
                 self.shutdown();
                 let _ = reply.send(());
                 return false;
@@ -4642,9 +4703,39 @@ impl Coordinator {
         self.ask(|reply| Command::Save { reply }).await
     }
 
+    /// What the holders have by now, and no tab yet: all that was put out
+    /// while nobody took it, between two servers or in an update that did not
+    /// happen. Nobody has it once they go (BT-005 FR-21). Returned: up to where
+    /// each has it, if it said.
+    async fn catch_up(&self) -> Vec<(String, Option<u64>)> {
+        // (After a restore that is under way: its time does not count.)
+        let kept = self.ask(|reply| Command::Kept { reply }).await.unwrap_or_default();
+        let until = tokio::time::Instant::now() + CATCHES_UP;
+        // Side by side: one that does not answer must not keep the others.
+        let looks: Vec<_> = kept
+            .into_iter()
+            .map(|(id, link)| (id, tokio::task::spawn_blocking(move || link.0.reaches())))
+            .collect();
+        let mut ends = Vec::new();
+        for (id, look) in looks {
+            let end = tokio::time::timeout_at(until, look).await;
+            ends.push((id, end.ok().and_then(|end| end.ok()?.ok())));
+        }
+        // (An answer can take long as well, behind the output of others.)
+        let behind = || self.ask(|reply| Command::Behind { ends: ends.clone(), reply });
+        while let Ok(Some(true)) = tokio::time::timeout_at(until, behind()).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ends
+    }
+
     /// Destroy every session and stop the actor.
     pub async fn shutdown(&self) {
-        self.ask(|reply| Command::Shutdown { reply }).await;
+        let ends = match self.ends.load(Ordering::Acquire) {
+            true => self.catch_up().await,
+            false => Vec::new(),
+        };
+        self.ask(|reply| Command::Shutdown { ends, reply }).await;
     }
 }
 
@@ -5862,7 +5953,7 @@ mod tests {
         rig.attach_new();
         rig.output(0, b"unsaved tail");
         let (reply, _done) = oneshot::channel();
-        rig.core.handle(Command::Shutdown { reply });
+        rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
         // The store holds both sessions, alive, with the output the timer
         // had not saved yet — not the empty list the destroys leave.
         let saved = p.saved();
@@ -6793,7 +6884,7 @@ mod tests {
         rig.output(0, b"output");
         assert_eq!(rig.core.persist_due(), None);
         let (reply, _done) = oneshot::channel();
-        rig.core.handle(Command::Shutdown { reply });
+        rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
         p.disk.flush();
         assert_eq!(std::fs::read(p.store()).unwrap(), original);
         assert_eq!(std::fs::read(store::backup_path(&p.store())).unwrap(), backup);
@@ -6861,7 +6952,7 @@ mod tests {
             rig.core.rename(&a.session(), Some("build".into()));
             rig.output(1, b"bye\r\n");
             let (reply, _done) = oneshot::channel();
-            rig.core.handle(Command::Shutdown { reply });
+            rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
             (a.session(), b.session())
         };
 
@@ -8050,7 +8141,7 @@ mod tests {
         // The old host leaves: the pages get the update signal and the
         // close — not "server stopped".
         let (reply, _done) = oneshot::channel();
-        rig.core.handle(Command::Shutdown { reply });
+        rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
         assert_eq!(a.drain(), [Outbound::Text(UPDATING_MSG.into()), Outbound::Close]);
         assert!(!p.audit_lines().iter().any(|l| l.contains("server stopped")));
         // The next version restores both, each with a fresh shell.
@@ -8337,7 +8428,7 @@ mod tests {
         a.drain();
         b.drain();
         let (reply, mut done) = oneshot::channel();
-        assert!(!rig.core.handle(Command::Shutdown { reply }));
+        assert!(!rig.core.handle(Command::Shutdown { ends: Vec::new(), reply }));
         assert!(done.try_recv().is_ok());
         // Each client is told why, then closed.
         let goodbye = [Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()), Outbound::Close];

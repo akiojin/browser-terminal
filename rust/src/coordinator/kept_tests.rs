@@ -439,7 +439,7 @@ fn a_stop_of_the_server_saves_before_the_holders_go() {
     rig.attach_new();
     writes(&mut rig, 0, b"the last words");
     let (reply, _done) = oneshot::channel();
-    rig.core.handle(Command::Shutdown { reply });
+    rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
     let told = holder(&rig, 0).heard();
     assert_eq!(told, ["saved 14 14", "end"]);
     assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
@@ -1142,7 +1142,7 @@ fn the_end_of_the_server_says_what_became_of_the_final_save() {
         }
         let before = rig.backend.spawns.lock().unwrap()[0].ops.lock().unwrap().len();
         let (reply, _done) = oneshot::channel();
-        rig.core.handle(Command::Shutdown { reply });
+        rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
         let ending = rig.backend.ending.lock().unwrap().clone();
         assert_eq!(ending[0], format!("quit after {before}"));
         // A page that knows the tab as a kept one goes back to it all the same
@@ -1177,7 +1177,7 @@ fn a_handover_asks_for_the_end_of_nothing() {
     assert!(rig.core.guard.state() == GuardState::Saved);
     rig.backend.leave().unwrap();
     let (reply, _done) = oneshot::channel();
-    rig.core.handle(Command::Shutdown { reply });
+    rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
     // (The next version has the same shell.)
     assert!(!page.drain().contains(&Outbound::Text(RENEWED_MSG.into())));
     assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
@@ -1403,6 +1403,28 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
         .contains("here"));
     p.disk.flush();
     assert_eq!(holder(&rig, 0).heard(), ["release"]);
+}
+
+/// The quit is under way when it is known that no shell comes: the tab is an
+/// open one all the same, and has its shell at the next start.
+#[test]
+fn a_tab_whose_shell_did_not_come_before_the_quit_stays_a_tab() {
+    for event in [PtyEvent::NotKept("no room".into()), PtyEvent::NotStarted("it was to end".into())] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        rig.attach_new();
+        rig.core.sessions[0].user_name = Some("build".into());
+        *rig.backend.kept_in.lock().unwrap() = None;
+        rig.core.ends.store(true, Ordering::Release);
+        rig.emit(0, event);
+        assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+        rig.core.shutdown();
+        p.disk.flush();
+        let rig = p.started();
+        let tabs: Vec<_> = rig.core.sessions.iter().map(|s| (s.user_name.clone(), s.alive)).collect();
+        assert_eq!(tabs, [(Some("build".into()), true)]);
+        assert!(!rig.core.sessions[0].transcript.text_since(0.0).contains("could not be started"));
+    }
 }
 
 /// Its shell has only just started then, however long the tab has waited: a

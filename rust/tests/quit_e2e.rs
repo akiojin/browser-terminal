@@ -96,8 +96,16 @@ impl Product {
     }
     /// `die_at`: where this run ends as if it had been killed.
     fn start(&mut self, die_at: &str) {
+        self.launch(die_at, "");
+        self.wait("the product did not start", START, || {
+            self.call("GET", "/sessions", "")
+                .is_some_and(|(s, _)| s == 200)
+        });
+    }
+    /// `picks`: what is picked in its menu already.
+    fn launch(&mut self, die_at: &str, picks: &str) {
         assert!(self.child.is_none());
-        fs::write(self.dir.join("picks"), "").unwrap();
+        fs::write(self.dir.join("picks"), picks).unwrap();
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -127,10 +135,6 @@ impl Product {
                 }
                 child => break child.unwrap(),
             }
-        });
-        self.wait("the product did not start", START, || {
-            self.call("GET", "/sessions", "")
-                .is_some_and(|(s, _)| s == 200)
         });
     }
     fn log(&self) -> String {
@@ -541,7 +545,13 @@ fn a_holder_that_does_not_answer_keeps_nobody_waiting_and_is_not_forgotten() {
     let open = standing[0].open();
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].seat, silent.id);
-    assert_eq!(standing[0].left, Word::Is([open[0].birth.to_string()].into()));
+    // (On a machine that is busy the process does not wait for that.)
+    let late = product.log().contains("what is left is cleared away at the next start");
+    if !(late && standing[0].left == Word::None) {
+        assert_eq!(standing[0].left, Word::Is([open[0].birth.to_string()].into()));
+    }
+    let said = format!("terminal {}: quit: the process that keeps the terminal did not answer", silent.id);
+    assert!(product.log().contains(&said), "{}", product.log());
     // Its record stays for as long as it is not confirmed.
     let heard = product.next_start();
     assert!(heard.contains("restore deferred"), "{heard}");
@@ -694,6 +704,60 @@ fn a_seat_whose_holder_was_lost_is_over_when_nothing_of_it_runs() {
     product.finish();
 }
 
+/// Files alone are nothing that somebody has to come back for (BT-002 FR-49).
+#[test]
+fn what_no_longer_runs_does_not_go_on() {
+    use browser_terminal::supervisor::{anything_goes_on, anything_kept};
+    let mut product = Product::new("");
+    let tab = product.open();
+    let data = product.area().parent().unwrap().to_owned();
+    assert!(anything_goes_on(&data));
+    product.kill();
+    assert!(anything_goes_on(&data));
+    assert!(tab.holder.kill());
+    product.wait("the program stayed", RECLAIM, || tab.over());
+    assert!(anything_kept(&data));
+    assert!(!anything_goes_on(&data), "{:?}", product.files());
+    // (What cannot be read may be anything.)
+    fs::write(product.area().join(&tab.id).join("result"), "?").unwrap();
+    assert!(anything_goes_on(&data));
+    fs::remove_dir_all(product.area()).unwrap();
+    product.start("");
+    product.finish();
+}
+
+/// What the holders kept while there was no server is on disk before they go,
+/// also if the quit is there before the server.
+#[test]
+fn a_quit_right_after_a_start_has_what_came_before_it() {
+    let mut product = Product::new("");
+    let tab = product.open();
+    product.type_line(
+        &tab.id,
+        if cfg!(windows) {
+            "while (!(Test-Path enough)) { sleep -m 50 }; [Console]::Write((\"0123456789`r`n\" * 100000)); echo ('last' + ' words')"
+        } else {
+            "while [ ! -e enough ]; do sleep 0.05; done; yes 0123456789 | head -c 1000000; echo 'last'' words'; touch done"
+        },
+    );
+    // (By then the shell has it.)
+    product.wait("the line did not come", RECLAIM, || product.text(&tab.id).contains("enough"));
+    product.kill();
+    fs::write(product.dir.join("enough"), "").unwrap();
+    // (On Windows the console alone knows when it is through.)
+    match cfg!(windows) {
+        true => thread::sleep(Duration::from_secs(20)),
+        false => product.wait("the output did not end", START, || product.dir.join("done").exists()),
+    }
+    product.launch("", "quit\n");
+    let (code, _) = product.ended();
+    assert_eq!(code, 0, "{}", product.log());
+    assert!(!product.log().contains("are not saved"), "{}", product.log());
+    product.start("");
+    product.is_back(&[tab], "last words");
+    product.finish();
+}
+
 /// The place where a new tab's holder is being launched, and that does not come
 /// to an end for as long as the file is there.
 fn launching() -> (Product, Tab, PathBuf) {
@@ -725,6 +789,8 @@ fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     let (code, took) = product.ended();
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    // (Nothing ran there: nothing is missing.)
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     fs::remove_file(program).unwrap();
     let heard = product.next_start();
@@ -762,6 +828,8 @@ fn a_holder_that_answers_during_the_quit_gets_no_program() {
     let (code, took) = product.ended();
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    // (Nothing ran there: nothing is missing.)
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     let heard = product.next_start();
     assert!(!heard.contains("last quit") && !heard.contains("deferred"), "{heard}");
@@ -796,6 +864,8 @@ fn launches_that_wait_for_their_turn_do_not_get_it_after_the_quit() {
     let (code, took) = product.ended();
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
+    // (Nothing ran there: nothing is missing.)
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     let _ = fs::remove_file(slow);
     let heard = product.next_start();

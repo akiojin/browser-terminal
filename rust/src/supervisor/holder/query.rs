@@ -203,7 +203,7 @@ pub fn check_place(area: &Path) -> Result<(), String> {
     seats(area).map(drop).map_err(|e| format!("the kept terminals cannot be told ({e})"))
 }
 
-fn seats(area: &Path) -> io::Result<Vec<String>> {
+pub(super) fn seats(area: &Path) -> io::Result<Vec<String>> {
     let state = area.join(STATE);
     match state.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),

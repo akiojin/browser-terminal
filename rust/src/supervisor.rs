@@ -90,10 +90,15 @@ pub fn anything_kept(area: &Path) -> bool {
 }
 
 /// The same, and nobody has asked them to end either: with a quit on record
-/// they end by themselves (BT-005 FR-21).
+/// they end by themselves (BT-005 FR-21). Where only files are left of them
+/// there is nothing to go on. (What cannot be told counts as something.)
 pub fn anything_goes_on(area: &Path) -> bool {
     let quit = || shutdown::requests(area).is_ok_and(|found| !found.readable.is_empty());
-    anything_kept(area) && !quit()
+    #[cfg(any(windows, target_os = "macos"))]
+    let over = || holder::left::nothing_runs(area).unwrap_or(false);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let over = || false;
+    anything_kept(area) && !quit() && !over()
 }
 
 /// Ready and Commit must both reject unknown state in the real store. Who
@@ -287,11 +292,13 @@ pub mod host;
 #[cfg(any(test, windows, target_os = "macos"))]
 pub mod login;
 
-/// Whether holders that this process starts end with their login. Only a build
-/// for the comparison can be told to.
+/// Whether holders that this process starts end with their login (BT-005
+/// FR-22). Where bt keeps terminals they do: a login's end that is not noticed
+/// leaves programs behind. Before that only a build for the comparison can be
+/// told to.
 #[cfg(any(windows, target_os = "macos"))]
 fn watches_login() -> bool {
-    cfg!(all(feature = "supervisor-lab", debug_assertions))
+    ACCEPTED || cfg!(all(feature = "supervisor-lab", debug_assertions))
         && std::env::var_os("BT_DEBUG_WATCH_LOGIN").is_some_and(|v| v == "1")
 }
 pub mod identity;

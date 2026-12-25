@@ -473,14 +473,23 @@ impl World {
 
     /// Start the product through the console entry, as a user would.
     fn start_host(&self, extra: &[(&str, &str)]) -> Host {
-        let mut child = Command::new(self.install.join(CONSOLE_ENTRY))
+        let mut command = Command::new(self.install.join(CONSOLE_ENTRY));
+        let mut stdin = Stdio::null();
+        // (Named, it is a window of its own whatever the default terminal is.
+        // It passes on what is written there, and closes when its input ends.)
+        if extra.contains(&WINDOW_CLOSES) {
+            command = Command::new("conhost.exe");
+            command.arg(self.install.join(CONSOLE_ENTRY));
+            stdin = Stdio::piped();
+        }
+        let mut child = command
             .arg("--config")
             .arg(&self.config)
             .envs(self.env())
             .envs(extra.iter().copied())
             .env_remove("BT_DEBUG_UPDATE_DIE_AT")
             .envs(extra.iter().copied())
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -2612,6 +2621,49 @@ enum Quit {
     Committed,
 }
 
+/// Not Quit in the tray: the black window that bt was started in is closed.
+/// Windows leaves it 5 seconds then.
+const WINDOW_CLOSES: (&str, &str) = ("BT_TEST_WINDOW_CLOSES", "1");
+
+/// Close the console window of this process, as its ✕ does.
+#[cfg(windows)]
+fn close_the_window_of(world: &World, pid: u32) {
+    let script = world.root.join("close.ps1");
+    fs::write(
+        &script,
+        r#"
+$k = Add-Type -PassThru -Namespace BtTest -Name Window -MemberDefinition @'
+[DllImport("kernel32.dll")] public static extern bool FreeConsole();
+[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);
+[DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr w, System.Text.StringBuilder name, int max);
+[DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr w, uint message, IntPtr a, IntPtr b);
+'@
+[void]$k::FreeConsole()
+if (-not $k::AttachConsole([uint32]$args[0])) { exit 2 }
+$window = $k::GetConsoleWindow()
+[void]$k::FreeConsole()
+$name = New-Object System.Text.StringBuilder 100
+[void]$k::GetClassNameW($window, $name, 100)
+# (A terminal has it: the window that is seen is another one.)
+if ($name.ToString() -ne 'ConsoleWindowClass') { [Console]::Error.WriteLine("window $window of class '$name'"); exit 3 }
+if (-not $k::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { exit 4 }
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut command = Command::new("powershell.exe");
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000); // CREATE_NO_WINDOW
+    let ran = command.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]).arg(&script).arg(pid.to_string()).output().unwrap();
+    let why = match ran.status.code() {
+        Some(0) => return,
+        Some(2) => "it has no console",
+        Some(3) => "it has no window of the classic console",
+        _ => "it failed",
+    };
+    panic!("the window of {pid} was not closed: {why}\n{}", String::from_utf8_lossy(&ran.stderr));
+}
+
 /// Wherever it comes: bt ends, everything it had ends with it, and the tabs
 /// are there at the next start.
 fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
@@ -2640,11 +2692,28 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
         Quit::Alone | Quit::Committed => world.who().unwrap().1,
     };
     assert_eq!(asked == old, matches!(when, Quit::Starting | Quit::Trying | Quit::HandedOver));
-    world.pick(&format!("quit@{asked}"));
-    // (Until it has been read.)
-    std::thread::sleep(Duration::from_millis(500));
-    fs::remove_file(&gate).unwrap();
-    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let closes = extra.contains(&WINDOW_CLOSES);
+    #[cfg(windows)]
+    if closes {
+        let created = browser_terminal::update::process::created_at(asked).unwrap();
+        close_the_window_of(&world, asked);
+        let from = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&gate).unwrap();
+        // (Before Windows ends it, which is after 5 seconds.)
+        wait_for("bt to end by itself", Duration::from_secs(30), || browser_terminal::update::process::created_at(asked) != Some(created));
+        let took = from.elapsed();
+        assert!(took < Duration::from_millis(4500), "{took:?}\n{}", host.output());
+        // (Its launcher had the same window.)
+        host.exit_code(Duration::from_secs(60));
+    }
+    if !closes {
+        world.pick(&format!("quit@{asked}"));
+        // (Until it has been read.)
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&gate).unwrap();
+        assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    }
     let shells = || -> Vec<u32> { fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect() };
     let said = || format!("{when:?}\n{}\n{}", host.output(), world.trial_log());
     wait_for("every shell to end", Duration::from_secs(60), || world.who().is_none() && !shells().iter().any(|pid| stub_runs(*pid)));
@@ -2652,7 +2721,9 @@ fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
     let audit = fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
     let reasons: Vec<_> = audit.lines().filter_map(|line| line.split_once("\tserver stopping: ").map(|(_, why)| why)).collect();
     let expected: &[&str] = match when {
+        Quit::HandedOver if closes => &["the console window was closed (during the handover: the next process ends too)", "Quit, or a signal, during the update"],
         Quit::HandedOver => &["Quit in the tray (during the handover: the next process ends too)", "Quit, or a signal, during the update"],
+        _ if closes => &["the console window was closed"],
         _ => &["Quit in the tray"],
     };
     assert_eq!(reasons, expected, "{}", said());
@@ -2698,6 +2769,13 @@ fn a_quit_while_the_next_version_is_started_is_not_undone() {
 #[test]
 fn a_quit_after_the_handover_is_for_the_next_version() {
     quits_during_an_update(Quit::HandedOver, &[]);
+}
+#[cfg(windows)]
+#[test]
+fn a_window_that_is_closed_during_an_update_ends_all() {
+    for when in [Quit::Trying, Quit::HandedOver] {
+        quits_during_an_update(when, &[WINDOW_CLOSES]);
+    }
 }
 #[test]
 fn a_quit_before_the_commit_ends_nothing_half() {

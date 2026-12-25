@@ -39,6 +39,33 @@ impl Kept {
             assert_eq!(text.matches("stub shell for").count(), 1, "{text}");
         }
     }
+    /// bt has gone and nothing is kept any more; otherwise what is there.
+    fn goes(&self, host: &Host) {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while self.0.who().is_some() || self.state().exists() {
+            if Instant::now() > deadline {
+                let mut there = vec![self.state()];
+                let mut left = format!("{:?}\n", self.0.who());
+                while let Some(path) = there.pop() {
+                    match fs::read_dir(&path) {
+                        Ok(entries) => there.extend(entries.flatten().map(|entry| entry.path())),
+                        Err(_) => {
+                            let text = fs::read(&path).unwrap_or_default();
+                            // (Some hold what a program has printed, or a secret.)
+                            let shown = match path.starts_with(self.state().join("quit")) {
+                                true => String::from_utf8_lossy(&text).into_owned(),
+                                false => format!("{} bytes", text.len()),
+                            };
+                            left += &format!("{}: {shown}\n", path.strip_prefix(self.state()).unwrap().display());
+                        }
+                    }
+                }
+                let audit = fs::read_to_string(self.0.config_dir.join("audit.log")).unwrap_or_default();
+                panic!("not everything has gone\n{left}{audit}\n{}\n{}", host.output(), self.0.trial_log());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
     fn close(&self) {
         for id in self.0.tab_order() {
             let _ = self.0.request("DELETE", &format!("/sessions/{id}"), None);
@@ -557,6 +584,56 @@ fn a_quit_during_an_update_ends_what_is_kept() {
     quits_during_an_update(Quit::Starting, &[KEEP]);
 }
 
+/// The same where Windows leaves 5 seconds for it.
+#[cfg(windows)]
+#[test]
+fn a_window_that_is_closed_during_an_update_ends_what_is_kept() {
+    for when in [Quit::Trying, Quit::HandedOver] {
+        quits_during_an_update(when, &[KEEP, WINDOW_CLOSES]);
+    }
+}
+
+/// BT-005 FR-21: it had let go of what it keeps when it was asked, and has what
+/// was printed since then too before it ends that.
+#[cfg(unix)]
+#[test]
+fn a_quit_during_an_update_has_what_was_printed_meanwhile() {
+    let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+    let world = &kept.0;
+    let picks = world.picks();
+    // (The trial must not be over before the program has printed enough.)
+    let env = [KEEP, ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_HANG_AT", "candidate:ready")];
+    let mut host = world.start_host(&env);
+    world.wait_serving(OLD);
+    let old = world.who().unwrap().1;
+    let id = world.create_session("build");
+    let seen = world.root.join("seen");
+    let count = format!("n=0; while :; do n=$((n+1)); echo \"<$n>\"; echo $n > '{}'; sleep 0.003; done", seen.display());
+    assert_eq!(world.exec_line(&id, &count).status, 200);
+    let now = || fs::read_to_string(&seen).ok()?.trim().parse::<u32>().ok();
+    wait_for("the program to print", Duration::from_secs(30), || now() > Some(100));
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("on trial"));
+    let let_go = now();
+    wait_for("more of it", Duration::from_secs(30), || now() > let_go.map(|n| n + 200));
+    let mut printed = None;
+    wait_for("a number", Duration::from_secs(5), || {
+        printed = now();
+        printed.is_some()
+    });
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    kept.goes(&host);
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    let said = numbers(&world.transcript(&id));
+    let last = said.last().copied();
+    assert!(last >= printed && said.iter().copied().eq(1..=last.unwrap()), "{printed:?} {last:?}\n{}", host.output());
+    kept.close();
+}
+
 /// BT-005 FR-22: the login ends while an update is being tried, and with it bt
 /// is asked to end. The programs have gone, and the tabs are open tabs still.
 #[test]
@@ -578,7 +655,7 @@ fn a_login_that_ends_during_an_update_closes_no_tab() {
     std::thread::sleep(Duration::from_secs(1));
     world.pick(&format!("quit@{old}"));
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
-    wait_for("the holders to go", Duration::from_secs(40), || world.who().is_none() && !kept.state().exists());
+    kept.goes(&host);
     fs::remove_file(&ends).unwrap();
     let _next = world.start_host(&[KEEP]);
     world.wait_serving(OLD);
