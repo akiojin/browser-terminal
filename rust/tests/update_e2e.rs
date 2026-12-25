@@ -2705,6 +2705,42 @@ fn a_quit_before_the_commit_ends_nothing_half() {
     quits_during_an_update(Quit::Committed, &[]);
 }
 
+
+/// Quit as soon as the next version serves, and before it has written that
+/// down: the update is on record as what it was, and not as one whose service
+/// failed (BT-002 FR-36, FR-49).
+#[test]
+fn a_quit_right_after_an_update_leaves_it_on_record() {
+    let world = World::new();
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let env = [
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-record"),
+    ];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let waits = "waiting at candidate:before-record";
+    wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
+    world.pick(&format!("quit@{}", world.who().unwrap().1));
+    // (Until it stops, which goes on record before it does.)
+    let audit = world.config_dir.join("audit.log");
+    wait_for("the end", Duration::from_secs(20), || fs::read_to_string(&audit).unwrap().contains("server stopping: Quit in the tray"));
+    std::thread::sleep(Duration::from_secs(1));
+    fs::remove_file(&gate).unwrap();
+    wait_for("bt to end", Duration::from_secs(30), || world.who().is_none());
+    world.wait_headline("updated to 0.5.1");
+    // (The process goes a moment after its port.)
+    std::thread::sleep(Duration::from_secs(2));
+    let _next = world.start_host(&[]);
+    world.wait_serving("0.5.1");
+    assert_eq!((world.headline().as_str(), world.sessions()), ("updated to 0.5.1", before), "{}", world.trial_log());
+}
+
 /// A holder record appears after the selection changed, before restore.
 /// The candidate must keep the commit and show a read-only hold.
 #[test]
