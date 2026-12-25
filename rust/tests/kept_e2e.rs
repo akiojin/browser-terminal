@@ -12,6 +12,7 @@ use bt_install::{
     selection::{self, Selection, Slot},
 };
 use std::{
+    collections::HashSet,
     fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
@@ -36,6 +37,8 @@ struct Product {
     port: u16,
     child: Option<Child>,
     kept: bool,
+    /// Its holders end with the login. (A file tells them of that.)
+    watch: bool,
 }
 /// One that nobody has. Not from the system: what it gives out it may give to
 /// another product, or to a connection of one, before this one has taken it.
@@ -59,6 +62,11 @@ impl Product {
         Self::with_shell(kept, shell)
     }
     fn with_shell(kept: bool, shell: &str) -> Self {
+        let mut product = Self::set_up(kept, shell);
+        product.start();
+        product
+    }
+    fn set_up(kept: bool, shell: &str) -> Self {
         let dir = std::env::temp_dir()
             .canonicalize()
             .unwrap()
@@ -78,14 +86,13 @@ impl Product {
             ),
         )
         .unwrap();
-        let mut product = Self {
+        Self {
             dir,
             port,
             child: None,
             kept,
-        };
-        product.start();
-        product
+            watch: false,
+        }
     }
     fn start(&mut self) {
         let log = fs::File::create(self.dir.join("log.txt")).unwrap();
@@ -99,6 +106,7 @@ impl Product {
                 .env("BT_NO_TRAY", "1")
                 .env("BT_KEPT_TEST", "from the server")
                 .env("BT_DEBUG_KEEP_TERMINALS", if self.kept { "1" } else { "0" })
+                .env("BT_DEBUG_WATCH_LOGIN", if self.watch { "1" } else { "0" })
                 .stdin(Stdio::null())
                 .stdout(log.try_clone().unwrap())
                 .stderr(log)
@@ -206,6 +214,12 @@ impl Product {
         };
         let pid = |of: &serde_json::Value| of["pid"].as_u64().unwrap() as u32;
         [pid(&read("result")["started"]), pid(&read("shell"))]
+    }
+    /// The starts that anything is recorded of: how to go on, a terminal's state.
+    fn starts_recorded(&self) -> HashSet<String> {
+        let there = fs::read_dir(self.dir.join("pty-supervisor/records"));
+        let names = there.into_iter().flatten().flatten().map(|e| e.file_name().into_string().unwrap());
+        names.map(|name| name.split('.').next().unwrap().to_owned()).collect()
     }
     fn recorded(&self) -> Vec<PathBuf> {
         let there = fs::read_dir(self.dir.join("pty-supervisor/records"));
@@ -317,15 +331,44 @@ impl Page {
     }
     fn say(&mut self, message: serde_json::Value) {
         let text = message.to_string();
-        assert!(text.len() < 126);
+        let mut head = vec![0x81];
+        match u16::try_from(text.len()).unwrap() {
+            short @ ..126 => head.push(0x80 | short as u8),
+            long => {
+                head.push(0x80 | 126);
+                head.extend(long.to_be_bytes());
+            }
+        }
         // A mask of zeros is one too.
-        let head = [0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        head.extend([0; 4]);
         self.stream
             .write_all(&[&head, text.as_bytes()].concat())
             .unwrap();
     }
     fn shown(&self) -> String {
-        String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+        let all = String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned();
+        // (The state of the terminal has the screen once more.)
+        match Self::state_in(&all) {
+            Some((at, _)) => all[..at.start].to_owned() + &all[at.end..],
+            None => all,
+        }
+    }
+    fn state_in(all: &str) -> Option<(std::ops::Range<usize>, serde_json::Value)> {
+        let start = all.find(r#"{"type":"terminal_state""#)?;
+        let mut read = serde_json::Deserializer::from_str(&all[start..]).into_iter();
+        let state = read.next()?.ok()?;
+        Some((start..start + read.byte_offset(), state))
+    }
+    /// The state of the terminal it was sent. (A page that shows it says the
+    /// same back.)
+    fn terminal(&self, product: &Product) -> serde_json::Value {
+        let mut state = None;
+        product.wait("no state of the terminal", || {
+            let all = String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned();
+            state = Self::state_in(&all).map(|s| s.1);
+            state.is_some()
+        });
+        state.unwrap()
     }
 }
 
@@ -501,8 +544,9 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     };
     product.wait("it is another shell", || product.text(&id).contains(said));
     // All there is of the tab, in one piece.
-    let page = Page::open(&product, &id);
+    let mut page = Page::open(&product, &id);
     let end = format!("<{last}>");
+    let state = page.terminal(&product);
     product.wait("the page shows nothing", || page.shown().contains(&end));
     let shown = page.shown();
     let wrong: Vec<_> = (1..=last)
@@ -510,6 +554,21 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
         .collect();
     assert!(wrong.is_empty(), "missing or repeated: {wrong:?}");
     assert!(!shown.contains("session restored"), "{shown}");
+    // It is asked for the terminal it shows, and types after that.
+    let line = if cfg!(windows) {
+        "echo ('ty' + 'ped')\r"
+    } else {
+        "echo ty$((1 + 1))ped\r"
+    };
+    let typed = serde_json::json!({"type": "input", "data": line});
+    page.say(typed.clone());
+    product.wait("typed before it was known", || {
+        page.shown().contains(r#""code":"terminal_state""#)
+    });
+    page.say(state);
+    page.say(typed);
+    let said = if cfg!(windows) { "typed" } else { "ty2ped" };
+    product.wait("nothing was typed", || page.shown().contains(said));
 }
 
 /// BT-001 FR-16: the version before this one can come back. If it would start
@@ -748,6 +807,79 @@ fn a_tab_whose_holder_is_gone_gets_a_new_shell() {
     assert_ne!(product.pids(&id)[1], pids[1]);
 }
 
+/// The login ends: its tabs' programs end with it although the host tells
+/// nobody, the host does not take that for closed tabs, and the next login has
+/// the tabs with new shells (BT-005 FR-22).
+#[test]
+fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
+    let shell = if cfg!(windows) { "powershell.exe" } else { "/bin/sh" };
+    let mut product = Product::set_up(true, shell);
+    product.watch = true;
+    product.start();
+    let ids = [product.open(), product.open()];
+    let pids = ids.each_ref().map(|id| product.pids(id));
+    product.wait("no recovery record", || product.recorded().len() == 2);
+    // Nor does what one of them has started stay.
+    #[cfg(unix)]
+    let child: u32 = {
+        product.type_line(&ids[0], STAYS);
+        let mut child = None;
+        product.wait("nothing was started", || {
+            let text = product.text(&ids[0]);
+            child = text.split("child-").skip(1).find_map(|t| t.split('-').next()?.parse().ok());
+            child.is_some()
+        });
+        child.unwrap()
+    };
+    let login = |id: &str| {
+        let startup = fs::read(product.seat(id).join("startup")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&startup).unwrap()["login"].clone()
+    };
+    assert!(login(&ids[0])["session"].is_u64(), "{}", login(&ids[0]));
+    assert_eq!(login(&ids[0]), login(&ids[1]));
+    let ends = product.dir.join("login-ends");
+    fs::write(&ends, b"").unwrap();
+    for id in &ids {
+        let note = product.seat(id).join("login-end");
+        product.wait("its login did not end", || {
+            fs::read_to_string(&note).is_ok_and(|note| note.contains(r#""reaped":true"#))
+        });
+    }
+    // Both programs are gone, and the host was not told.
+    thread::sleep(Duration::from_secs(1));
+    #[cfg(unix)]
+    assert!(!runs(child));
+    for (id, [holder, program]) in ids.iter().zip(pids) {
+        assert!(runs(holder) && !runs(program), "{holder} {program}");
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+    }
+    product.lose_the_host();
+    product.wait("a holder stays", || !pids.iter().any(|[holder, _]| runs(*holder)));
+    fs::remove_file(&ends).unwrap();
+    product.start();
+    for (id, before) in ids.iter().zip(pids) {
+        let tab = product.session(id).unwrap();
+        assert_eq!((&tab["alive"], tab.get("held")), (&true.into(), None));
+        product.wait("no shell", || product.begun(id));
+        assert_ne!(product.pids(id), before);
+        let said = format!("terminal {id}: ended with its login (sign-out)");
+        assert!(product.log().contains(&said), "{}", product.log());
+    }
+    let past = product.json("GET", "/past-sessions", "").to_string();
+    assert!(!ids.iter().any(|id| past.contains(id)), "{past}");
+}
+fn runs(pid: u32) -> bool {
+    if cfg!(windows) {
+        let filter = format!("PID eq {pid}");
+        let found = Command::new("tasklist").args(["/NH", "/FO", "CSV", "/FI", &filter]).output();
+        String::from_utf8_lossy(&found.unwrap().stdout).contains(&format!("\"{pid}\""))
+    } else {
+        let found = Command::new("ps").args(["-o", "stat=", "-p", &pid.to_string()]).output();
+        let state = String::from_utf8_lossy(&found.unwrap().stdout).trim().to_owned();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+}
+
 /// A program that a hang-up doesn't end, and its process id. (No `$!`: the
 /// shell of a Mac, bash 3.2, takes `!-` in a typed line for its history.)
 #[cfg(unix)]
@@ -900,9 +1032,7 @@ fn a_restarted_shell_leaves_no_record_of_the_one_before() {
     // (Only what it prints: behind a long prompt the typed line is broken.)
     product.type_line(&id, LAST_WORDS);
     product.wait("no shell", || product.text(&id).contains("last-words"));
-    product.wait("no recovery record", || {
-        fs::read_dir(product.dir.join("pty-supervisor/records")).is_ok_and(|d| d.count() == 1)
-    });
+    product.wait("no recovery record", || product.recorded().len() == 1);
     product.call("DELETE", &format!("/sessions/{id}"), "");
     product.nothing_is_left();
 }
@@ -1027,10 +1157,7 @@ fn a_holder_that_was_killed_leaves_nothing_behind() {
     }
     product.wait("the tab is still open", || product.session(&id).is_none());
     product.wait("its seat is still there", || !product.seat(&id).exists());
-    let records = product.dir.join("pty-supervisor/records");
-    product.wait("its record is still there", || {
-        fs::read_dir(&records).map_or(0, |d| d.count()) <= 1
-    });
+    product.wait("its record is still there", || product.recorded().len() <= 1);
     product.type_line(&other, say);
     product.wait("the other tab", || product.text(&other).contains("here-2"));
     #[cfg(unix)]
@@ -1247,6 +1374,8 @@ fn what_an_operator_ended_without_a_server_is_known_to_the_next() {
         let mut there = fs::read_dir(&product.dir).unwrap().flatten();
         !product.seat(&one).exists() && !there.any(|e| e.file_name().to_string_lossy().contains("release"))
     });
+    // (Its recovery record, and what its screen showed: BT-003 FR-87.)
+    product.wait("its records were not cleared away", || product.starts_recorded().len() == 2);
     assert_eq!([&locked, &other].map(|id| product.pids(id)), before);
 
     // All of them: their tabs are open tabs with a new program, and the
@@ -1295,6 +1424,7 @@ fn a_quit_without_a_server_hides_no_end_and_holds_nothing_up() {
     let shown = terminal::on_a_terminal(&product.dir, program.to_str().unwrap(), args.into(), "Type QUIT to confirm:", Some("QUIT"));
     assert!(shown.contains("2 will be ended") && shown.contains("ended: 2") && !shown.contains("NOT confirmed"), "{shown}");
     assert!(!product.dir.join("pty-supervisor/quit").exists());
+    assert_eq!(product.starts_recorded().len(), 1); // (of the one that had ended)
     // Once more: there is nothing to do, and the end is still there.
     let (all, code) = product.run(&config, &["supervisor", "quit"]);
     assert!(code == 0 && all.contains("nothing had to be ended"), "{all}");

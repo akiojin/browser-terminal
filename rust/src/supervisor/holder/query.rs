@@ -395,6 +395,7 @@ mod tests {
                 version: build::version().into(),
                 protocol,
                 args: vec![],
+                watch_login: false,
             };
             save(&dir.join("intent"), &intent).unwrap();
         };

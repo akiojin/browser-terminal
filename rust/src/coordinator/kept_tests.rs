@@ -9,8 +9,8 @@ use crate::update::process::ProcessId;
 pub(super) struct Holder {
     area: PathBuf,
     id: String,
-    birth: uuid::Uuid,
-    output: Mutex<Output>,
+    pub(super) birth: uuid::Uuid,
+    pub(super) output: Mutex<Output>,
     told: Mutex<Vec<String>>,
     /// What it is told of a save does not arrive.
     deaf: std::sync::atomic::AtomicBool,
@@ -18,7 +18,7 @@ pub(super) struct Holder {
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
     /// Its program is not there yet.
-    starting: std::sync::atomic::AtomicBool,
+    pub(super) starting: std::sync::atomic::AtomicBool,
     away: Mutex<Option<crate::pty::Away>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
@@ -55,7 +55,7 @@ impl Holder {
     pub(super) fn stays(&self, id: &str) -> bool {
         self.id == id && !*self.gone.lock().unwrap()
     }
-    fn goes(&self, rig: &mut Rig) {
+    pub(super) fn goes(&self, rig: &mut Rig) {
         *self.gone.lock().unwrap() = true;
         self.answers(rig, true);
     }
@@ -126,6 +126,9 @@ impl Retained for Holder {
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
     }
+    fn reaches(&self) -> std::io::Result<u64> {
+        Ok(self.output.lock().unwrap().reaches())
+    }
     fn witness(&self, raw: u64, out: u64) -> std::io::Result<Option<[u8; 32]>> {
         Ok(self.output.lock().unwrap().witness(raw, out))
     }
@@ -138,18 +141,35 @@ impl Retained for Holder {
 }
 
 /// A start whose PTYs are kept.
-fn started(p: &Persisted) -> Rig {
+pub(super) fn started(p: &Persisted) -> Rig {
     let rig = p.started();
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     rig
 }
 /// The host is killed, and another one starts: it finds the holders, or
 /// whatever `left` says of them.
-fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+pub(super) fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
     taken_up(p, killed, left, true)
 }
 /// `starts`: its tabs get shells.
 fn taken_up(
+    p: &Persisted,
+    killed: Rig,
+    left: impl Fn(Arc<Holder>) -> LeftNow,
+    starts: bool,
+) -> Rig {
+    let mut rig = begun(p, killed, left, starts);
+    let found = rig.backend.holders.lock().unwrap().len();
+    for n in 0..found {
+        comes(&mut rig, n);
+    }
+    rig
+}
+/// The same, and nothing has come from the holders yet.
+pub(super) fn begins(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    begun(p, killed, left, true)
+}
+fn begun(
     p: &Persisted,
     killed: Rig,
     left: impl Fn(Arc<Holder>) -> LeftNow,
@@ -186,13 +206,9 @@ fn taken_up(
     *rig.backend.starts_none.lock().unwrap() = !starts;
     let reading = store::read_store(&p.store());
     rig.core.execute_startup_restore(Some(reading));
-    let found = rig.backend.holders.lock().unwrap().len();
-    for n in 0..found {
-        comes(&mut rig, n);
-    }
     rig
 }
-fn here(holder: Arc<Holder>) -> LeftNow {
+pub(super) fn here(holder: Arc<Holder>) -> LeftNow {
     LeftNow::Here(holder)
 }
 /// Shells that were started for a tab, and not found.
@@ -203,25 +219,43 @@ fn new_shells(rig: &Rig) -> usize {
         .filter(|s| s.spec.program == "shell.exe")
         .count()
 }
+/// A page opens the tab, and has got what there is.
+pub(super) fn opens(rig: &mut Rig, id: &str) -> Client {
+    let page = rig.attach_to(id);
+    served(rig, id);
+    page
+}
+pub(super) fn served(rig: &mut Rig, id: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        rig.pump();
+        let terminal = &rig.core.session_mut(id).unwrap().terminal;
+        if terminal.as_ref().is_none_or(follow::Terminal::is_served) {
+            return;
+        }
+        assert!(Instant::now() < until, "no state came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 /// What a page that opens the tab is shown.
 fn shown(rig: &mut Rig, id: &str) -> Vec<u8> {
-    let sent = rig.attach_to(id).drain();
+    let sent = opens(rig, id).drain();
     let bytes = sent.iter().filter_map(|m| match m {
         Outbound::Binary(b) => Some(b.clone()),
         _ => None,
     });
     bytes.collect::<Vec<_>>().concat()
 }
-fn holder(rig: &Rig, n: usize) -> Arc<Holder> {
+pub(super) fn holder(rig: &Rig, n: usize) -> Arc<Holder> {
     rig.backend.holders.lock().unwrap()[n].clone()
 }
 /// What the program of spawn `n` writes, by way of its holder.
-fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
+pub(super) fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
     holder(rig, n).output.lock().unwrap().push(bytes);
     comes(rig, n);
 }
 /// What the holder has for its host.
-fn comes(rig: &mut Rig, n: usize) {
+pub(super) fn comes(rig: &mut Rig, n: usize) {
     let holder = holder(rig, n);
     loop {
         let next = holder.output.lock().unwrap().next(usize::MAX);
@@ -229,7 +263,7 @@ fn comes(rig: &mut Rig, n: usize) {
         rig.emit(n, PtyEvent::Kept(Box::new(chunk)));
     }
 }
-fn save(rig: &mut Rig, p: &Persisted) {
+pub(super) fn save(rig: &mut Rig, p: &Persisted) {
     rig.core.persist_now();
     p.disk.flush();
 }
@@ -375,7 +409,8 @@ fn what_a_holder_could_not_keep_is_said() {
     let lost = text_json(&said[0]);
     assert_eq!(lost["type"], "history_lost");
     assert!(lost["bytes"].as_u64().unwrap() > 800, "{lost}");
-    assert!(matches!(&said[1], Outbound::Binary(b) if b.ends_with(b"xxxx")));
+    assert_eq!(text_json(&said[1])["why"], "output-gap");
+    assert!(matches!(&said[2], Outbound::Binary(b) if b.ends_with(b"xxxx")));
     assert!(p
         .audit_lines()
         .iter()
@@ -584,7 +619,7 @@ fn a_page_knows_the_shell_of_a_kept_tab_again() {
 
     drop(rig.backend.holders.lock().unwrap().remove(0)); // (its folder went with it)
     let mut rig = after(&p, rig, here);
-    let again = told(&mut rig.attach_to(&id), "session");
+    let again = told(&mut opens(&mut rig, &id), "session");
     assert_eq!((&again["run"], &again["kept"]), (&next["run"], &next["kept"]));
 
     let mut rig = after(&p, rig, |_| LeftNow::Unsure("its holder does not answer".into()));
@@ -762,6 +797,7 @@ fn a_shell_that_ends_during_the_final_save_is_not_released_with_it() {
         new.push(".tmp");
         let new = PathBuf::from(new);
         if fails {
+            p.disk.flush(); // (its file has that name for a moment)
             std::fs::create_dir_all(new.join("taken")).unwrap();
         }
         let release = p.hold_writes();
@@ -1257,7 +1293,7 @@ fn the_time_without_a_bt_is_told_once() {
             .filter(|l| l.contains("was not there"))
             .collect();
         assert_eq!(lines.len(), usize::from(told), "{lines:?}");
-        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let mut client = opens(&mut rig, &ids[0]);
         let shown = client.drain();
         let hello = shown.iter().find_map(|o| match o {
             Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
@@ -1298,7 +1334,7 @@ fn a_tab_that_lost_its_holder_is_told_as_ended() {
         false => here(seat),
     });
     let told = |rig: &mut Rig| {
-        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let mut client = opens(rig, &ids[0]);
         let shown = client.drain();
         let hello = shown.iter().find_map(|o| match o {
             Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
@@ -1702,7 +1738,7 @@ fn what_was_lost_while_no_page_was_there_is_said_later() {
     *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
     writes(&mut rig, 0, &[b'x'; 1000]);
     let said = |rig: &mut Rig| {
-        let sent = rig.attach_to(&id).drain();
+        let sent = opens(rig, &id).drain();
         let lost = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("history_lost"));
         sent.iter().filter(|m| lost(m)).count()
     };

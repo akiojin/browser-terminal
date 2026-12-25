@@ -254,12 +254,14 @@ mod tests {
         fn answers(&self) -> bool {
             UnixStream::connect(self.socket()).is_ok()
         }
-        /// Comes once more, and waits until it was served: on macOS nobody is
-        /// who has gone before it was looked at.
+        /// Somebody who only comes. (On macOS an end can't be set up any more,
+        /// as `connect` does it, once the other one has gone.)
+        fn host(&self) -> Link {
+            UnixStream::connect(self.socket()).unwrap()
+        }
+        /// Comes once more, and stays until it was served.
         fn ends_with_one(&self, done: std::thread::JoinHandle<()>) {
-            let mut link = connect(self.0, std::process::id()).unwrap();
-            let end = first_byte(&mut link, Some(Duration::from_secs(10)));
-            assert!(end.is_err(), "it was not served: {end:?}");
+            let _host = self.host();
             ends(done);
         }
         fn comes(&self) {
@@ -366,7 +368,7 @@ mod tests {
         let over = Arc::new(Mutex::new(false));
         let ends = over.clone();
         let done = std::thread::spawn(move || listener.serve(|_, _| *ends.lock().unwrap()));
-        let comes = || drop(connect(tried.0, std::process::id()).unwrap());
+        let comes = || drop(tried.host());
         for _ in 0..3 {
             tried.gets_younger(comes);
         }

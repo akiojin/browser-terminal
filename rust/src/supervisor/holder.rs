@@ -6,6 +6,11 @@
 //! to the one host that owns the seat, for as long as that host lives.
 use super::shutdown::{self, Outcome, Reason};
 use super::{
+    login::{
+        self,
+        ending::{Ending, Note},
+        Login,
+    },
     output::{Keep, Output, LIMITS},
     replay::Point,
     Writer,
@@ -112,6 +117,9 @@ struct Intent {
     version: String,
     protocol: u32,
     args: Vec<String>,
+    /// It ends with the login it belongs to (BT-005 FR-22), or does not start.
+    #[serde(default)]
+    watch_login: bool,
 }
 // The coordinator and the Node store use eight hex digits for the seat.
 // A new PTY on the same seat has a separate UUID (the birth).
@@ -217,6 +225,9 @@ struct Reply {
     lost: u64,
     /// The images of this PTY are numbered after it.
     images: u64,
+    /// [`Output::reaches`]
+    #[serde(default)]
+    reaches: u64,
     payload: u32,
     /// What could not be ended.
     why: Option<String>,
@@ -232,6 +243,8 @@ const FIRST_ANSWER: Duration = Duration::from_secs(10);
 
 /// In the folder of a seat whose program could not be started: why.
 const NOT_STARTED: &str = "not-started";
+/// There too: its login has ended, or is not watched any more ([`Note`]).
+const LOGIN_END: &str = "login-end";
 /// The end of the program is confirmed, and of all that it had started.
 const FINISHED: &str = "finished";
 
@@ -329,6 +342,8 @@ impl<'a> Controller<'a> {
     /// finds neither its folder nor its order, and ends.
     fn not_launched(&self, dir: &Path, seat: &str, why: &io::Error) -> io::Error {
         let there = identity(dir).is_ok_and(|holder| !holder.kill());
+        // (Its own reason, if it had come to say one.)
+        let said: Option<String> = load(&dir.join(NOT_STARTED)).ok();
         let nobody = ProcessId { pid: 0, created: 0 };
         let cleared = match load::<Intent>(&dir.join("intent")) {
             _ if there => Err(io::Error::other("its holder does not end")),
@@ -341,7 +356,7 @@ impl<'a> Controller<'a> {
         if let Err(e) = cleared {
             crate::log_warn!("terminal {seat}: clearing it away failed: {e}");
         }
-        io::Error::other(NoHolder(why.to_string()))
+        io::Error::other(NoHolder(said.unwrap_or_else(|| why.to_string())))
     }
     /// Its holder ends by itself, and says why. The seat is free again after
     /// that; it stays taken when it is not certain that nothing runs in it.
@@ -375,6 +390,10 @@ impl<'a> Controller<'a> {
     /// check the record with. `None`: it cannot be continued from there.
     pub fn witness(&self, seat: &str, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>> {
         Ok(self.ask(seat, Action::Witness { raw, out })?.witness)
+    }
+    /// How far (`raw`) its output goes by now. 0: its holder does not say.
+    pub fn reaches(&self, seat: &str) -> io::Result<u64> {
+        Ok(self.ask(seat, Action::Inspect)?.reaches)
     }
     /// Where the output of the seat began: its first recovery record.
     pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
@@ -663,8 +682,20 @@ impl Kept {
     }
 }
 
+/// For a host that has to do without this holder.
+fn note_running(dir: &Path, why: &io::Error) {
+    let still = why.get_ref().and_then(|e| e.downcast_ref::<pty::StillRuns>());
+    let Some(pty::StillRuns(pids)) = still else {
+        return;
+    };
+    let running = pids.iter().filter_map(|&pid| Some(ProcessId { pid, created: created_at(pid)? }));
+    if let Err(e) = save(&dir.join(left::RUNNING), &running.collect::<Vec<_>>()) {
+        crate::log_warn!("what still runs is not on record: {e}");
+    }
+}
+
 struct Seat {
-    end_all: pty::EndAll,
+    end_all: Arc<Mutex<pty::EndAll>>,
     shell: ProcessId,
     bytes: Arc<AtomicU64>,
     kept: Arc<Kept>,
@@ -683,6 +714,7 @@ impl Seat {
         keep: Keep,
         gate: &Arc<Gate>,
         typing: transport::Listener,
+        ending: &Arc<Ending>,
     ) -> io::Result<Self> {
         let bytes = Arc::new(AtomicU64::new(0));
         let count = bytes.clone();
@@ -701,7 +733,8 @@ impl Seat {
             }),
         });
         files::serve(kept.clone())?;
-        let sink_to = kept.clone();
+        let (sink_to, over) = (kept.clone(), ending.clone());
+        let watched = gate.intent.watch_login;
         let (tx, exit) = mpsc::channel();
         let sink: pty::EventSink = Box::new(move |event| match event {
             PtyEvent::Output(data) => {
@@ -712,8 +745,11 @@ impl Seat {
             // (Only a host is told of these.)
             PtyEvent::Kept(_) | PtyEvent::NotStarted(_) | PtyEvent::NotKept(_) => {}
             PtyEvent::Exited => {
-                sink_to.output.lock().unwrap().finish();
-                sink_to.grown.notify_all();
+                let kept = sink_to.clone();
+                over.exited(move || watched && login::is_ending(), move || {
+                    kept.output.lock().unwrap().finish();
+                    kept.grown.notify_all();
+                });
                 let _ = tx.send(());
             }
         });
@@ -732,6 +768,17 @@ impl Seat {
             pid,
             created: created_at(pid).ok_or_else(|| io::Error::other("unknown shell identity"))?,
         };
+        // (Whoever ends it first, the host or the login: the other one waits.)
+        let end_all = Arc::new(Mutex::new(end_all));
+        let (ends, dir) = (end_all.clone(), gate.dir.clone());
+        let all: login::ending::EndAll = Arc::new(move || match (ends.lock().unwrap())() {
+            Ok(others) => others.is_empty(),
+            Err(e) => {
+                note_running(&dir, &e);
+                false
+            }
+        });
+        require(ending.runs(pty.kill_handle(), all), "its login has ended")?;
         typing::serve(gate.clone(), typing, kept.clone(), pty)?;
         Ok(Self {
             end_all,
@@ -757,7 +804,7 @@ impl Seat {
     }
     /// The end of the program with all that it started, and of its output.
     fn end(&mut self) -> io::Result<Option<String>> {
-        let others = (self.end_all)().inspect_err(|e| self.note_running(e))?;
+        let others = (self.end_all.lock().unwrap())().inspect_err(|e| note_running(&self.dir, e))?;
         if !self.exited {
             self.exit.recv().map_err(io::Error::other)?;
             self.exited = true;
@@ -767,17 +814,6 @@ impl Seat {
             self.others = Some(format!("PID {} of another user was not ended", pids.join(", ")));
         }
         Ok(self.others.clone())
-    }
-    /// For a host that has to do without this holder.
-    fn note_running(&self, why: &io::Error) {
-        let still = why.get_ref().and_then(|e| e.downcast_ref::<pty::StillRuns>());
-        let Some(pty::StillRuns(pids)) = still else {
-            return;
-        };
-        let running = pids.iter().filter_map(|&pid| Some(ProcessId { pid, created: created_at(pid)? }));
-        if let Err(e) = save(&self.dir.join(left::RUNNING), &running.collect::<Vec<_>>()) {
-            crate::log_warn!("what still runs is not on record: {e}");
-        }
     }
     fn act(
         &mut self,
@@ -824,6 +860,7 @@ impl Seat {
             witness,
             lost: output.lost(),
             images: output.origin().last_id,
+            reaches: output.reaches(),
             payload: payload.len() as u32,
             why,
         };
@@ -888,6 +925,76 @@ impl Gate {
     }
 }
 
+/// How long a holder whose login has ended stays for its host, which takes a
+/// holder that is gone for a tab that is over.
+const HOST_GOES: Duration = Duration::from_secs(30);
+/// And until what it kept has ended, which has a limit of its own.
+const ENDS: Duration = Duration::from_secs(10);
+
+/// Ends what is kept here with `login`, and then this process.
+fn watch_login(login: &Login, gate: &Arc<Gate>, ending: &Arc<Ending>) -> Result<login::Watch, String> {
+    let (its, ends) = (gate.clone(), ending.clone());
+    let hears = move |event| {
+        let note = ends.hears(event);
+        let _ = save(&its.dir.join(LOGIN_END), &note);
+        if matches!(note, Note::Lost(_)) {
+            return;
+        }
+        // (Not here: Windows waits for this to return, and ends the process
+        // itself.)
+        let leaves = move || leave_after_host(&its, &ends);
+        if thread::Builder::new().name("login-leaves".into()).spawn(leaves).is_err() {
+            std::process::exit(0);
+        }
+    };
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    let hears = said_by_a_test(gate, hears);
+    login::watch(login, hears).map_err(|e| e.to_string())
+}
+fn leave_after_host(gate: &Gate, ending: &Arc<Ending>) {
+    // (What was started would outlive a holder that goes before it is done.)
+    ending.settles(ENDS);
+    let until = Instant::now() + HOST_GOES;
+    let here = || {
+        let of: io::Result<Option<Generation>> = load(&gate.dir.join("generation"));
+        of.ok().flatten().is_some_and(|of| of.host.is_running())
+    };
+    while here() && Instant::now() < until {
+        thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(unix)]
+    if let Ok(birth) = Uuid::parse_str(&gate.intent.birth) {
+        for endpoint in [Endpoint::Seat(birth), Endpoint::Output(birth), Endpoint::Typing(birth)] {
+            transport::cleanup(endpoint);
+        }
+    }
+    std::process::exit(0);
+}
+/// A test cannot end its login. It says so with a file in its data area.
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+fn said_by_a_test(
+    gate: &Gate,
+    hears: impl FnOnce(login::Event) + Send + 'static,
+) -> impl FnOnce(login::Event) + Send + 'static {
+    let hears = Arc::new(Mutex::new(Some(hears)));
+    let (file, once) = (gate.intent.area.join("login-ends"), hears.clone());
+    thread::spawn(move || {
+        while !file.exists() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let hears = once.lock().unwrap().take();
+        if let Some(hears) = hears {
+            hears(login::Event::Ended(login::How::SignOut));
+        }
+    });
+    move |event| {
+        let hears = hears.lock().unwrap().take();
+        if let Some(hears) = hears {
+            hears(event);
+        }
+    }
+}
+
 /// `--holder-capabilities` and `--seat-holder`, if that is how the process was
 /// started: by [`placement`], from a copy outside of the slots.
 pub fn answer() {
@@ -914,12 +1021,14 @@ pub fn run() -> io::Result<()> {
     let intent: Intent = load(&dir.join("intent"))?;
     intent.check(&dir)?;
     let exe = env::current_exe()?;
+    let login = intent.watch_login.then(Login::current);
     placement::verify_launch(&intent, &exe)?;
     save(
         &dir.join("startup"),
         &json!({"process":startup.process,"parent":startup.parent_pid,
         "exe":exe,"slot":intent.slot,"launcher":intent.launcher,"job":startup.job,"console":startup.has_console,
-        "group":startup.process_group,"session":startup.session,"birth":intent.birth}),
+        "group":startup.process_group,"session":startup.session,"birth":intent.birth,
+        "login":login.as_ref().and_then(|login| login.as_ref().ok())}),
     )?;
     require(
         !startup.has_console
@@ -940,6 +1049,21 @@ pub fn run() -> io::Result<()> {
         intent,
         dir,
     });
+    // Before there is anything to end. Where it cannot be watched there is no
+    // seat: it would outlive its login.
+    let ending = Arc::new(Ending::default());
+    let _watch = match login {
+        None => None,
+        Some(login) => {
+            let watch = login
+                .map_err(|e| e.to_string())
+                .and_then(|login| watch_login(&login, &gate, &ending));
+            Some(watch.map_err(|why| {
+                let _ = save(&gate.dir.join(NOT_STARTED), &why);
+                io::Error::other(why)
+            })?)
+        }
+    };
     // All places are taken before there is a PTY, or there will be none: a
     // seat whose output nobody can fetch must not start.
     let mut channels = Some((
@@ -1022,7 +1146,7 @@ pub fn run() -> io::Result<()> {
                 save(&gate.dir.join(left::SHELL), &Option::<ProcessId>::None)?;
                 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
                 fixture::slow(&gate.intent.area, "slow-start");
-                let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing).inspect_err(not_started)?;
+                let mut live = Seat::start(spec.clone(), birth, *keep, &gate, typing, &ending).inspect_err(not_started)?;
                 let served = save(&gate.dir.join(left::SHELL), &Some(live.shell))
                     .and_then(|()| stream::serve(gate.clone(), output, live.kept.clone()));
                 if let Err(e) = served {
@@ -1116,11 +1240,11 @@ mod tests {
         let (tx, exit) = mpsc::channel();
         let asked = AtomicU64::new(0);
         let seat = Seat {
-            end_all: Box::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
+            end_all: Arc::new(Mutex::new(Box::new(move || match asked.fetch_add(1, Ordering::Relaxed) {
                 0 => Err(io::Error::other(pty::StillRuns(vec![std::process::id()]))),
                 1 => Ok(vec![8, 9]),
                 _ => Ok(vec![]), // (it was asked before)
-            }),
+            }))),
             shell: ProcessId::current(),
             bytes: Arc::default(),
             kept: Arc::new(Kept {
@@ -1184,6 +1308,7 @@ mod tests {
                 version: String::new(),
                 protocol: PROTOCOL,
                 args: vec![],
+                watch_login: false,
             },
             secret: String::new(),
             me,
@@ -1262,6 +1387,7 @@ mod tests {
                 version: "0".into(),
                 protocol: PROTOCOL,
                 args: vec![],
+                watch_login: false,
             },
             secret: String::new(),
             me,
