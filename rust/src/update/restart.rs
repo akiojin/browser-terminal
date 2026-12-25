@@ -354,7 +354,7 @@ fn ask(cfg: &Config, patience: Duration) -> Result<Answer, String> {
         }
     }
     // Somebody can have asked for the end of all meanwhile: then this is it.
-    Err("no server serves in its place yet. The restart itself ends no kept session, but a quit in the meantime does; `supervisor list` shows what is there. If no server comes, start it".into())
+    Err("no server serves in its place yet. The restart itself ends no kept session, but a quit in the meantime does; `supervisor list` shows what is there. The next one waits up to 10 minutes for the one before it to be gone; if none comes after that, start it".into())
 }
 
 /// `restart` as the first argument: answer it and exit.

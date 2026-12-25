@@ -964,8 +964,8 @@ fn a_quit_during_a_restart_is_known_also_if_the_server_is_killed_then() {
     wait_for("the successor", Duration::from_secs(20), || world.trial_log().contains("waiting at successor:before-ready"));
     let signal = |what: &str| assert!(Command::new("kill").args([what, &host.child.id().to_string()]).status().unwrap().success());
     signal("-TERM");
-    // (Until it has been heard.)
-    std::thread::sleep(Duration::from_millis(500));
+    let noted = world.install.join("update/restart.quit.json");
+    wait_for("the request to be on record", Duration::from_secs(20), || noted.exists());
     signal("-KILL");
     assert_eq!(host.exit_code(Duration::from_secs(10)), None, "{}", host.output());
     fs::remove_file(&gate).unwrap();
