@@ -996,7 +996,8 @@ lasts at most three minutes; after that the ordinary recovery applies.
   handover.
 - The same file, `--ignored`: the real page in a real browser across an
   update and across a failed one (`conformance/update-ui.js`; needs
-  `npm ci` in `conformance/`). CI runs them after the conformance harness.
+  `npm ci` in `conformance/`). A release candidate's checks run them on
+  Windows after the conformance harness.
 
 ### Debug builds only
 
@@ -1498,12 +1499,37 @@ does, from the store in the config directory.)
 
 ## CI
 
-The `rust` job of `.github/workflows/ci.yml` runs `cargo build` and
-`cargo test` on windows-latest, ubuntu-latest and macos-latest, then the
-conformance harness (`node run.js`; on Linux and macOS with the `posix`
-suite), and on Windows the self-update checks that drive a browser
-(`cargo test --test update_e2e -- --ignored`). The `page` job runs the unit
-tests of the page's terminal emulator (`node tests/term-core.test.js`).
+`.github/workflows/ci.yml` holds every check. `release.yml` calls it once
+for each release candidate, which is published only when all of it passed.
+A pull request runs the part that is needed to judge it:
+
+| | pull request | release candidate |
+|---|---|---|
+| unit tests of the page's terminal emulator (`node tests/term-core.test.js`) | yes | yes |
+| Linux: `cargo build`, `cargo test`, the conformance harness (`node run.js`, with the `posix` suite) | yes | yes |
+| Linux: a type check of the Windows and macOS code, tests included | yes | yes |
+| Windows and macOS: the tests of the holder (`--features supervisor-lab`) | where the change can affect them | yes |
+| Windows and macOS: `cargo build`, `cargo test`, the conformance harness; on Windows the self-update checks that drive a browser (`cargo test --test update_e2e -- --ignored`) | with the label `all-systems` | yes |
+
+- `.github/ci-scope.sh` decides from the names of the changed files what a
+  change can affect. A change of documents only (`docs/`, `specs/`, `*.md`)
+  runs none of these, and makes no release candidate.
+- A pull request whose base is not `develop` leaves nothing out: its checks
+  stay when the base becomes `develop`.
+- The label `all-systems` is for a change whose behaviour on Windows or macOS
+  has to be seen before the merge (the tray, the installer, the POSIX PTY on
+  macOS). It counts from the next push.
+- A merge that breaks something on Windows or macOS only shows in the
+  Release run of `develop`: no release candidate comes out until it is
+  mended, so that goes first. Whoever merges looks at that run.
+- The required checks of `develop` are `page (terminal emulator unit tests)`
+  and `rust (ubuntu-latest | windows-latest | macos-latest)`. One that is not
+  needed is reported as skipped, which counts as passed.
+- Only a run for `develop` writes the build cache; pull requests read it.
+- The experiments of `spikes/291` (all of `comparison::` but
+  `product_holder_`, and `supervisor::spool`) are not part of CI: what they
+  compared is decided. They still have to compile. Run them by hand as
+  `spikes/291/README.md` says.
 
 The compiler is the one `rust-toolchain.toml` names.
 
@@ -1514,7 +1540,8 @@ The compiler is the one `rust-toolchain.toml` names.
 - on every push to `develop`, a release candidate `vX.Y.Z-rc.N` (a
   prerelease). `X.Y.Z` is `Cargo.toml`'s version, N one more than the
   highest RC tag of that version. Once `vX.Y.Z` is tagged, `develop` makes
-  no more RCs of that version;
+  no more RCs of that version, and none where only documents changed since
+  the last one;
 - on a pushed tag `vX.Y.Z` (it must be `Cargo.toml`'s version), the release
   itself, marked latest.
 
@@ -1523,6 +1550,8 @@ The manual **Version Release** workflow bumps the current version on
 stable release is public it pushes one more commit to `develop`, increasing
 the patch component in both Cargo files to start the next RC cycle.
 For example, releasing 0.6.0 starts RCs for 0.6.1.
+Nothing is merged into `develop` until it is through: a merge would replace
+a waiting run of its RC.
 
 A release holds the product for each target as a bare binary
 (`browser-terminal-<version>-<target>[.exe]`; Windows x86_64, macOS arm64
@@ -1540,12 +1569,17 @@ both: `browser-terminal --version` prints
 The jobs:
 
 1. **plan** — the version of the run.
-2. **build**, per target, without any secret — `cargo test`, the release
+2. **verify** — every check of `ci.yml` on Windows, Linux and macOS. Nothing
+   is signed or published unless it passed. A tag on the commit of a
+   published RC is not checked again: that commit has passed.
+   **build**, beside it, per target, without any secret — the release
    build (Windows: C runtime linked in, and the imports checked against
-   `.github/windows-system-dlls.txt`), `--version` compared with the run's
-   version and commit, and a rehearsal of manifest, signature and check
-   with a key made on the spot and thrown away.
-3. **sign**, in the `release` environment — writes the manifest, signs it
+   `.github/windows-system-dlls.txt`), and `--version` compared with the
+   run's version and commit. In a pull request that changes the pipeline the
+   Linux row also rehearses manifest, signature and check with a key made
+   on the spot and thrown away.
+3. **sign**, in the `release` environment — compares the products with the
+   SHA-256 that each build job gave, writes the manifest, signs it
    and `SHA256SUMS` with the secret `BT_RELEASE_SIGNING_KEY`, and checks
    the result with the keys built into the product (`EMBEDDED_KEYS` in
    `src/update/build.rs`): what passes is what an installed product

@@ -1,66 +1,214 @@
 name: CI
 
+# What runs where (rust/README.md, "CI"):
+#
+# - A pull request runs what is needed to judge it. Linux: the page's unit
+#   tests, every Rust test, the conformance harness, and a type check of
+#   the Windows and macOS code. Windows and macOS: the tests of the holder,
+#   which Linux does not have, and only where the change can affect them.
+# - A release candidate runs everything on all three systems, once, inside
+#   release.yml (`workflow_call`), and is published only when it all passed.
+# - A pull request that needs everything on Windows and macOS before it is
+#   merged gets the label `all-systems`; it counts from the next push.
+#
+# The four job names are the required checks of develop. A job that is
+# skipped as a whole reports its name as passed; a matrix that is skipped
+# reports no name of its rows at all, and the pull request waits forever.
+# So each system is a job with its name written out.
 on:
-  push:
-    branches: [main, develop]
   pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # (Panics still say their line. A quicker build and a smaller cache.)
+  CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+  # If this fails, its outputs are empty and everything below runs.
+  scope:
+    name: what the change can affect
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+      holder: ${{ steps.scope.outputs.holder }}
+    steps:
+      # The merge commit under test: its first parent is the base branch.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Only against develop is anything left out. A pull request on another
+      # branch keeps its checks when its base becomes develop, and what they
+      # left out because it was the other branch's would never have run.
+      - id: scope
+        env:
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$BASE" = develop ]; then
+            .github/ci-scope.sh HEAD^1 HEAD | tee -a "$GITHUB_OUTPUT"
+          else
+            printf 'code=true\nholder=true\n' | tee -a "$GITHUB_OUTPUT"
+          fi
+
   # The page the server serves (src/ui.html): the unit tests of its
   # terminal emulator. They are plain Node scripts with no dependencies.
   page:
     name: page (terminal emulator unit tests)
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.code != 'false' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
       - run: node tests/term-core.test.js
       - run: node --test rust/spikes/291/terminal.test.cjs
 
-  # The product (rust/): build and tests on Windows, Linux and macOS, then
-  # the conformance harness (a Node-run tool that drives the server over
-  # HTTP, WebSocket and a headless browser), with the POSIX-only checks
-  # (login shell, cwd from the OS, file modes) on Linux and macOS.
-  rust:
-    name: rust (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
-    steps:
-      - uses: actions/checkout@v4
+  # The product (rust/): build and tests, then the conformance harness (a
+  # Node-run tool that drives the server over HTTP, WebSocket and a headless
+  # browser), with the POSIX-only checks (login shell, cwd from the OS, file
+  # modes) on Linux and macOS.
+  rust-linux:
+    name: rust (ubuntu-latest)
+    needs: scope
+    if: ${{ !cancelled() && needs.scope.outputs.code != 'false' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ALL: 'true'
+    # The steps of all three systems (the other two jobs take them from here).
+    steps: &rust-steps
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: Swatinem/rust-cache@v2
+      # Pull requests read develop's cache and write none of their own.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: rust
+          shared-key: ci
+          save-if: ${{ github.event_name != 'pull_request' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+
+      # The holder first: the quickest answer where only it was asked for.
+      # `supervisor-lab` is the only build that can be told to keep a tab's
+      # terminal. (`supervisor::spool` is an experiment: spikes/291/SPOOL.md.)
+      - name: the holder's tests that only exist in the supervisor-lab build
+        if: runner.os != 'Linux'
+        working-directory: rust
+        shell: bash
+        run: |
+          tests=()
+          for file in tests/*_e2e.rs; do
+            if head -n 12 "$file" | grep 'feature = "supervisor-lab"' > /dev/null; then
+              tests+=(--test "$(basename "$file" .rs)")
+            fi
+          done
+          echo "${tests[@]:?no test file of the holder was found}"
+          cargo test --locked --features supervisor-lab "${tests[@]}"
+      - name: the holder over a lost host and over updates
+        if: runner.os != 'Linux'
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e --
+          --test-threads=1 --nocapture comparison::product_holder_ kept_updates::
+      - name: the holder's unit tests
+        if: runner.os != 'Linux'
+        working-directory: rust
+        run: >-
+          cargo test --locked --features supervisor-lab --lib --
+          --skip supervisor::spool supervisor::
+
       - name: cargo build
+        if: env.ALL == 'true'
         working-directory: rust
         run: cargo build --locked
       - name: cargo test
+        if: env.ALL == 'true'
         working-directory: rust
         run: cargo test --locked
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: conformance harness
+        if: env.ALL == 'true'
         working-directory: rust/conformance
         run: |
           npm ci
           node run.js
       - name: self-update with the real page (Issue #81)
-        if: runner.os == 'Windows'
+        if: env.ALL == 'true' && runner.os == 'Windows'
         working-directory: rust
         run: cargo test --locked --test update_e2e -- --ignored
-      - name: upload the conformance report
-        if: always()
-        uses: actions/upload-artifact@v4
+      # What the acceptance on real machines does with a real CLI (BT-008
+      # FR-20), with a stand-in for it. It counts for nothing but the test.
+      - name: rehearse the acceptance with a stand-in for the CLI
+        if: env.ALL == 'true' && runner.os != 'Linux'
+        working-directory: rust
+        shell: bash
+        env:
+          BT_ACCEPT_CLI: stand-in
+          BT_ACCEPT_RUNS: 1
+          BT_ACCEPT_OUT: ${{ runner.temp }}/accept
+        run: >-
+          cargo test --locked --features supervisor-lab --test update_e2e --
+          --ignored --nocapture real_cli::
+      - name: upload what the rehearsal saw
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: rust-conformance-report-${{ matrix.os }}
+          name: rust-accept-${{ runner.os }}
+          path: ${{ runner.temp }}/accept
+          if-no-files-found: ignore
+      - name: upload the conformance report
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-conformance-report-${{ runner.os }}
           path: rust/conformance/out/
           if-no-files-found: ignore
+
+      # Linux cannot link for the two, but it can tell whether the code still
+      # compiles there, tests included. (build.rs embeds the launcher's
+      # entries; a type check needs only files of those names.)
+      - name: type check for Windows and macOS
+        if: runner.os == 'Linux'
+        working-directory: rust
+        run: |
+          rustup target add x86_64-pc-windows-msvc aarch64-apple-darwin
+          export BT_LAUNCHERS_DIR="$RUNNER_TEMP/launchers"
+          mkdir "$BT_LAUNCHERS_DIR"
+          touch "$BT_LAUNCHERS_DIR"/{bt,bt.exe,btw.exe}
+          for features in "" supervisor-lab; do
+            cargo check --locked --all-targets --features "$features" --target x86_64-pc-windows-msvc --target aarch64-apple-darwin
+          done
+
+  rust-windows:
+    name: rust (windows-latest)
+    needs: scope
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.holder != 'false' ||
+      contains(github.event.pull_request.labels.*.name, 'all-systems')) }}
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env: &all-or-holder
+      ALL: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all-systems') }}
+    steps: *rust-steps
+
+  rust-macos:
+    name: rust (macos-latest)
+    needs: scope
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.scope.outputs.holder != 'false' ||
+      contains(github.event.pull_request.labels.*.name, 'all-systems')) }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env: *all-or-holder
+    steps: *rust-steps
