@@ -189,6 +189,18 @@ pub mod output;
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod shutdown;
 
+// BT-009 FR-51/52. Followed and recorded by the writer once it retains
+// seats; until then only the tests and the comparison build it.
+#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+pub mod terminal;
+
+// No ordinary startup or restore path calls the holder controller.
+#[cfg(any(windows, target_os = "macos"))]
+pub mod holder;
+#[cfg(any(windows, target_os = "macos"))]
+pub mod host;
+pub mod identity;
+
 // BT-005 FR-22. A holder watches its login only where its host says so, and
 // no host does before that is proven on a real computer (`watches_login`).
 #[cfg(any(test, windows, target_os = "macos"))]
@@ -201,13 +213,6 @@ fn watches_login() -> bool {
     cfg!(all(feature = "supervisor-lab", debug_assertions))
         && std::env::var_os("BT_DEBUG_WATCH_LOGIN").is_some_and(|v| v == "1")
 }
-
-// No ordinary startup or restore path calls the holder controller.
-#[cfg(any(windows, target_os = "macos"))]
-pub mod holder;
-#[cfg(any(windows, target_os = "macos"))]
-pub mod host;
-pub mod identity;
 
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
