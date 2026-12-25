@@ -581,6 +581,10 @@ struct Hello<'a> {
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     experiments: &'a [&'static str],
+    /// Sessions that are opened now go on while bt restarts (BT-005 FR-19).
+    /// Not there: they end with it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    keeps: bool,
 }
 
 /// To every page, when what is on of the experiments has changed.
@@ -786,6 +790,8 @@ pub enum Command {
     PtyExited { id: String, generation: uuid::Uuid },
     Opened { id: String, saved: bool },
     PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
+    /// [`PtyEvent::NotKept`].
+    PtyNotKept { id: String, generation: uuid::Uuid },
     /// A client's connection broke and its place is kept, or it is back.
     Viewing { session: String, client: u64, viewing: bool },
     /// A request to apply an update: the ticket for the sessions as they
@@ -1865,6 +1871,7 @@ impl Core {
                 }
                 PtyEvent::Exited => Command::PtyExited { id: id.clone(), generation },
                 PtyEvent::NotStarted(why) => Command::PtyNotStarted { id: id.clone(), generation, why },
+                PtyEvent::NotKept(_) => Command::PtyNotKept { id: id.clone(), generation },
             };
             let _ = events.send(cmd);
         })
@@ -2381,6 +2388,7 @@ impl Core {
             run: run_mark(session.generation),
             kept: session.outlives(),
             experiments: &self.experiments,
+            keeps: self.backend.keeps(),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
@@ -2578,6 +2586,40 @@ impl Core {
         self.audit(id, "server", &format!("the shell could not be started: {why}"));
         self.persist_now();
         self.broadcast_all(&Outbound::Text(TABS_MOVED_MSG.to_string()));
+    }
+
+    /// The tab was open by the time it was known that nothing keeps its
+    /// terminal. No program was started: it gets its shell without (BT-001
+    /// FR-16).
+    fn pty_not_kept(&mut self, id: &str) {
+        let Some(index) = self.sessions.iter().position(|s| s.id == id && s.alive) else { return };
+        if self.sessions[index].stopped_by_product || !self.guard.accepts_work() {
+            return self.pty_exited(id);
+        }
+        let session = &self.sessions[index];
+        let cwd = PathBuf::from(&session.cwd);
+        let launch = session.binding.choice(session.profile.as_deref()).and_then(|p| self.resolve_profile(&p));
+        if session.binding.managed_id().is_some() && launch.is_none() {
+            return self.pty_not_started(id, "its profile has changed");
+        }
+        let mut generation = uuid::Uuid::new_v4();
+        let worker = self.spawn_shell(id, generation, &cwd, launch.as_ref()).or_else(|_| {
+            generation = uuid::Uuid::new_v4(); // (each attempt is one of its own)
+            self.spawn_shell(id, generation, &self.cfg.home, launch.as_ref())
+        });
+        match worker {
+            Err(e) => self.pty_not_started(id, &e.to_string()),
+            Ok(worker) => {
+                let session = &mut self.sessions[index];
+                let kept = session.kept.take();
+                session.generation = generation;
+                let (cols, rows) = session.size;
+                worker.send(PtyOp::Resize(cols, rows));
+                session.started(worker);
+                self.release(kept);
+                self.persist_now();
+            }
+        }
     }
 
     /// Nothing more is wanted of a PTY that a holder keeps, once what the tab
@@ -3654,6 +3696,11 @@ impl Core {
             Command::PtyNotStarted { id, generation, why } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
                     self.pty_not_started(&id, &why);
+                }
+            }
+            Command::PtyNotKept { id, generation } => {
+                if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
+                    self.pty_not_kept(&id);
                 }
             }
             Command::UpdateTicket { reply } => {

@@ -123,7 +123,7 @@ impl Controller<'_> {
         }
     }
 
-    fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
+    pub(super) fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
         let dir = seat_dir(self.area, seat)?;
         placement::forget_visitors(&dir);
         let half = placement::cut_off(&dir)?;

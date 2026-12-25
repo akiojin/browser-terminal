@@ -69,6 +69,9 @@ pub enum PtyEvent {
     /// In place of all of it: the program could not be started, and why.
     /// Only where the start took longer than the caller waited.
     NotStarted(String),
+    /// The same, and nothing but what was to keep it is the reason: no program
+    /// was started, and another attempt does without.
+    NotKept(String),
 }
 
 pub type EventSink = Box<dyn Fn(PtyEvent) + Send + Sync + 'static>;
@@ -205,6 +208,10 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// Whether what is started now goes on when this process ends.
+    fn keeps(&self) -> bool {
+        false
+    }
     /// Another host is to follow, and takes up what is kept: this one does
     /// nothing to it any more. An error: something did not confirm that it was
     /// let go, and no other host may be started.

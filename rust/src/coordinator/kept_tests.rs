@@ -1148,6 +1148,37 @@ fn a_tab_whose_shell_does_not_come_after_all_stays_and_can_be_started() {
     assert!(rig.list()[0].alive);
 }
 
+/// The audit of #408, A: the tab is open by the time it is known that nothing
+/// can keep its terminal. It gets its shell all the same.
+#[test]
+fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut client = rig.attach_new();
+    let id = client.session();
+    rig.core.handle(Command::Resize {
+        session: id.clone(),
+        cols: 101,
+        rows: 33,
+    });
+    client.drain();
+    *rig.backend.kept_in.lock().unwrap() = None;
+    rig.emit(0, PtyEvent::NotKept("no room".into()));
+    assert_eq!(rig.backend.spawns.lock().unwrap().len(), 2);
+    let tab = &rig.core.sessions[0];
+    assert!(tab.alive && tab.kept.is_none() && tab.id == id);
+    assert_eq!(tab.size, (101, 33));
+    rig.output(1, b"here");
+    let shown = format!("{:?}", client.drain());
+    assert!(!shown.contains("could not"), "{shown}");
+    assert!(rig.core.sessions[0]
+        .transcript
+        .text_since(0.0)
+        .contains("here"));
+    p.disk.flush();
+    assert_eq!(holder(&rig, 0).heard(), ["release"]);
+}
+
 /// The holder says neither that the shell has ended nor that it goes.
 #[test]
 fn a_restart_does_not_wait_for_a_holder_that_is_silent() {

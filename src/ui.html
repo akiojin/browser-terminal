@@ -6199,6 +6199,14 @@ function noteExperiments(on) {
     document.getElementById("setkeys").before(row);
   }
 }
+// Sessions outlive the server from now on (BT-005 FR-19): said once in each
+// browser, when somebody can see it.
+const KEEPS_TOLD_KEY = "bt.keepsTold";
+function noteKeeps() {
+  if (document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
+  storeSetting(KEEPS_TOLD_KEY, "1");
+  tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
+}
 function closeSettings(refocus) {
   if (setPanel.hidden) return;
   keyAsk = null;
@@ -7912,6 +7920,7 @@ function connect() {
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
           if (sessionHeld(msg)) tabNote(heldNote(msg.held));
+          else if (msg.keeps === true) noteKeeps();
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
           // (a session that has printed nothing yet), or a server that

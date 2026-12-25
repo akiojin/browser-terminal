@@ -501,6 +501,117 @@ fn the_next_host_goes_on_where_the_one_before_was_lost() {
     assert!(!shown.contains("session restored"), "{shown}");
 }
 
+/// BT-001 FR-16: the version before this one can come back. If it would start
+/// every shell a second time, or cannot be asked, no new terminal is kept.
+/// What is kept already goes on.
+#[cfg(unix)]
+#[test]
+fn new_terminals_are_kept_only_if_the_version_before_waits_for_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut product = Product::new(true);
+    let old = product.open();
+    let told = |page: &Page| page.shown().contains("\"replay_bytes\"");
+    let page = Page::open(&product, &old);
+    product.wait("no hello", || told(&page));
+    assert!(page.shown().contains("\"keeps\":true"), "{}", page.shown());
+    let pids = product.pids(&old);
+    let install = product.dir.join("install");
+    let before = layout::product_path(&install, Slot::B);
+    fs::create_dir_all(before.parent().unwrap()).unwrap();
+    selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
+    let report = "probe=ok\\nproduct_version=0.5.6\\nlaunched=direct\\nlauncher_version=\\nlauncher_entry=\\nlaunch_id=\\nslot=\\nreason=\\n";
+    let answers = [
+        (format!("printf '{report}' > \"$2\""), false),
+        ("exit 2".to_owned(), false),
+        (
+            format!("printf '{report}kept_terminals=waits\\n' > \"$2\""),
+            true,
+        ),
+    ];
+    for (answer, kept) in answers {
+        fs::write(&before, format!("#!/bin/sh\n{answer}\n")).unwrap();
+        fs::set_permissions(&before, fs::Permissions::from_mode(0o755)).unwrap();
+        product.wait("no recovery record", || !product.recorded().is_empty());
+        product.lose_the_host();
+        product.start();
+        let new = product.made();
+        assert_eq!(
+            product.seat(&new).exists(),
+            kept,
+            "{answer}\n{}",
+            product.log()
+        );
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert_eq!(product.pids(&old), pids);
+        let page = Page::open(&product, &new);
+        product.wait("no hello", || told(&page));
+        assert_eq!(
+            page.shown().contains("\"keeps\":true"),
+            kept,
+            "{}",
+            page.shown()
+        );
+        product.call("DELETE", &format!("/sessions/{new}"), "");
+        product.wait("its seat is still there", || !product.seat(&new).exists());
+    }
+    // (One that was closed right before the host was lost is back.)
+    for tab in product.json("GET", "/sessions", "").as_array().unwrap() {
+        let path = format!("/sessions/{}", tab["id"].as_str().unwrap());
+        product.call("DELETE", &path, "");
+    }
+    product.nothing_is_left();
+}
+
+/// The audit of #408, A: where no holder can be started a tab opens as it did
+/// before there were any, also after a restart. What is kept already goes on,
+/// and new ones are kept again as soon as that can be.
+#[test]
+fn a_tab_opens_also_where_nothing_can_keep_it() {
+    let mut product = Product::new(true);
+    let old = product.open();
+    let pids = product.pids(&old);
+    let holders = product.dir.join("install").join("holders");
+    let digest = fs::read_dir(&holders).unwrap().next().unwrap().unwrap();
+    let copy = digest.path();
+    let aside = product.dir.join("aside");
+    // (What runs already is not touched by it.)
+    fs::rename(&copy, &aside).unwrap();
+    fs::write(&copy, "in the way").unwrap();
+    let mut own = vec![];
+    for n in 0..2 {
+        let new = product.made();
+        product.type_line(&new, "echo he''re");
+        product.wait("no shell", || product.text(&new).contains("here"));
+        assert!(!product.seat(&new).exists(), "{}", product.log());
+        own.push(new);
+        if n == 0 {
+            // (Only the opening of a tab that is kept waits for the save.)
+            let index = product.dir.join("sessions.index.json");
+            product.wait("it is not saved", || {
+                let saved = fs::read_to_string(&index);
+                saved.is_ok_and(|saved| own.iter().all(|id: &String| saved.contains(id)))
+            });
+            product.wait("no recovery record", || !product.recorded().is_empty());
+            product.lose_the_host();
+            product.start();
+        }
+    }
+    for id in &own {
+        assert!(product.session(id).unwrap()["alive"].as_bool().unwrap());
+    }
+    assert_eq!(product.pids(&old), pids);
+    assert!(product.log().contains("nothing can keep it"));
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&aside, &copy).unwrap();
+    let kept = product.open();
+    assert!(product.seat(&kept).exists());
+    for id in own.iter().chain([&old, &kept]) {
+        product.call("DELETE", &format!("/sessions/{id}"), "");
+    }
+    product.nothing_is_left();
+}
+
 /// A tab whose opening was answered is there after a crash at that very
 /// moment (BT-003 AC-79).
 #[test]
@@ -955,8 +1066,13 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
         thread::sleep(Duration::from_secs(35));
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
-    assert!(product.seat(&id).exists());
-    signal(holder, "-CONT");
+    // (Stopped before it had its order, it was ended, and the tab got a shell
+    // of bt's own, which is gone with it.)
+    let waits = browser_terminal::update::process::created_at(holder as u32).is_some();
+    assert_eq!(product.seat(&id).exists(), waits);
+    if waits {
+        signal(holder, "-CONT");
+    }
     product.wait("it did not go", || !product.seat(&id).exists());
 }
 
