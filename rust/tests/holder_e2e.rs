@@ -1054,6 +1054,8 @@ mod operator {
         typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
         signal(libc::SIGKILL);
         gone(&first.holder);
+        // (Its shell goes when it sees that: a quit looks only once.)
+        gone(&first.shell);
         let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
         assert!(shown.contains("ended: 1") && shown.contains("was lost; its last output may be missing"), "{shown}");
         assert_eq!(audit(&area).matches("its last output may be missing").count(), 1);
