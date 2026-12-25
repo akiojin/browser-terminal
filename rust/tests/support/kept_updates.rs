@@ -551,7 +551,11 @@ fn answer_all(page: &Page, word: &str) {
 #[cfg(unix)]
 #[test]
 fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
-    for (saves, restarts) in [(true, false), (true, true), (false, false)] {
+    // (Without saving, the holder keeps 8 MiB of what was printed for the next
+    // server. What it no longer has does not hold the answers up.)
+    for (saves, restarts, prints) in
+        [(true, false, 0), (true, true, 0), (false, false, 0), (false, true, 12_000_000)]
+    {
         let kept = Kept(World::with_shell(Some("/bin/sh".into())));
         let world = &kept.0;
         if !saves {
@@ -562,9 +566,10 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
         let host = world.start_host(&[KEEP]);
         world.wait_serving(OLD);
         let id = world.create_session("asks");
+        let much = format!("perl -e 'print \"\\e[1mmuch\\r\\n\" x {}'; ", prints / 10);
         let asks = "stty raw -echo; perl -e '$|=1; for (6, 5) { print \"q$_\\e[${_}n\"; sysread(STDIN, $a, 99); print \"<$_ $a>\" } \
              $r = \"\"; vec($r, 0, 1) = 1; $n = select($r, undef, undef, 2); print \"<then $n>\"'; stty sane";
-        assert_eq!(world.exec_line(&id, asks).status, 200);
+        assert_eq!(world.exec_line(&id, &format!("{much}{asks}")).status, 200);
         let says = |word: &str| {
             wait_for(word, Duration::from_secs(20), || world.transcript(&id).contains(word));
         };
@@ -603,7 +608,7 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
             world.transcript(&id).split("<5 new>").nth(1).unwrap().contains(">")
         });
         let text = world.transcript(&id);
-        assert!(text.contains("<5 new><then 0>"), "{saves} {restarts}: {text}\n{}", host.output());
+        assert!(text.contains("<5 new><then 0>"), "{saves} {restarts} {prints}: {text}\n{}", host.output());
         kept.close();
     }
 }

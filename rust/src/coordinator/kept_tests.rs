@@ -129,7 +129,7 @@ impl Retained for Holder {
         *self.answered.lock().unwrap() = answered;
     }
     fn was_answered(&self) -> std::io::Result<Option<Answered>> {
-        Ok(self.answered.lock().unwrap().clone())
+        Ok(self.answered.lock().unwrap().take())
     }
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
@@ -2131,6 +2131,94 @@ fn a_question_that_is_open_as_an_update_comes_is_answered_after_it() {
     }
 }
 
+/// The same with saving off and more output than a holder keeps: what is lost of
+/// it does not hold the answers up, and nothing in front of it is answered.
+#[test]
+fn a_question_is_answered_after_an_update_that_lost_output() {
+    // (Where the last place of the host before is: in front of what is new,
+    // or in the middle of what is lost.)
+    for new in [0, 300] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        rig.core.cfg.store = None;
+        let mut page = rig.attach_new();
+        let id = page.session();
+        rig.attach_new();
+        page.drain();
+        let seat = holder(&rig, 0);
+        let mut small = LIMITS;
+        (small.memory, small.disk, small.part) = (64, 128, 16);
+        *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
+        for _ in 0..50 {
+            writes(&mut rig, 0, b"\x1b[32mmuch\x1b[m");
+        }
+        writes(&mut rig, 0, b"\x1b[6n$ \x1b[c");
+        answers(&mut rig, &id, &page, 101, b"first");
+        let _answer = updating(&p, &mut rig);
+        let until = seat.answered.lock().unwrap().clone().unwrap();
+        assert_eq!((until.before, &until.since[..]), (-102, &[-1][..]));
+        if new > 0 {
+            seat.output.lock().unwrap().push(&vec![b'x'; new]);
+        }
+        seat.output.lock().unwrap().push(b"\x1b[5n");
+        let_go(&rig);
+        let mut rig = after(&p, rig, here);
+        assert!(rig.core.session_mut(&id).unwrap().again.is_none(), "{new}");
+        let mut page = rig.attach_to(&id);
+        let hello = text_json(&page.drain()[0]);
+        let end = hello["escapes"].as_i64().unwrap();
+        for asked in (end - 12)..=end {
+            answers(&mut rig, &id, &page, asked, format!("{}", asked - end).as_bytes());
+        }
+        // The one that was open, and the one that nobody had read.
+        let open: &[&str] = if new > 0 { &["0"] } else { &["-1", "0"] };
+        // (A colour that is not lost was never answered either.)
+        let first = -(end - rig.core.session_mut(&id).unwrap().asked_before - 1);
+        let first = first.max(-12);
+        let colours = if new > 0 { 0 } else { (first..-2).count() };
+        let sent = rig.ops(0, colours + open.len());
+        let sent: Vec<_> = sent
+            .iter()
+            .map(|op| match op {
+                PtyOp::Write(data) => std::str::from_utf8(data).unwrap(),
+                _ => "",
+            })
+            .collect();
+        let sent = &sent[colours..];
+        assert_eq!(sent, open, "{new}");
+    }
+}
+
+/// What was said of output that comes again is not passed on while another
+/// update is under way: that one's next host still has the question open.
+#[test]
+fn an_answer_that_waits_goes_to_nobody_once_input_is_refused() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut page = rig.attach_new();
+    let id = page.session();
+    rig.attach_new();
+    page.drain();
+    writes(&mut rig, 0, b"\x1b[6n");
+    save(&mut rig, &p);
+    let session = rig.core.session_mut(&id).unwrap();
+    let until = Answered { raw: 8, out: 8, at: Some(8), before: -2, since: vec![] };
+    session.was_answered(until.clone(), 4);
+    // More than are kept: the oldest go, and none counts twice.
+    for asked in 0..=ANSWERED_KEPT as i64 {
+        answers(&mut rig, &id, &page, asked - ANSWERED_KEPT as i64 + 2, b"held");
+        answers(&mut rig, &id, &page, asked - ANSWERED_KEPT as i64 + 2, b"twice");
+    }
+    let said = &rig.core.session_mut(&id).unwrap().again.as_ref().unwrap().said;
+    assert_eq!((said.len(), said.last().unwrap().0), (ANSWERED_KEPT, 2));
+    let _answer = updating(&p, &mut rig);
+    assert_eq!(*holder(&rig, 0).answered.lock().unwrap(), Some(until));
+    writes(&mut rig, 0, b"\x1b[5n");
+    let session = rig.core.session_mut(&id).unwrap();
+    assert!(session.again.is_none() && session.answered.is_empty());
+    assert!(rig.ops(0, 0).is_empty());
+}
+
 /// While output comes once more, a page takes what it reads for new. What it
 /// answers then waits until the server knows which of it is.
 #[test]
@@ -2151,13 +2239,17 @@ fn what_is_answered_while_output_comes_again_is_sorted_out() {
     let all = holder(&rig, 0).output.lock().unwrap().origin().clone();
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     let seat = holder(&rig, 0);
+    let until = seat.answered.lock().unwrap().clone().unwrap();
     let mut rig = after(&p, rig, here);
     // As if a part of it had come so far.
     let session = rig.core.session_mut(&id).unwrap();
-    let until = seat.was_answered().unwrap().unwrap();
-    assert_eq!((until.out, until.before, &until.since[..]), (13, -3, &[-2, 0][..]));
+    assert_eq!(
+        (until.raw, until.out, until.at, until.before, &until.since[..]),
+        (13, 13, Some(13), -3, &[-2, 0][..])
+    );
     (session.escapes, session.asked_before) = (0, 0);
     session.answered.clear();
+    session.kept.as_mut().unwrap().at = Some(0);
     session.was_answered(until, 0);
     let mut page = rig.attach_to(&id);
     assert!(text_json(&page.drain()[0])["answer_after"].as_i64().unwrap() < -1000);

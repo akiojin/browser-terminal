@@ -135,11 +135,17 @@ pub struct Identity {
 
 /// What the program asked its terminal and has the answer to, as the host that
 /// hands its PTY over knows it (BT-009 FR-53). The questions are named by the
-/// count of ESC, from the place `out` of the PTY's output: what was asked in
-/// front of it is 0 or less.
+/// count of ESC, from how far that host had the output: what was asked in front
+/// of there is 0 or less.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Answered {
+    /// How far that is, as the program wrote it. (Not as it was passed on: what
+    /// was lost is not counted there, and the next host can lose more.)
+    pub raw: u64,
+    /// The same as it was passed on.
     pub out: u64,
+    /// And that with all that was lost of it, if that host knew it.
+    pub at: Option<u64>,
     /// Up to here nobody waits for an answer.
     pub before: i64,
     pub since: Vec<i64>,
@@ -174,10 +180,11 @@ pub trait Retained: Send + Sync {
     /// What was kept there last. `None`: nothing yet. Blocks.
     fn lock(&self) -> io::Result<Option<Option<Lock>>>;
     /// For the next host, if this one lets the PTY go for it
-    /// ([`PtyBackend::leave`]). Does not block.
+    /// ([`PtyBackend::leave`]). If this is never said, the note of the host
+    /// before stays as it is. Does not block.
     fn answered(&self, answered: Option<Answered>);
-    /// What the host before noted there when it let the PTY go. To be asked
-    /// only if it did. Blocks.
+    /// What the host before noted there when it let the PTY go; the note is
+    /// gone then. To be asked only if it did. Blocks.
     fn was_answered(&self) -> io::Result<Option<Answered>>;
     /// Where its output began. Blocks.
     fn origin(&self) -> io::Result<Point>;

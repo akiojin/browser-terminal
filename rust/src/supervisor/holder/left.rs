@@ -94,12 +94,14 @@ impl Controller<'_> {
             Err(e) => Err(e),
         }
     }
-    /// See [`ANSWERED`].
+    /// See [`ANSWERED`]. (It says nothing about what this host answers: it is
+    /// not left there for one after it.)
     pub fn was_answered(&self, seat: &str, birth: Uuid) -> io::Result<Option<Answered>> {
         let _owner = self.active()?;
-        match load(&self.of(seat, birth)?.join(ANSWERED)) {
+        let note = self.of(seat, birth)?.join(ANSWERED);
+        match load(&note) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            answered => answered,
+            answered => fs::remove_file(&note).and(answered),
         }
     }
     fn of(&self, seat: &str, birth: Uuid) -> io::Result<PathBuf> {

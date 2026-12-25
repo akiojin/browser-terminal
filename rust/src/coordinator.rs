@@ -29,6 +29,7 @@ use crate::commands::{CommandView, Commands};
 use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
+use crate::supervisor::output::CLOSED;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::supervisor::replay::{Loss, Point};
 use crate::restore::{
@@ -1000,6 +1001,9 @@ struct KeptSeat {
     /// Where the output of this PTY begins in the tab's stream, and the end
     /// of what the tab has of it. `None`: that is not known.
     place: Option<(u64, Point)>,
+    /// How far that is in the holder's own count, which goes on over what is
+    /// lost. `None`: this host has it from a record, and nothing was lost since.
+    at: Option<u64>,
     /// There may be no recovery record yet: nothing of it was saved.
     started: bool,
 }
@@ -1016,6 +1020,9 @@ fn escapes_in(data: &[u8]) -> u64 {
 /// it cannot be told from those that it had answered (BT-009 FR-53).
 struct Again {
     until: crate::pty::Answered,
+    /// Some of it is lost: what was asked in front of that has no name that
+    /// both hosts know.
+    lost_to: i64,
     /// What the pages answer meanwhile: which question, and what.
     said: Vec<(i64, Vec<u8>)>,
 }
@@ -1048,19 +1055,22 @@ impl Session {
         if let Some(again) = &self.again {
             return Some(again.until.clone());
         }
-        let (_, end) = self.kept.as_ref()?.place.as_ref()?;
+        let kept = self.kept.as_ref()?;
+        let (_, end) = kept.place.as_ref()?;
         let here = self.escapes as i64;
         Some(crate::pty::Answered {
+            raw: end.raw,
             out: end.out,
+            at: kept.at,
             before: self.asked_before - here,
             since: self.answered.iter().map(|asked| asked - here).collect(),
         })
     }
 
-    /// What the host before said of that. `out`: how far the output is.
-    fn was_answered(&mut self, until: crate::pty::Answered, out: u64) {
-        match out.cmp(&until.out) {
-            std::cmp::Ordering::Less => self.again = Some(Again { until, said: vec![] }),
+    /// What the host before said of that. `raw`: how far the output is.
+    fn was_answered(&mut self, until: crate::pty::Answered, raw: u64) {
+        match raw.cmp(&until.raw) {
+            std::cmp::Ordering::Less => self.again = Some(Again { until, lost_to: i64::MIN, said: vec![] }),
             std::cmp::Ordering::Equal => self.answered_until(&until, self.escapes as i64),
             // (That was another time.)
             std::cmp::Ordering::Greater => {}
@@ -1071,13 +1081,27 @@ impl Session {
         self.answered = until.since.iter().map(|asked| here + asked).collect();
     }
 
-    /// The output is at `out`, and `data` is the end of it: if that is all that
-    /// the host before had, what was said meanwhile goes to whoever still waits.
-    fn came_again(&mut self, out: u64, data: &[u8]) {
-        let Some(again) = self.again.take_if(|again| out >= again.until.out) else { return };
-        let new = data.len().min((out - again.until.out) as usize);
+    /// More output was passed on: `data`, which ends at `raw`. If that is all
+    /// that the host before had, what was said meanwhile goes to whoever still
+    /// waits. `lost`: some was, in front of `data`. `open`: input is taken.
+    fn came_again(&mut self, raw: u64, data: &[u8], lost: bool, open: bool) {
+        let kept = self.kept.as_ref();
+        let (at, out) = (kept.and_then(|k| k.at), kept.and_then(|k| k.place.as_ref()).map(|(_, end)| end.out));
+        let begins = self.escapes as i64 - escapes_in(data) as i64;
+        if let Some(again) = self.again.as_mut().filter(|_| lost) {
+            // (It begins with what ends a sequence that was open.)
+            again.lost_to = begins + escapes_in(CLOSED) as i64;
+        }
+        let Some(again) = self.again.take_if(|again| raw >= again.until.raw) else { return };
+        // How much of `data` is behind that. (One that has the output from a
+        // record counts from there: right as long as nothing is lost.)
+        let (at, until) = at.zip(again.until.at).unwrap_or((out.unwrap_or(0), again.until.out));
+        let new = at.saturating_sub(until);
+        let new = data.len().min(new as usize);
         self.answered_until(&again.until, self.escapes as i64 - escapes_in(&data[data.len() - new..]) as i64);
-        for (asked, answer) in again.said {
+        self.asked_before = self.asked_before.max(again.lost_to);
+        // (Too late: whoever waits still does, for the next host.)
+        for (asked, answer) in again.said.into_iter().filter(|_| open) {
             if self.first_to_answer(asked) {
                 self.write(answer);
             }
@@ -1679,7 +1703,8 @@ impl Core {
     /// answers to is what it is now.
     fn hand_over_answered(&self) {
         for session in &self.sessions {
-            if let Some(kept) = &session.kept {
+            // (A tab on hold was not used: what the host before said holds.)
+            if let Some(kept) = session.kept.as_ref().filter(|_| session.held.is_none()) {
                 kept.link.0.answered(session.answered());
             }
         }
@@ -2428,7 +2453,11 @@ impl Core {
         }
         if let Some(again) = self.session_mut(id).and_then(|s| s.again.as_mut()) {
             if let Some(asked) = input.asked {
-                if again.said.len() < ANSWERED_KEPT {
+                if !again.said.iter().any(|(said, _)| *said == asked) {
+                    // (The newest is the one that somebody may wait for.)
+                    if again.said.len() == ANSWERED_KEPT {
+                        again.said.remove(0);
+                    }
                     again.said.push((asked, input.data));
                 }
                 return;
@@ -2708,7 +2737,7 @@ impl Core {
         // pages and the plain text get the short reference, not the data.
         // (A holder has done so already.)
         let mut lost = 0;
-        let at = kept.as_ref().map(|(end, _)| end.out);
+        let came = kept.as_ref().map(|(end, loss)| (end.raw, loss.is_some()));
         let data = match kept {
             None => session.images.lift(&data),
             Some((end, loss)) => {
@@ -2718,6 +2747,12 @@ impl Core {
                     if kept.place.as_ref().is_some_and(|(_, before)| before.out == 0) && session.shell_started.is_some() {
                         session.shell_started = Some(Instant::now());
                     }
+                    // (Of a program that had not started yet nothing was known.)
+                    let begins = kept.at.or((kept.started && kept.place.is_none()).then_some(0));
+                    kept.at = match &loss {
+                        Some(loss) => Some(loss.resume + data.len().saturating_sub(CLOSED.len()) as u64),
+                        None => begins.map(|at| at + data.len() as u64),
+                    };
                     kept.place = Some((kept.starts_at(from), end));
                 }
                 lost = loss.map_or(0, |loss| loss.resume - loss.from);
@@ -2732,6 +2767,7 @@ impl Core {
             let name = session.name.clone();
             self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
         }
+        let open = self.guard.accepts_work();
         let Some(session) = self.session_mut(id) else { return };
         if data.is_empty() {
             return; // (all of it is an image that has not ended yet)
@@ -2756,10 +2792,10 @@ impl Core {
         session.touch();
         session.commands.feed(&data);
         let rang = session.bells.feed(&data);
-        let again = at.filter(|_| session.again.is_some()).map(|out| (out, data.clone()));
+        let again = came.filter(|_| session.again.is_some()).map(|came| (came, data.clone()));
         session.broadcast(&Outbound::Binary(data));
-        if let Some((out, data)) = again {
-            session.came_again(out, &data);
+        if let Some(((raw, lost), data)) = again {
+            session.came_again(raw, &data, lost, open);
         }
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)

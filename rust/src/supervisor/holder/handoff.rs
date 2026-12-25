@@ -74,7 +74,7 @@ impl<'a> Controller<'a> {
     /// ([`retake`]). `seats`: all that it has, with what the next one is to
     /// know of each. An error: a holder that runs did
     /// not confirm that nothing of this host reaches it any more.
-    pub fn leave(&self, seats: &[(String, Uuid, Option<Answered>)]) -> io::Result<()> {
+    pub fn leave(&self, seats: &[(String, Uuid, Option<Option<Answered>>)]) -> io::Result<()> {
         let mut gate = self.writer.ownership.write().unwrap();
         require(gate.is(self.epoch), "superseded writer")?;
         *gate = Ownership::Paused(vec![]);
@@ -91,7 +91,7 @@ impl<'a> Controller<'a> {
         })
     }
 
-    fn let_go(&self, seat: &str, birth: Uuid, answered: &Option<Answered>) -> io::Result<()> {
+    fn let_go(&self, seat: &str, birth: Uuid, answered: &Option<Option<Answered>>) -> io::Result<()> {
         let dir = seat_dir(self.area, seat)?;
         let intent: Intent = match load(&dir.join("intent")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -109,10 +109,10 @@ impl<'a> Controller<'a> {
         if let Ok(None) = load::<Option<Generation>>(&dir.join("generation")) {
             return Ok(());
         }
-        // (Also that there is nothing to say. An update does not wait for this:
+        // (Also that nothing is known. An update does not wait for this:
         // without it the next host answers nothing of what was asked before.)
         let place = dir.join(left::ANSWERED);
-        if let Err(e) = save(&place, answered) {
+        if let Some(Err(e)) = answered.as_ref().map(|answered| save(&place, answered)) {
             crate::log_warn!("terminal {seat}: what it was answered is not handed over: {e}");
             let _ = fs::remove_file(&place);
         }

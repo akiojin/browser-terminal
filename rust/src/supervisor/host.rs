@@ -98,8 +98,8 @@ struct Seat {
     bare: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
-    /// For the next host.
-    answered: Mutex<Option<Answered>>,
+    /// For the next host, if there is anything to say.
+    answered: Mutex<Option<Option<Answered>>>,
 }
 
 #[derive(Default)]
@@ -693,7 +693,7 @@ impl Retained for Seat {
         self.host.controller()?.kept_lock(&self.id, self.birth)
     }
     fn answered(&self, answered: Option<Answered>) {
-        *self.answered.lock().unwrap() = answered;
+        *self.answered.lock().unwrap() = Some(answered);
     }
     fn was_answered(&self) -> io::Result<Option<Answered>> {
         self.host.controller()?.was_answered(&self.id, self.birth)

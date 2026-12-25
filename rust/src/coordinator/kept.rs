@@ -97,6 +97,11 @@ impl KeptNow {
             LeftNow::Unsure(why) => return Some(Self::hold(why, None)),
             LeftNow::Here(link) => link,
         };
+        // One that was lost answered on after what it had last noted.
+        let let_go = left.away.is_some_and(|away| away.let_go);
+        if !let_go {
+            link.answered(None);
+        }
         // Whatever becomes of the tab, a key that is not known to be the
         // newest one opens nothing: also a tab that is held can be closed.
         let stored = reading.and_then(|r| r.plan.sessions.iter().find(|s| s.id == left.id));
@@ -116,8 +121,7 @@ impl KeptNow {
         Some(match now {
             Ok(mut on) => {
                 on.lock_unsure |= !sure;
-                // (One that was lost answered on after its last note.)
-                if left.away.is_some_and(|away| away.let_go) {
+                if let_go {
                     on.answered = on.link.was_answered().unwrap_or_else(|e| {
                         crate::log_warn!("terminal {}: what it was answered is not known: {e}", left.id);
                         None
@@ -215,6 +219,7 @@ impl KeptSeat {
         let place = link.origin().ok().map(|origin| (0, origin));
         Self {
             link: split::Link(link),
+            at: place.is_some().then_some(0),
             place,
             started: true,
         }
@@ -426,17 +431,23 @@ impl Core {
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
-                        answered = on.answered.map(|answered| (answered, on.from.out));
+                        answered = on.answered.map(|answered| (answered, on.from.raw));
                         session.kept = Some(KeptSeat {
                             link: split::Link(on.link),
                             started: on.from.raw == 0 && on.from.out == 0,
+                            at: (on.from.raw == 0).then_some(0),
                             place: Some((on.start, on.from)),
                         });
                         if on.lock_unsure {
                             self.doubt_lock(session);
                         }
                     }
-                    Err(why) => held = Some((why, Some(on.link), on.lock_unsure)),
+                    Err(why) => {
+                        if on.answered.is_some() {
+                            on.link.answered(on.answered);
+                        }
+                        held = Some((why, Some(on.link), on.lock_unsure));
+                    }
                 }
             }
         }
@@ -446,14 +457,15 @@ impl Core {
                 link: split::Link(link),
                 started: false,
                 place: None,
+                at: None,
             });
             session.held = Some(why);
             if lock_unsure {
                 self.doubt_lock(session);
             }
         }
-        if let Some((until, out)) = answered {
-            session.was_answered(until, out);
+        if let Some((until, raw)) = answered {
+            session.was_answered(until, raw);
         }
         let cap = self.cfg.scrollback_cap;
         if let Some(cwd) = session.osc7.feed(&bytes) {
