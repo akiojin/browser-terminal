@@ -10,8 +10,8 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::image::Image;
 use crate::session_lock::Lock;
@@ -197,6 +197,18 @@ pub trait PtyBackend: Send + Sync {
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
     fn settle(&self) {}
+    /// Another host is to follow, and takes up what is kept: this one does
+    /// nothing to it any more. An error: something did not confirm that it was
+    /// let go, and no other host may be started.
+    fn leave(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// That host did not come.
+    fn retake(&self) {}
+    /// Between the two.
+    fn has_left(&self) -> bool {
+        false
+    }
     /// The store is not to be written in this run (BT-003 FR-35), and neither
     /// is any output. Said before the first shell starts.
     fn pause_saving(&self) {}
@@ -244,6 +256,7 @@ pub enum PtyOp {
 /// reading can block the worker indefinitely, and a kill queued behind it
 /// would never run. [`PtyWorker::kill`] acts at once, from the caller.
 pub struct PtyWorker {
+    unwritten: Arc<Unwritten>,
     tx: mpsc::Sender<PtyOp>,
     kill: KillHandle,
     end: EndHandle,
@@ -260,6 +273,8 @@ impl PtyWorker {
         let cwd = pty.cwd_reader();
         let retained = pty.retained();
         let (tx, rx) = mpsc::channel::<PtyOp>();
+        let unwritten = Arc::new(Unwritten::default());
+        let to_write = unwritten.clone();
         std::thread::Builder::new()
             .name(format!("pty-worker-{pid}"))
             .spawn(move || {
@@ -272,10 +287,11 @@ impl PtyWorker {
                         PtyOp::Resize(cols, rows) => drop(pty.resize(cols, rows)),
                         PtyOp::Kill => pty.kill(),
                     }
+                    to_write.add(-1);
                 }
             })
             .expect("spawn pty worker thread");
-        PtyWorker { tx, kill, end, cwd, pid, retained }
+        PtyWorker { unwritten, tx, kill, end, cwd, pid, retained }
     }
 
     /// The shell's working directory as the operating system has it now;
@@ -299,7 +315,12 @@ impl PtyWorker {
     }
 
     pub fn send(&self, op: PtyOp) {
+        self.unwritten.add(1);
         let _ = self.tx.send(op);
+    }
+
+    pub fn unwritten(&self) -> Arc<Unwritten> {
+        self.unwritten.clone()
     }
 
     /// (No process has the number that stands for one still to come.)
@@ -309,6 +330,24 @@ impl PtyWorker {
 
     pub fn retained(&self) -> Option<&Arc<dyn Retained>> {
         self.retained.as_ref()
+    }
+}
+
+/// What a [`PtyWorker`] was sent and its PTY has not taken yet.
+#[derive(Default)]
+pub struct Unwritten(Mutex<isize>, Condvar);
+
+impl Unwritten {
+    fn add(&self, n: isize) {
+        *self.0.lock().unwrap() += n;
+        self.1.notify_all();
+    }
+
+    /// Whether nothing is, `until` then at the latest.
+    pub fn none_by(&self, until: Instant) -> bool {
+        let left = until.saturating_duration_since(Instant::now());
+        let some = |n: &mut isize| *n > 0;
+        !self.1.wait_timeout_while(self.0.lock().unwrap(), left, some).unwrap().1.timed_out()
     }
 }
 
@@ -502,6 +541,22 @@ mod tests {
         fn pid(&self) -> u32 {
             1
         }
+    }
+
+    #[test]
+    fn what_the_terminal_has_not_taken_is_known() {
+        let (entered_write, entered) = mpsc::channel();
+        let (go, release) = mpsc::channel();
+        let release = Arc::new(Mutex::new(release));
+        let worker = PtyWorker::start(Box::new(StuckPty { entered_write, release, killed: Arc::default() }));
+        let unwritten = worker.unwritten();
+        let soon = || Instant::now() + Duration::from_millis(100);
+        assert!(unwritten.none_by(soon()));
+        worker.send(PtyOp::Write(b"a".to_vec()));
+        entered.recv().unwrap();
+        assert!(!unwritten.none_by(soon()));
+        go.send(()).unwrap();
+        assert!(unwritten.none_by(Instant::now() + Duration::from_secs(20)));
     }
 
     #[test]
