@@ -597,6 +597,12 @@ fn a_tab_opens_also_where_nothing_can_keep_it() {
         });
         own.push(new);
         if n == 0 {
+            // (Only the opening of a tab that is kept waits for the save.)
+            let index = product.dir.join("sessions.index.json");
+            product.wait("it is not saved", || {
+                let saved = fs::read_to_string(&index);
+                saved.is_ok_and(|saved| own.iter().all(|id: &String| saved.contains(id)))
+            });
             product.wait("no recovery record", || !product.recorded().is_empty());
             product.lose_the_host();
             product.start();
@@ -922,7 +928,7 @@ fn nothing_that_was_started_in_a_tab_outlives_it() {
     let tabs = [product.open(), product.open()];
     let mut all = vec![];
     for id in &tabs {
-        product.type_line(id, "(trap '' HUP; exec sleep 300) & echo child-$!-");
+        product.type_line(id, STAYS);
         product.type_line(
             id,
             "perl -MPOSIX -e 'POSIX::setsid(); $SIG{HUP}=\"IGNORE\"; $|=1; print \"child-$$-\"; sleep 300' &",
@@ -1091,8 +1097,13 @@ fn a_holder_that_starts_late_belongs_to_its_tab_or_to_nobody() {
         thread::sleep(Duration::from_secs(35));
     });
     assert!(longest < Duration::from_secs(1), "{longest:?}");
-    assert!(product.seat(&id).exists());
-    signal(holder, "-CONT");
+    // (Stopped before it had its order, it was ended, and the tab got a shell
+    // of bt's own, which is gone with it.)
+    let waits = browser_terminal::update::process::created_at(holder as u32).is_some();
+    assert_eq!(product.seat(&id).exists(), waits);
+    if waits {
+        signal(holder, "-CONT");
+    }
     product.wait("it did not go", || !product.seat(&id).exists());
 }
 
