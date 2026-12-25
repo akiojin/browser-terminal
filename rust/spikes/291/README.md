@@ -26,6 +26,8 @@
 
 ## 再現
 
+2026-12-25 から、ここの比較の実験は GitHub の検査では走らない。比べた結果で方式を決め終えたため。型検査だけが続く。製品の保持側の試験（`tests/holder_e2e.rs` と `comparison::product_holder_`）は残り、`ci.yml` が走らせる。以下に「CI」とあるのは、それまでの記録。
+
 macOS と Windows の画面比較では Node.js 22 以降で製品の `TermCore` を実行する。追加パッケージは不要。第6段の画面比較は両 OS で実行できる。最後の 3 行は macOS 用。
 
 ```sh
