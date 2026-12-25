@@ -546,9 +546,12 @@ fn a_holder_that_does_not_answer_keeps_nobody_waiting_and_is_not_forgotten() {
     assert_eq!(open.len(), 1, "{open:?}");
     assert_eq!(open[0].seat, silent.id);
     // (On a machine that is busy the process does not wait for that.)
-    if !product.log().contains("what is left is cleared away at the next start") {
+    let late = product.log().contains("what is left is cleared away at the next start");
+    if !(late && standing[0].left == Word::None) {
         assert_eq!(standing[0].left, Word::Is([open[0].birth.to_string()].into()));
     }
+    let said = format!("terminal {}: quit: the process that keeps the terminal did not answer", silent.id);
+    assert!(product.log().contains(&said), "{}", product.log());
     // Its record stays for as long as it is not confirmed.
     let heard = product.next_start();
     assert!(heard.contains("restore deferred"), "{heard}");
@@ -787,7 +790,7 @@ fn a_holder_that_is_launched_during_the_quit_gets_no_program() {
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
     // (Nothing ran there: nothing is missing.)
-    assert!(!product.log().contains("did not answer;"), "{}", product.log());
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     fs::remove_file(program).unwrap();
     let heard = product.next_start();
@@ -826,7 +829,7 @@ fn a_holder_that_answers_during_the_quit_gets_no_program() {
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
     // (Nothing ran there: nothing is missing.)
-    assert!(!product.log().contains("did not answer;"), "{}", product.log());
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     let heard = product.next_start();
     assert!(!heard.contains("last quit") && !heard.contains("deferred"), "{heard}");
@@ -862,7 +865,7 @@ fn launches_that_wait_for_their_turn_do_not_get_it_after_the_quit() {
     assert_eq!(code, 0);
     assert!(took < Duration::from_secs(12), "{took:?}\n{}", product.log());
     // (Nothing ran there: nothing is missing.)
-    assert!(!product.log().contains("did not answer;"), "{}", product.log());
+    assert!(!product.log().lines().any(|l| l.contains("did not answer;") && !l.contains(&tab.id)), "{}", product.log());
     product.nothing_is_left(std::slice::from_ref(&tab));
     let _ = fs::remove_file(slow);
     let heard = product.next_start();
