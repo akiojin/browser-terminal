@@ -182,7 +182,8 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
       Quit は、次のプロセスが `quit during a restart:` の行で示す。引き継ぎの間に Quit かシグナルが
       届き、それでも交代したときは、交代した側が `server stopping: <契機> (during the handover: the next
       process ends too)` を残し、更新で引き継いだ側は `server stopping: Quit, or a signal, during the
-      update` を残して終わる（版 40。BT-002 FR-49）。どの行も無いまま途切れた記録は、強制終了、異常終了、
+      update` を残して終わる（版 40。BT-002 FR-49）。交代が決まった後に届いたものは、次のプロセスの行だけが
+      示す。頼まれた候補が、確定できず、何も戻さずに終わったことは `update/trial.log` が示す。どの行も無いまま途切れた記録は、強制終了、異常終了、
       電源断などで、製品の終了手順を通らずに終わったことを示す。
 - FR-10: ブラウザ UI（`src/ui.html`）は原則そのまま流用する。Rust バイナリは
   ui.html を埋め込み（`include_str!`）で配信する。
@@ -1255,6 +1256,8 @@ API の操作を人によるタブの選択として記録しない。覚えて�
   別の利用者（root）のプロセスである launchd の名前も引ける（`src/stop_reason.rs` の
   単体試験）。トレイの Stop server と Quit でも契機が残る（`tests/update_e2e.rs`、Windows と macOS）。
   Stop server の後も続いたタブを Quit が終えるときも残る（`tests/quit_e2e.rs`、同じ）。
+  更新の途中の Quit でも、頼まれた側と引き継いだ側に残る（版 40。`tests/update_e2e.rs` の
+  `quits_during_an_update`、同じ）。
 - AC-36（FR-33。版 29）: (a) 行の形、トークンの除去（percent-encode を含む）、上限での
   入れ替え、書けないときに止まらないこと、権限を単体テストで固定する（`src/applog.rs`）。
   (b) 実際の製品で、起動の行が残り、Developer mode の ON／OFF で詳細の行が増え、止まり、

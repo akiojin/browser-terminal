@@ -138,7 +138,7 @@ PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows �
 | 5 | 数える側 | `result.json` を見る。合格は `"passed": true` で `"rehearse": false` |
 | 6 | 数える側 | `node logout.cjs clean <フォルダー>`。結果だけ残して片付ける |
 
-- ビルドは #419（更新中の Quit）を含むもの。`supervisor-lab` つきの debug。含まないビルドは `count` が最初に断る。
+- ビルドは 更新中の Quit（#419）を含むもの。`supervisor-lab` つきの debug。含まないビルドは `count` が最初に断る。
 - 権限は、これから作られるフォルダーにも両方のユーザーのぶんが付くようにする。数える側が読めないときは、サインアウトの前に止まる。
   - Windows：`icacls <フォルダー> /grant "<試験用>:(OI)(CI)M" "<数える側>:(OI)(CI)F" /T`
   - macOS：両方のユーザーについて `chmod -R +a "user:<名前> allow list,search,readattr,readextattr,readsecurity,read,execute,write,append,add_file,add_subdirectory,delete,delete_child,writeattr,writeextattr,file_inherit,directory_inherit" <フォルダー>`

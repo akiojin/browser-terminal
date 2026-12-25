@@ -314,7 +314,7 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = Str
 /// What the audit log calls these two in the tray (BT-006 FR-9).
 const QUIT: &str = "Quit in the tray";
 const STOP: &str = "Stop server in the tray";
-/// Said by the version before this one, which knows what it was.
+/// Written by the next version: only the one before it knows what asked.
 const MEANWHILE: &str = "Quit, or a signal, during the update";
 
 /// Whether the process was asked to end, by whatever [`interrupt_listener`]
@@ -1439,8 +1439,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Ok(_) => {
                 resident.handed_over = Some(run_id.map_or(HandedOver::Restart, HandedOver::Update));
                 resident.quit_picked = quit;
-                let ends_too = |asked| format!("{asked} (during the handover: the next process ends too)");
-                break (Stop::HandedOver, asked_by.take().filter(|_| quit).map(ends_too));
+                let ends_too = || {
+                    let asked = asked_by.take().unwrap_or(MEANWHILE.to_string());
+                    format!("{asked} (during the handover: the next process ends too)")
+                };
+                break (Stop::HandedOver, quit.then(ends_too));
             }
             Err(why) => {
                 // Not handed over: this version stays. The port again, a
