@@ -201,6 +201,7 @@ mod tests {
                 output: Mutex::new(Output::new([7; 16], 0, SMALL, Keep::Disk)),
                 grown: Condvar::new(),
                 files: Files::new(&seat),
+                alone: Mutex::new(None),
             });
             serve(kept.clone()).unwrap();
             Self(kept, seat)

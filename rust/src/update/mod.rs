@@ -42,6 +42,7 @@ pub mod permit;
 pub mod process;
 pub mod publish;
 pub mod release;
+pub mod restart;
 pub mod resident;
 pub mod spawn;
 pub mod stage;

@@ -32,13 +32,24 @@ pub fn address(bind: &str, port: u16) -> String {
 
 /// One request. `Err`: nobody answered there (or not in time, or not HTTP).
 pub fn request(address: &str, method: &str, path: &str, token: &str, body: Option<&[u8]>, timeout: Duration) -> io::Result<Reply> {
+    request_with(address, method, path, token, None, body, timeout)
+}
+
+/// [`request`], with the operation key of a locked session (BT-010).
+pub fn request_with(address: &str, method: &str, path: &str, token: &str, key: Option<&str>, body: Option<&[u8]>, timeout: Duration) -> io::Result<Reply> {
+    let key = match key {
+        // A line of its own in the head, so nothing that could begin another.
+        Some(key) if !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()) => format!("X-BT-Operation-Key: {key}\r\n"),
+        Some(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, "not an operation key")),
+        None => String::new(),
+    };
     let target = address.to_socket_addrs()?.next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such address"))?;
     let mut stream = TcpStream::connect_timeout(&target, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let body = body.unwrap_or_default();
     let head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\n{key}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes())?;
