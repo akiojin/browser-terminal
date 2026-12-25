@@ -764,7 +764,7 @@ fn it_is_known_whether_a_holder_has_more() {
         rig.core.handle(Command::Kept { reply });
         let kept = said.try_recv().unwrap();
         assert_eq!(kept.len(), 1);
-        let ends = kept.into_iter().map(|(id, link)| (id, link.0.reaches().unwrap())).collect();
+        let ends = kept.into_iter().map(|(id, link)| (id, link.0.reaches().ok())).collect();
         let (reply, mut said) = oneshot::channel();
         rig.core.handle(Command::Behind { ends, reply });
         said.try_recv().unwrap()
@@ -776,6 +776,28 @@ fn it_is_known_whether_a_holder_has_more() {
     assert!(behind(&mut rig));
     kept_tests::comes(&mut rig, 0);
     assert!(!behind(&mut rig));
+}
+
+/// What did not come in time is on record, and only that.
+#[test]
+fn a_quit_says_what_did_not_come() {
+    for (more, answers, line) in [
+        (&b""[..], true, None),
+        (b"more", true, Some("the last 4 bytes of output did not come in time")),
+        (b"", false, Some("did not answer; its last output may be missing")),
+    ] {
+        let p = Persisted::new();
+        let (mut rig, id) = at_work(&p);
+        save(&mut rig, &p);
+        let holder = holder(&rig, 0);
+        holder.output.lock().unwrap().push(more);
+        let end = holder.output.lock().unwrap().reaches();
+        let (reply, _said) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { ends: vec![(id, answers.then_some(end))], reply });
+        let said: Vec<_> = p.audit_lines().into_iter().filter(|l| l.contains("quit: ")).collect();
+        assert_eq!(said.len(), usize::from(line.is_some()), "{said:?}");
+        assert!(line.is_none_or(|line| said[0].contains(line)), "{said:?}");
+    }
 }
 
 /// Nothing can keep its new shell: a page that waits is served, and the

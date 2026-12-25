@@ -96,8 +96,16 @@ impl Product {
     }
     /// `die_at`: where this run ends as if it had been killed.
     fn start(&mut self, die_at: &str) {
+        self.launch(die_at, "");
+        self.wait("the product did not start", START, || {
+            self.call("GET", "/sessions", "")
+                .is_some_and(|(s, _)| s == 200)
+        });
+    }
+    /// `picks`: what is picked in its menu already.
+    fn launch(&mut self, die_at: &str, picks: &str) {
         assert!(self.child.is_none());
-        fs::write(self.dir.join("picks"), "").unwrap();
+        fs::write(self.dir.join("picks"), picks).unwrap();
         let log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -127,10 +135,6 @@ impl Product {
                 }
                 child => break child.unwrap(),
             }
-        });
-        self.wait("the product did not start", START, || {
-            self.call("GET", "/sessions", "")
-                .is_some_and(|(s, _)| s == 200)
         });
     }
     fn log(&self) -> String {
@@ -717,7 +721,7 @@ fn what_no_longer_runs_does_not_go_on() {
 }
 
 /// What the holders kept while there was no server is on disk before they go,
-/// also if the quit comes at once.
+/// also if the quit is there before the server.
 #[test]
 fn a_quit_right_after_a_start_has_what_came_before_it() {
     let mut product = Product::new("");
@@ -739,8 +743,10 @@ fn a_quit_right_after_a_start_has_what_came_before_it() {
         true => thread::sleep(Duration::from_secs(20)),
         false => product.wait("the output did not end", START, || product.dir.join("done").exists()),
     }
-    product.start("");
-    product.quit();
+    product.launch("", "quit\n");
+    let (code, _) = product.ended();
+    assert_eq!(code, 0, "{}", product.log());
+    assert!(!product.log().contains("are not saved"), "{}", product.log());
     product.start("");
     product.is_back(&[tab], "last words");
     product.finish();

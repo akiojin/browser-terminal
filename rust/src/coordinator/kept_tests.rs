@@ -424,7 +424,7 @@ fn a_stop_of_the_server_saves_before_the_holders_go() {
     rig.attach_new();
     writes(&mut rig, 0, b"the last words");
     let (reply, _done) = oneshot::channel();
-    rig.core.handle(Command::Shutdown { reply });
+    rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
     let told = holder(&rig, 0).heard();
     assert_eq!(told, ["saved 14 14", "end"]);
     assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
@@ -1127,7 +1127,7 @@ fn the_end_of_the_server_says_what_became_of_the_final_save() {
         }
         let before = rig.backend.spawns.lock().unwrap()[0].ops.lock().unwrap().len();
         let (reply, _done) = oneshot::channel();
-        rig.core.handle(Command::Shutdown { reply });
+        rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
         let ending = rig.backend.ending.lock().unwrap().clone();
         assert_eq!(ending[0], format!("quit after {before}"));
         // A page that knows the tab as a kept one goes back to it all the same
@@ -1162,7 +1162,7 @@ fn a_handover_asks_for_the_end_of_nothing() {
     assert!(rig.core.guard.state() == GuardState::Saved);
     rig.backend.leave().unwrap();
     let (reply, _done) = oneshot::channel();
-    rig.core.handle(Command::Shutdown { reply });
+    rig.core.handle(Command::Shutdown { ends: Vec::new(), reply });
     // (The next version has the same shell.)
     assert!(!page.drain().contains(&Outbound::Text(RENEWED_MSG.into())));
     assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
