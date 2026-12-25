@@ -254,6 +254,9 @@ struct Page {
     /// What the terminal was sent (the replay, then the output).
     bytes: Arc<Mutex<Vec<u8>>>,
     closed: Arc<Mutex<bool>>,
+    // (Used where terminals are kept.)
+    #[allow(dead_code)]
+    out: TcpStream,
 }
 
 impl Page {
@@ -263,6 +266,17 @@ impl Page {
 
     fn closed(&self) -> bool {
         *self.closed.lock().unwrap()
+    }
+
+    /// Say something to the server, as a page does.
+    #[allow(dead_code)]
+    fn say(&self, what: &Value) {
+        let text = what.to_string();
+        assert!(text.len() < 126);
+        // (A client masks what it sends: with zeros, here.)
+        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        frame.extend_from_slice(text.as_bytes());
+        (&self.out).write_all(&frame).unwrap();
     }
 }
 
@@ -684,6 +698,7 @@ impl World {
         let status: u16 = String::from_utf8_lossy(&head).split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
         let (texts, closed): (Arc<Mutex<Vec<String>>>, Arc<Mutex<bool>>) = Default::default();
         let bytes: Arc<Mutex<Vec<u8>>> = Default::default();
+        let out = stream.try_clone().unwrap();
         if status == 101 {
             let (texts, closed, bytes) = (texts.clone(), closed.clone(), bytes.clone());
             std::thread::spawn(move || {
@@ -721,7 +736,7 @@ impl World {
                 *closed.lock().unwrap() = true;
             });
         }
-        Page { status, texts, bytes, closed }
+        Page { status, texts, bytes, closed, out }
     }
 
     /// Ask the host to apply, the way a client does: first for what there

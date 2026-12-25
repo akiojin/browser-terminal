@@ -1,5 +1,5 @@
 use super::*;
-use crate::pty::{Identity, Left, LeftNow, Retained};
+use crate::pty::{Answered, Identity, Left, LeftNow, Retained};
 use crate::split::{fault, recovery};
 use crate::supervisor::output::{Keep, Next, Output, LIMITS};
 use crate::update::process::ProcessId;
@@ -20,6 +20,7 @@ pub(super) struct Holder {
     /// Its program is not there yet.
     starting: std::sync::atomic::AtomicBool,
     away: Mutex<Option<crate::pty::Away>>,
+    answered: Mutex<Option<Answered>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -37,6 +38,7 @@ impl Holder {
             lock: Mutex::default(),
             starting: Default::default(),
             away: Mutex::default(),
+            answered: Mutex::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -122,6 +124,12 @@ impl Retained for Holder {
     }
     fn lock(&self) -> std::io::Result<Option<Option<Lock>>> {
         Ok(self.lock.lock().unwrap().clone())
+    }
+    fn answered(&self, answered: Option<Answered>) {
+        *self.answered.lock().unwrap() = answered;
+    }
+    fn was_answered(&self) -> std::io::Result<Option<Answered>> {
+        Ok(self.answered.lock().unwrap().clone())
     }
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
@@ -2011,7 +2019,8 @@ fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
     let (reply, mut answer) = oneshot::channel();
     rig.core
         .handle(Command::UpdateProceed { token: None, reply });
-    assert!(answer.try_recv().is_err());
+    // (With saving off nothing is waited for.)
+    assert!(rig.core.cfg.store.is_none() || answer.try_recv().is_err());
     p.disk.flush();
     rig.pump();
     answer
@@ -2048,6 +2057,127 @@ fn an_update_leaves_the_kept_shells_to_the_next_version() {
     rig.emit(1, PtyEvent::Exited);
     assert_eq!(rig.list().len(), 1);
     assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+}
+
+/// What a page answers: which question, and what.
+fn answers(rig: &mut Rig, id: &str, page: &Client, asked: i64, data: &[u8]) {
+    let client = page.attached.as_ref().unwrap().client;
+    let input = WsInput {
+        data: data.to_vec(),
+        auto: true,
+        asked: Some(asked),
+        ..Default::default()
+    };
+    rig.core.ws_input(id, client, input);
+}
+/// The host has let everything go for the next one.
+fn let_go(rig: &Rig) {
+    rig.backend.leave().unwrap();
+    for holder in rig.backend.holders.lock().unwrap().iter() {
+        *holder.away.lock().unwrap() = Some(crate::pty::Away {
+            since: std::time::SystemTime::now(),
+            let_go: true,
+            over: false,
+        });
+    }
+}
+
+/// BT-009 FR-53 (Issue #417): who still waits for an answer when an update
+/// comes gets it from the next version. Who had it does not get another one.
+#[test]
+fn a_question_that_is_open_as_an_update_comes_is_answered_after_it() {
+    for (killed, saving) in [(false, true), (false, false), (true, true)] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        if !saving {
+            rig.core.cfg.store = None;
+        }
+        let mut page = rig.attach_new();
+        let id = page.session();
+        rig.attach_new();
+        page.drain();
+        writes(&mut rig, 0, b"\x1b[32m$ \x1b[6n");
+        answers(&mut rig, &id, &page, 2, b"first");
+        writes(&mut rig, 0, b"x\x1b[c\x1b[6n");
+        answers(&mut rig, &id, &page, 4, b"second");
+        assert_eq!(rig.ops(0, 2).len(), 2);
+        let _answer = updating(&p, &mut rig);
+        // It is too late for this one, and nobody has read the other.
+        answers(&mut rig, &id, &page, 3, b"refused");
+        holder(&rig, 0).output.lock().unwrap().push(b"\x1b[5n");
+        let_go(&rig);
+        if killed {
+            // (Of a host that was lost it is not known what it did after that.)
+            let holder = holder(&rig, 0);
+            holder.away.lock().unwrap().as_mut().unwrap().let_go = false;
+        }
+        let mut rig = after(&p, rig, here);
+        let mut page = rig.attach_to(&id);
+        let hello = text_json(&page.drain()[0]);
+        // Without a store all of it came once more, and was counted again.
+        let end = if saving { 0 } else { 4 };
+        assert_eq!(hello["escapes"], end + 1, "{killed} {saving}");
+        for asked in -2..=1 {
+            let what = format!("{asked}");
+            answers(&mut rig, &id, &page, end + asked, what.as_bytes());
+            answers(&mut rig, &id, &page, end + asked, b"twice");
+        }
+        let open: &[&[u8]] = if killed { &[b"1"] } else { &[b"-1", b"1"] };
+        let open: Vec<_> = open.iter().map(|o| PtyOp::Write(o.to_vec())).collect();
+        assert_eq!(rig.ops(0, open.len()), open, "{killed} {saving}");
+        if !killed {
+            assert!(hello["answer_after"].as_i64().unwrap() < end - 1);
+        }
+    }
+}
+
+/// While output comes once more, a page takes what it reads for new. What it
+/// answers then waits until the server knows which of it is.
+#[test]
+fn what_is_answered_while_output_comes_again_is_sorted_out() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.core.cfg.store = None;
+    let mut page = rig.attach_new();
+    let id = page.session();
+    rig.attach_new();
+    page.drain();
+    writes(&mut rig, 0, b"\x1b[6n$ \x1b[c\x1b[5n");
+    answers(&mut rig, &id, &page, 1, b"first");
+    answers(&mut rig, &id, &page, 3, b"third");
+    let _answer = updating(&p, &mut rig);
+    holder(&rig, 0).output.lock().unwrap().push(b"new\x1b[6n");
+    let_go(&rig);
+    let all = holder(&rig, 0).output.lock().unwrap().origin().clone();
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    let seat = holder(&rig, 0);
+    let mut rig = after(&p, rig, here);
+    // As if a part of it had come so far.
+    let session = rig.core.session_mut(&id).unwrap();
+    let until = seat.was_answered().unwrap().unwrap();
+    assert_eq!((until.out, until.before, &until.since[..]), (13, -3, &[-2, 0][..]));
+    (session.escapes, session.asked_before) = (0, 0);
+    session.answered.clear();
+    session.was_answered(until, 0);
+    let mut page = rig.attach_to(&id);
+    assert!(text_json(&page.drain()[0])["answer_after"].as_i64().unwrap() < -1000);
+    let generation = seat.identity().birth;
+    let comes = |rig: &mut Rig, data: &[u8], out| {
+        let mut end = all.clone();
+        (end.raw, end.out) = (out, out);
+        rig.core.pty_output(&id, generation, data.to_vec(), Some((end, None)));
+    };
+    comes(&mut rig, b"\x1b[6n$ \x1b[c", 9);
+    answers(&mut rig, &id, &page, 1, b"first again");
+    answers(&mut rig, &id, &page, 2, b"second");
+    assert!(rig.ops(0, 0).is_empty(), "nobody knows yet");
+    // (Typed input does not wait.)
+    rig.core.input(&id, b"typed".to_vec(), true);
+    comes(&mut rig, b"\x1b[5nnew\x1b[6n", 20);
+    answers(&mut rig, &id, &page, 3, b"third again");
+    answers(&mut rig, &id, &page, 4, b"live");
+    let said = [&b"typed"[..], b"second", b"live"].map(|b| PtyOp::Write(b.to_vec()));
+    assert_eq!(rig.ops(0, 3), said);
 }
 
 /// The next version does not come: this one goes on as if nothing had been.

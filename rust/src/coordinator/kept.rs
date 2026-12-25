@@ -1,7 +1,7 @@
 //! What becomes of the tabs whose PTYs an earlier host left with their
 //! holders (BT-003 FR-86).
 use super::*;
-use crate::pty::{Away, Identity, Left, LeftNow, Retained};
+use crate::pty::{Answered, Away, Identity, Left, LeftNow, Retained};
 use crate::split::recovery::{self, Refused};
 
 /// How long a handover may take before the time without a bt is worth a word.
@@ -51,6 +51,8 @@ pub(super) struct GoOn {
     /// The store, its record and the holder do not name the same lock
     /// (BT-010 FR-18).
     lock_unsure: bool,
+    /// What the host before noted, if it handed the PTY over.
+    answered: Option<Answered>,
 }
 
 impl KeptNow {
@@ -114,6 +116,13 @@ impl KeptNow {
         Some(match now {
             Ok(mut on) => {
                 on.lock_unsure |= !sure;
+                // (One that was lost answered on after its last note.)
+                if left.away.is_some_and(|away| away.let_go) {
+                    on.answered = on.link.was_answered().unwrap_or_else(|e| {
+                        crate::log_warn!("terminal {}: what it was answered is not known: {e}", left.id);
+                        None
+                    });
+                }
                 Self::GoOn(on)
             }
             Err(why) => Self::Hold {
@@ -171,6 +180,7 @@ impl KeptNow {
             start: found.seat.history_start,
             end: Some(found.history_end),
             lock_unsure: !asked && !found.lock_agrees,
+            answered: None,
         })
     }
 
@@ -185,6 +195,7 @@ impl KeptNow {
             start: 0,
             end: None,
             lock_unsure: false,
+            answered: None,
         })
     }
 }
@@ -387,6 +398,7 @@ impl Core {
             None => (Vec::new(), 0, 0, false),
         };
         let mut held = None;
+        let mut answered = None;
         match now {
             KeptNow::Hold {
                 why,
@@ -414,6 +426,7 @@ impl Core {
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
+                        answered = on.answered.map(|answered| (answered, on.from.out));
                         session.kept = Some(KeptSeat {
                             link: split::Link(on.link),
                             started: on.from.raw == 0 && on.from.out == 0,
@@ -438,6 +451,9 @@ impl Core {
             if lock_unsure {
                 self.doubt_lock(session);
             }
+        }
+        if let Some((until, out)) = answered {
+            session.was_answered(until, out);
         }
         let cap = self.cfg.scrollback_cap;
         if let Some(cwd) = session.osc7.feed(&bytes) {

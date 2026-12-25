@@ -955,6 +955,8 @@ struct Session {
     /// When its shell was started. `None`: its program was there before this
     /// server; what it asked then may have been answered.
     shell_started: Option<Instant>,
+    /// Output that the host before had already comes once more.
+    again: Option<Again>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -1010,6 +1012,14 @@ fn escapes_in(data: &[u8]) -> u64 {
     data.iter().filter(|b| **b == 0x1b).count() as u64
 }
 
+/// Until the output is where the host before let the PTY go, the questions in
+/// it cannot be told from those that it had answered (BT-009 FR-53).
+struct Again {
+    until: crate::pty::Answered,
+    /// What the pages answer meanwhile: which question, and what.
+    said: Vec<(i64, Vec<u8>)>,
+}
+
 /// How many answered questions a tab remembers.
 const ANSWERED_KEPT: usize = 1024;
 
@@ -1028,7 +1038,50 @@ impl Session {
     fn shell_starts(&mut self) {
         self.asked_before = self.escapes as i64;
         self.answered.clear();
+        self.again = None;
         self.shell_started = Some(Instant::now());
+    }
+
+    /// For the next host, as this one leaves the tab (BT-009 FR-53): input is
+    /// refused from here on. `None`: it is not known how far the output is.
+    fn answered(&self) -> Option<crate::pty::Answered> {
+        if let Some(again) = &self.again {
+            return Some(again.until.clone());
+        }
+        let (_, end) = self.kept.as_ref()?.place.as_ref()?;
+        let here = self.escapes as i64;
+        Some(crate::pty::Answered {
+            out: end.out,
+            before: self.asked_before - here,
+            since: self.answered.iter().map(|asked| asked - here).collect(),
+        })
+    }
+
+    /// What the host before said of that. `out`: how far the output is.
+    fn was_answered(&mut self, until: crate::pty::Answered, out: u64) {
+        match out.cmp(&until.out) {
+            std::cmp::Ordering::Less => self.again = Some(Again { until, said: vec![] }),
+            std::cmp::Ordering::Equal => self.answered_until(&until, self.escapes as i64),
+            // (That was another time.)
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+    fn answered_until(&mut self, until: &crate::pty::Answered, here: i64) {
+        self.asked_before = here + until.before;
+        self.answered = until.since.iter().map(|asked| here + asked).collect();
+    }
+
+    /// The output is at `out`, and `data` is the end of it: if that is all that
+    /// the host before had, what was said meanwhile goes to whoever still waits.
+    fn came_again(&mut self, out: u64, data: &[u8]) {
+        let Some(again) = self.again.take_if(|again| out >= again.until.out) else { return };
+        let new = data.len().min((out - again.until.out) as usize);
+        self.answered_until(&again.until, self.escapes as i64 - escapes_in(&data[data.len() - new..]) as i64);
+        for (asked, answer) in again.said {
+            if self.first_to_answer(asked) {
+                self.write(answer);
+            }
+        }
     }
 
     /// A page answers what was asked by the time of the `asked`th ESC:
@@ -1603,6 +1656,7 @@ impl Core {
         self.persist_due = None;
         if self.cfg.store.is_none() {
             // Saving is off: there is nothing to save, and the ticket said so.
+            self.hand_over_answered();
             return self.final_saved(true);
         }
         if !self.restore_executed || self.saves_blocked {
@@ -1612,11 +1666,22 @@ impl Core {
         }
         self.expire_past(chrono::Utc::now());
         let snapshot = self.snapshot();
+        self.hand_over_answered();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
             target.save_and_report(snapshot, None, move |saved| {
                 let _ = events.send(Command::FinalSaved { saved });
             });
+        }
+    }
+
+    /// No input is taken any more: what the programs that go on have the
+    /// answers to is what it is now.
+    fn hand_over_answered(&self) {
+        for session in &self.sessions {
+            if let Some(kept) = &session.kept {
+                kept.link.0.answered(session.answered());
+            }
         }
     }
 
@@ -2206,6 +2271,7 @@ impl Core {
             escapes: 0,
             answered: BTreeSet::new(),
             asked_before: 0,
+            again: None,
             shell_started: kept.is_none().then(Instant::now),
             restored_pending_seal: false,
             restored_replay: false,
@@ -2359,6 +2425,14 @@ impl Core {
         if !allowed(source) || !targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).all(allowed) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
+        }
+        if let Some(again) = self.session_mut(id).and_then(|s| s.again.as_mut()) {
+            if let Some(asked) = input.asked {
+                if again.said.len() < ANSWERED_KEPT {
+                    again.said.push((asked, input.data));
+                }
+                return;
+            }
         }
         // (While input is refused, no question is used up.)
         if self.guard.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
@@ -2549,9 +2623,10 @@ impl Core {
             starting: session.shell_started.is_some_and(|at| at.elapsed() < SHELL_STARTING),
             // (With frames left out, a page would give what was asked in front
             // of them, and answered, the name of something else.)
-            answer_after: session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).map_or(session.asked_before, |after| {
+            // (While output comes again, the server sorts out what is said.)
+            answer_after: if session.again.is_some() { i64::from(i32::MIN) } else { session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).map_or(session.asked_before, |after| {
                 session.asked_before.max(session.escapes as i64 - escapes_in(after) as i64)
-            }),
+            }) },
             cast: true,
             assignment: &session.binding.assignment,
             run: run_mark(session.generation),
@@ -2633,11 +2708,16 @@ impl Core {
         // pages and the plain text get the short reference, not the data.
         // (A holder has done so already.)
         let mut lost = 0;
+        let at = kept.as_ref().map(|(end, _)| end.out);
         let data = match kept {
             None => session.images.lift(&data),
             Some((end, loss)) => {
                 let from = (session.scrollback.base() + session.scrollback.len()) as u64;
                 if let Some(kept) = &mut session.kept {
+                    // (Its holder may have taken its time over the start.)
+                    if kept.place.as_ref().is_some_and(|(_, before)| before.out == 0) && session.shell_started.is_some() {
+                        session.shell_started = Some(Instant::now());
+                    }
                     kept.place = Some((kept.starts_at(from), end));
                 }
                 lost = loss.map_or(0, |loss| loss.resume - loss.from);
@@ -2676,7 +2756,11 @@ impl Core {
         session.touch();
         session.commands.feed(&data);
         let rang = session.bells.feed(&data);
+        let again = at.filter(|_| session.again.is_some()).map(|out| (out, data.clone()));
         session.broadcast(&Outbound::Binary(data));
+        if let Some((out, data)) = again {
+            session.came_again(out, &data);
+        }
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)
         let mut news = false;

@@ -4,13 +4,19 @@
 //! seats can be. Nothing that still runs is touched. A seat of which nothing
 //! runs any more is cleared away here.
 use super::*;
-use crate::{pty::Away, session_lock::Lock};
+use crate::{
+    pty::{Answered, Away},
+    session_lock::Lock,
+};
 
 /// In the seat's folder: which process the PTY was started with; null from
 /// just before that. Without it there never was a program.
 pub(super) const SHELL: &str = "shell";
 /// The lock of its tab, as the host changed it last.
 pub(super) const LOCK: &str = "lock";
+/// What its program has the answers to, as the host noted it that let it go for
+/// the next one (BT-009 FR-53).
+pub(super) const ANSWERED: &str = "answered";
 /// A holder that is not told what to start ends by itself before this.
 const UNDER_WAY: Duration = Duration::from_secs(90);
 
@@ -86,6 +92,14 @@ impl Controller<'_> {
             Ok(lock) => Ok(Some(lock)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+    /// See [`ANSWERED`].
+    pub fn was_answered(&self, seat: &str, birth: Uuid) -> io::Result<Option<Answered>> {
+        let _owner = self.active()?;
+        match load(&self.of(seat, birth)?.join(ANSWERED)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            answered => answered,
         }
     }
     fn of(&self, seat: &str, birth: Uuid) -> io::Result<PathBuf> {
