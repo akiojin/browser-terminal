@@ -2882,8 +2882,8 @@ mod tests {
         assert_eq!(
             body,
             format!(
-                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}}"#,
-                info["created_at"], info["cwd"]
+                r#"{{"id":"{id}","name":"agent","user_name":null,"subtitle":null,"created_at":{},"alive":true,"cwd":{},"unseen":false,"bell":false,"profile":null,"title":"","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false,"run":{}}}"#,
+                info["created_at"], info["cwd"], info["run"]
             )
         );
         assert_eq!(server.get("/api/sessions").await.1, format!("[{body}]"));
