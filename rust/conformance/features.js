@@ -830,9 +830,12 @@ const PROCESS_CHECKS = [
         // server is stopping" is a burst: eight, 2 ms apart, of which the
         // server must have been there for two at least.
         const rounds = [[0, 1, 0], [40, 1, 0], [600, 1, 0], [0, 8, 2], [600, 8, 2]];
-        const PLANNED_ROUNDS = rounds.length;
         let inside = 0;
         const late = [];
+        // The rounds that did not test what they are for: run again, a few
+        // times at the most.
+        let again = 0;
+        const AGAIN = 4;
         for (const [n, [delay, presses, gapMs]] of rounds.entries()) {
           const round = `round ${n + 1} (+${delay} ms${presses > 1 ? `, a burst of ${presses}` : ''})`;
           // The helper waits, ready, before the server exists: the Ctrl+C
@@ -885,9 +888,16 @@ const PROCESS_CHECKS = [
           assert(sent.raised[0].alive, `${round}: the server was gone before the Ctrl+C`);
           assert(info, `${round}: the server did not end on Ctrl+C:\n${server.output()}`);
           assertEq(info.code, 0, `${round}: exit code`);
-          // Two in a row means two the server was there for.
+          // Two in a row means two the server was there for. On a busy
+          // machine the second one can come late (seen on CI: 49 ms after the
+          // first, not 2): what follows holds for the one Ctrl+C all the
+          // same, and the burst is run again.
           const heard = sent.raised.filter((r) => r.alive).length;
-          if (presses > 1) assert(heard >= 2, `${round}: the server had already ended before the second Ctrl+C (${sent.raised[1].at - sent.raised[0].at} ms after the first): the round did not test a repeated Ctrl+C`);
+          if (presses > 1 && heard < 2) {
+            assert(again < AGAIN, `${round}: the server had already ended before the second Ctrl+C (${sent.raised[1].at - sent.raised[0].at} ms after the first): the round did not test a repeated Ctrl+C, and ${AGAIN} more rounds were run already`);
+            again += 1;
+            rounds.push([delay, presses, gapMs]);
+          }
           // Where in the restore the Ctrl+C fell.
           const raisedAt = sent.raised[0].at;
           const before = probes.filter((p) => p.at <= raisedAt);
@@ -922,7 +932,10 @@ const PROCESS_CHECKS = [
           // 4 ms and 14 ms before the event). The requirement below is
           // about the server, not about that race: so the race is run
           // again, a few times at the most, until one round is inside.
-          if (inside === 0 && n === rounds.length - 1 && rounds.length < PLANNED_ROUNDS + 4) rounds.push([0, 1, 0]);
+          if (inside === 0 && n === rounds.length - 1 && again < AGAIN) {
+            again += 1;
+            rounds.push([0, 1, 0]);
+          }
         }
         assert(inside >= 1, `no Ctrl+C fell inside the restore — answers before it: ${late.join('; ')}`);
         // A start that is left alone: all six, each with a shell.
