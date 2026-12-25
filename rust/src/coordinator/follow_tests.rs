@@ -1259,6 +1259,20 @@ fn a_page_that_waits_hears_what_becomes_of_the_tab() {
     let sent = page.client.as_mut().unwrap().drain();
     assert_eq!(sent, [Outbound::Text(RENEWED_MSG.into()), Outbound::Close]);
 
+    // Its new shell turned out to be one that no holder keeps.
+    let (_p, mut rig, id, mut page) = waits();
+    rig.core.pty_not_kept(&id);
+    let sent = page.client.as_mut().unwrap().drain();
+    assert!(matches!(&sent[..], [Outbound::Text(t), Outbound::Binary(_), ..] if t.contains("\"session\"")), "{sent:?}");
+    assert!(rig.core.sessions[0].terminal.is_none() == rig.core.sessions[0].kept.is_none());
+
+    // None came.
+    let (_p, mut rig, id, mut page) = waits();
+    rig.core.pty_not_started(&id, "no such program");
+    let sent = page.client.as_mut().unwrap().drain();
+    assert!(matches!(&sent[..], [Outbound::Text(t), Outbound::Binary(b), ..] if t.contains("\"alive\":false") && String::from_utf8_lossy(b).contains("no such program")), "{sent:?}");
+    assert!(rig.core.sessions[0].terminal.is_none());
+
     let (_p, mut rig, id, mut page) = waits();
     rig.core.session_mut(&id).unwrap().follow_program();
     page.is_asked(&mut rig, &id);

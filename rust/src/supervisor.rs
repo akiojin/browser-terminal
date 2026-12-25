@@ -42,10 +42,29 @@ pub fn check(dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// Whether this process has its tabs' terminals kept by a process of their
-/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
-/// other has that choice before its conditions are met (BT-001 FR-16).
+/// The acceptance on real machines (BT-008 FR-18 to FR-21), for each system on
+/// its own. `false`: not passed, and nothing is kept there. It becomes `true`
+/// only together with the record of the tests, and not before what Issue #407
+/// lists is done.
+const ACCEPTED: bool = if cfg!(windows) {
+    false
+} else if cfg!(target_os = "macos") {
+    false
+} else {
+    false
+};
+// Nowhere else is there anything that could keep them.
+const _: () = assert!(!ACCEPTED || cfg!(any(windows, target_os = "macos")));
+
+/// Whether this version has to do with terminals that a process of their own
+/// keeps (BT-001 FR-14): it goes on with those that are left. Whether new ones
+/// are kept is for [`enable::Rollout`] to say.
 pub fn keeps() -> bool {
+    ACCEPTED || asked_for()
+}
+
+/// Only a build for the tests can be told to, before the acceptance.
+fn asked_for() -> bool {
     let lab = cfg!(all(
         feature = "supervisor-lab",
         debug_assertions,
@@ -67,11 +86,7 @@ pub fn left_behind(area: &Path) -> Result<(), String> {
 /// Ready and Commit must both reject unknown state in the real store. Who
 /// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {
-    #[cfg(all(
-        feature = "supervisor-lab",
-        debug_assertions,
-        any(windows, target_os = "macos")
-    ))]
+    #[cfg(any(windows, target_os = "macos"))]
     if keeps() {
         return holder::query::check_left(area);
     }
@@ -243,6 +258,8 @@ pub mod terminal;
 
 // No ordinary startup or restore path calls the holder controller.
 #[cfg(any(windows, target_os = "macos"))]
+pub mod enable;
+#[cfg(any(windows, target_os = "macos"))]
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
@@ -274,3 +291,13 @@ pub mod save_probe;
 ))]
 #[path = "../spikes/291/spool.rs"]
 mod spool;
+
+#[cfg(all(test, not(feature = "supervisor-lab")))]
+mod tests {
+    /// BT-001 FR-16, BT-008 FR-18 to FR-21: a product of any kind keeps nothing
+    /// before its system has passed the acceptance.
+    #[test]
+    fn nothing_is_kept_before_the_acceptance() {
+        assert!(!super::keeps());
+    }
+}

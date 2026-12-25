@@ -4,7 +4,7 @@
 //! seats can be. Nothing that still runs is touched. A seat of which nothing
 //! runs any more is cleared away here.
 use super::*;
-use crate::session_lock::Lock;
+use crate::{pty::Away, session_lock::Lock};
 
 /// In the seat's folder: which process the PTY was started with; null from
 /// just before that. Without it there never was a program.
@@ -18,7 +18,7 @@ pub(super) const SILENT: &str = "the process that keeps its terminal does not an
 
 pub enum Now {
     /// The holder answers, and takes this host as its writer.
-    Here(Status),
+    Here(Status, Option<Away>),
     /// Neither the holder nor anything it had started runs any more.
     Gone,
     /// Why nothing may be started in its place.
@@ -106,7 +106,7 @@ impl Controller<'_> {
         }
         match self.look(seat).now {
             Now::Gone => Ok(()),
-            Now::Here(_) => Err(io::Error::other("its holder answers")),
+            Now::Here(..) => Err(io::Error::other("its holder answers")),
             Now::Unsure(why) => Err(io::Error::other(why)),
         }
     }
@@ -123,7 +123,7 @@ impl Controller<'_> {
         }
     }
 
-    fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
+    pub(super) fn judge(&self, seat: &str, birth: &mut Option<Uuid>) -> io::Result<Now> {
         let dir = seat_dir(self.area, seat)?;
         placement::forget_visitors(&dir);
         let half = placement::cut_off(&dir)?;
@@ -175,8 +175,22 @@ impl Controller<'_> {
             return gone(nobody, nobody);
         };
         if holder.is_running() {
-            match self.request(&dir, &intent, Action::Inspect) {
-                Ok(status) => return Ok(Now::Here(status)),
+            // (The request makes this host the last one.)
+            let last = load::<Option<Generation>>(&dir.join("generation"));
+            let last = last.ok().flatten().map(|generation| generation.host);
+            match self.exchange(&dir, &intent, Action::Inspect, |_, _| Ok(())) {
+                Ok(Reply {
+                    status, away_ms, ..
+                }) => {
+                    let away = away_ms.filter(|_| last != Some(ProcessId::current()));
+                    let since = |ms| SystemTime::now().checked_sub(Duration::from_millis(ms));
+                    let away = away.and_then(since).map(|since| Away {
+                        since,
+                        let_go: last.is_none(),
+                        over: status.exited,
+                    });
+                    return Ok(Now::Here(status, away));
+                }
                 // (It may have gone just now.)
                 Err(_) if holder.is_running() => return Err(io::Error::other(SILENT)),
                 Err(_) => {}
@@ -200,12 +214,17 @@ impl Controller<'_> {
     }
 }
 
-/// For a person: what the system calls an error says little.
+/// For a person: what the system calls an answer that did not come says little.
+pub(in crate::supervisor) fn silent(e: &io::Error) -> String {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => SILENT.into(),
+        _ => e.to_string(),
+    }
+}
+
+/// The same for what is found of an earlier host.
 pub(super) fn said(e: &io::Error) -> String {
-    if matches!(
-        e.kind(),
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-    ) {
+    if silent(e) == SILENT {
         return SILENT.into();
     }
     let kind = matches!(
@@ -218,75 +237,13 @@ pub(super) fn said(e: &io::Error) -> String {
     }
 }
 
-/// Whether anything of the terminal session that `leader` began still runs.
-/// The number is not given out again before that.
+/// Whether anything of its terminal's session still runs.
 #[cfg(unix)]
 fn has_session(leader: ProcessId) -> io::Result<bool> {
-    if created_at(leader.pid).is_some() {
-        return Ok(false);
-    }
-    let session = leader.pid as libc::pid_t;
-    // SAFETY: asks for a number only.
-    let of = |pid: libc::pid_t| unsafe { libc::getsid(pid) };
-    // (One that has ended and that nobody has asked about yet does nothing
-    // any more.)
-    Ok(processes()?
-        .into_iter()
-        .any(|pid| pid > 0 && of(pid) == session && !ended(pid)))
+    crate::pty::family::session_runs(leader.pid as libc::pid_t)
 }
 /// The holder had them in a job that ends with it.
 #[cfg(windows)]
 fn has_session(_: ProcessId) -> io::Result<bool> {
     Ok(false)
-}
-
-#[cfg(target_os = "macos")]
-fn ended(pid: libc::pid_t) -> bool {
-    // SAFETY: plain data, filled in by the call for its size.
-    unsafe {
-        let mut info: libc::proc_bsdshortinfo = std::mem::zeroed();
-        let size = std::mem::size_of_val(&info) as libc::c_int;
-        let got = libc::proc_pidinfo(
-            pid,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdshortinfo).cast(),
-            size,
-        );
-        got == size && info.pbsi_status == libc::SZOMB
-    }
-}
-#[cfg(all(unix, not(target_os = "macos")))]
-fn ended(pid: libc::pid_t) -> bool {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-    // (The name before it can hold anything.)
-    stat.rsplit(')')
-        .next()
-        .is_some_and(|rest| rest.trim_start().starts_with('Z'))
-}
-
-#[cfg(target_os = "macos")]
-fn processes() -> io::Result<Vec<libc::pid_t>> {
-    // SAFETY: without a buffer the call only counts.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    if count <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // (Some may have been added since.)
-    let mut pids = vec![0 as libc::pid_t; count as usize + 256];
-    let size = std::mem::size_of_val(&pids[..]) as libc::c_int;
-    // SAFETY: a buffer of the size given.
-    let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    if count <= 0 {
-        return Err(io::Error::last_os_error());
-    }
-    pids.truncate(count as usize);
-    Ok(pids)
-}
-#[cfg(all(unix, not(target_os = "macos")))]
-fn processes() -> io::Result<Vec<libc::pid_t>> {
-    let all = fs::read_dir("/proc")?.flatten();
-    Ok(all
-        .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
-        .collect())
 }

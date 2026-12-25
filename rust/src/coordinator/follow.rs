@@ -883,6 +883,14 @@ impl Core {
         }
     }
 
+    /// None came: there is no terminal to follow.
+    pub(super) fn no_program(&mut self, id: &str) {
+        if let Some(index) = self.sessions.iter().position(|s| s.id == id) {
+            self.terminal_ends(index);
+            self.sessions[index].terminal = None;
+        }
+    }
+
     fn ask_state(&mut self, id: &str, clients: Vec<u64>) {
         let events = self.events.clone();
         let Some(terminal) = self.session_mut(id).and_then(|s| s.terminal.as_mut()) else {

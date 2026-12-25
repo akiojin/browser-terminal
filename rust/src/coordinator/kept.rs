@@ -1,9 +1,31 @@
 //! What becomes of the tabs whose PTYs an earlier host left with their
 //! holders (BT-003 FR-86).
 use super::*;
-use crate::pty::{Identity, Left, LeftNow, Retained};
+use crate::pty::{Away, Identity, Left, LeftNow, Retained};
 use crate::split::recovery::{self, Refused};
 use crate::supervisor::terminal::{file::Terminal as Recorded, Reason};
+
+/// How long a handover may take before the time without a bt is worth a word.
+const HANDED_OVER: Duration = Duration::from_secs(60);
+/// A page that comes later than this is not told of it any more.
+const NEWS: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The time before this host, for the pages. (Milliseconds since 1970, and the
+/// names of the tabs.)
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(super) struct Absence {
+    pub from: i64,
+    pub to: i64,
+    pub kept: Vec<String>,
+    pub ended: Vec<String>,
+}
+
+impl Absence {
+    pub(super) fn is_news(&self) -> bool {
+        let since = chrono::Utc::now().timestamp_millis() - self.to;
+        since < NEWS.as_millis() as i64
+    }
+}
 
 /// One of them, as far as it was looked at.
 pub(super) enum KeptNow {
@@ -218,10 +240,15 @@ impl Core {
         reading: Option<&StoreReading>,
     ) -> HashMap<String, KeptNow> {
         match self.backend.left() {
-            Ok(left) => left
-                .into_iter()
-                .filter_map(|left| Some((left.id.clone(), KeptNow::of(left, reading)?)))
-                .collect(),
+            Ok(left) => {
+                self.away = left
+                    .iter()
+                    .filter_map(|left| Some((left.id.clone(), left.away?)))
+                    .collect();
+                left.into_iter()
+                    .filter_map(|left| Some((left.id.clone(), KeptNow::of(left, reading)?)))
+                    .collect()
+            }
             Err(e) => {
                 let why = format!("the terminals that were kept cannot be told: {e}");
                 self.say(&why);
@@ -230,6 +257,73 @@ impl Core {
                     .collect()
             }
         }
+    }
+
+    /// All the tabs are there again: for how long there was no bt, and what ran
+    /// on meanwhile (BT-005 FR-19). Written down once, by the host that found
+    /// them; the pages are told when they come.
+    pub(super) fn note_absence(&mut self) {
+        let away = std::mem::take(&mut self.away);
+        let now = std::time::SystemTime::now();
+        // (An update hands them over in a moment, and says so itself.)
+        let long = |away: &Away| {
+            !away.let_go
+                || now
+                    .duration_since(away.since)
+                    .is_ok_and(|d| d >= HANDED_OVER)
+        };
+        let tabs: Vec<_> = self
+            .sessions
+            .iter()
+            .filter_map(|s| Some((s, away.iter().find(|(id, a)| *id == s.id && long(a))?.1)))
+            .collect();
+        let Some(since) = tabs.iter().map(|(_, away)| away.since).min() else {
+            return;
+        };
+        // (A tab that has a new shell now had one that ended with bt, or with
+        // its holder.)
+        let was = |s: &Session| {
+            let away = tabs.iter().find(|(of, _)| of.id == s.id);
+            let anew = s.alive && s.restored_replay;
+            away.map(|(_, away)| away.over).or(anew.then_some(true))
+        };
+        let of = |over| {
+            let tabs = self.sessions.iter();
+            tabs.filter(move |s| was(s) == Some(over))
+        };
+        let shown = |over| {
+            of(over)
+                .map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone()))
+                .collect::<Vec<_>>()
+        };
+        let logged = |over| {
+            let tabs: Vec<_> = of(over)
+                .map(|s| format!("{} ({})", s.name, s.id))
+                .collect();
+            match tabs.is_empty() {
+                true => "none".to_owned(),
+                false => tabs.join(", "),
+            }
+        };
+        let time = |at| chrono::DateTime::<chrono::Local>::from(at);
+        let time = |at| time(at).to_rfc3339_opts(chrono::SecondsFormat::Secs, false);
+        let line = format!(
+            "bt was not there from {} to {}; went on meanwhile: {}; ended meanwhile: {}",
+            time(since),
+            time(now),
+            logged(false),
+            logged(true)
+        );
+        let ms = |at| chrono::DateTime::<chrono::Utc>::from(at).timestamp_millis();
+        let absence = Absence {
+            from: ms(since),
+            to: ms(now),
+            kept: shown(false),
+            ended: shown(true),
+        };
+        crate::log_info!("{line}");
+        self.audit("server", "server", &line);
+        self.absence = Some(absence);
     }
 
     fn say(&self, line: &str) {
