@@ -948,6 +948,7 @@ mod tests {
                 output: Mutex::new(Output::new([0; 16], 0, LIMITS, Keep::Memory)),
                 grown: Condvar::new(),
                 files: files::Files::new(&dir),
+                alone: Mutex::default(),
             }),
             exit,
             exited: false,
