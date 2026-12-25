@@ -14,7 +14,7 @@ GitHub の検査と、実機の上で機械だけで進む。
 | 何を | どうやって | FR |
 |---|---|---|
 | 席ごとの保持側の起動・引き継ぎ・終了 | `holder_e2e`、`kept_e2e`、`kept_updates`（GitHub の macOS・Windows） | 18 |
-| 起動経路の対照（コンソール、Job の内側、席の内側） | 「controls」（GitHub） | 18 項目 1 |
+| 起動経路の対照（コンソール、Job の内側、席の内側） | `comparison_route_`（`update_e2e`）。GitHub では [2026-12-25 の「controls」](https://github.com/akiojin/browser-terminal/actions/runs/51614366425)（両 OS とも合格）が最後で、今は手で走らせる | 18 項目 1 |
 | **実 CLI 12 回**：Codex と Claude Code を、引き継ぎ 3 回・強制終了 3 回ずつ | 下の「実 CLI」 | 20 |
 
 ### 実 CLI
