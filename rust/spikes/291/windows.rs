@@ -12,7 +12,8 @@ pub fn serve(run: Uuid, i: usize, mut session: impl FnMut(&mut Link, u32)) -> io
 }
 use std::mem::{size_of, zeroed};
 use windows_sys::Win32::System::{
-    ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+    // (The `K32` name is the one kernel32 has: psapi.dll is not needed.)
+    ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
     Threading::{GetCurrentProcess, GetProcessHandleCount},
 };
 
@@ -22,7 +23,7 @@ pub fn resources() -> io::Result<(u64, u32)> {
         let mut counters: PROCESS_MEMORY_COUNTERS = zeroed();
         let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
         let mut handles = 0;
-        if GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) == 0
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) == 0
             || GetProcessHandleCount(GetCurrentProcess(), &mut handles) == 0
         {
             return Err(io::Error::last_os_error());

@@ -674,6 +674,114 @@ fn restart(world: &World) -> (String, i32) {
     (text.concat(), out.status.code().unwrap())
 }
 
+/// A page that shows the terminal's state says the same back.
+#[cfg(unix)]
+fn shows(page: &Page) {
+    let state = || {
+        let texts = page.texts.lock().unwrap();
+        texts.iter().rev().find(|t| t.contains(r#""type":"terminal_state""#)).cloned()
+    };
+    wait_for("the state of the terminal", Duration::from_secs(20), || state().is_some());
+    page.say(&serde_json::from_str(&state().unwrap()).unwrap());
+}
+
+/// Answers every question to the terminal that `page` has been sent, as if it
+/// was a real one that shows nothing after it (BT-009 FR-53): the first ESC of
+/// `CSI 6n` and `CSI 5n` that it has seen is named by the server's count.
+#[cfg(unix)]
+fn answer_all(page: &Page, word: &str) {
+    let bytes = page.bytes.lock().unwrap().clone();
+    let hello: Value = serde_json::from_str(&page.texts.lock().unwrap()[0]).unwrap();
+    let sent = hello["replay_bytes"].as_u64().unwrap() as usize;
+    let escapes = |bytes: &[u8]| bytes.iter().filter(|b| **b == 0x1b).count() as i64;
+    let begins = hello["escapes"].as_i64().unwrap() - escapes(&bytes[..sent]);
+    for at in 0..bytes.len() {
+        if bytes[at..].starts_with(b"\x1b[6n") || bytes[at..].starts_with(b"\x1b[5n") {
+            let asked = begins + escapes(&bytes[..=at]);
+            page.say(&json!({ "type": "input", "data": word, "auto": true, "asked": asked }));
+        }
+    }
+}
+
+/// BT-009 FR-53 (Issue #417): a program that waits for its terminal's answer
+/// as the server is replaced gets it from the next one, and once. What was
+/// answered before is not answered again.
+#[cfg(unix)]
+#[test]
+fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
+    // (Without saving, the holder keeps 8 MiB of what was printed for the next
+    // server. What it no longer has does not hold the answers up.)
+    for (saves, restarts, prints) in
+        [(true, false, 0), (true, true, 0), (false, false, 0), (false, true, 12_000_000)]
+    {
+        let kept = Kept(World::with_shell(Some("/bin/sh".into())));
+        let world = &kept.0;
+        if !saves {
+            let config = fs::read_to_string(&world.config).unwrap();
+            let off = config.replace("persist_sessions = true", "persist_sessions = false");
+            fs::write(&world.config, off).unwrap();
+        }
+        let host = world.start_host(&[KEEP]);
+        world.wait_serving(OLD);
+        let id = world.create_session("asks");
+        let much = format!("perl -e 'print \"\\e[1mmuch\\r\\n\" x {}'; ", prints / 10);
+        let asks = "stty raw -echo; perl -e '$|=1; for (6, 5) { print \"q$_\\e[${_}n\"; sysread(STDIN, $a, 99); print \"<$_ $a>\" } \
+             $r = \"\"; vec($r, 0, 1) = 1; $n = select($r, undef, undef, 2); print \"<then $n>\"'; stty sane";
+        assert_eq!(world.exec_line(&id, &format!("{much}{asks}")).status, 200);
+        let says = |word: &str| {
+            wait_for(word, Duration::from_secs(20), || world.transcript(&id).contains(word));
+        };
+        let page = world.attach(&id);
+        wait_for("the first question", Duration::from_secs(20), || {
+            page.bytes.lock().unwrap().ends_with(b"\x1b[6n")
+        });
+        answer_all(&page, "old");
+        says("<6 old>");
+        wait_for("the second question", Duration::from_secs(20), || {
+            page.bytes.lock().unwrap().ends_with(b"\x1b[5n")
+        });
+        if restarts {
+            let (said, code) = restart(world);
+            assert_eq!(code, 0, "{said}\n{}", host.output());
+        } else {
+            world.releases.publish("0.5.1", Wrong::Nothing);
+            let (code, answer) = world.apply();
+            assert_eq!(code, 202, "{answer}");
+            world.wait_serving("0.5.1");
+        }
+        // Two pages, and both answer all that they see.
+        wait_for("the page to be closed", Duration::from_secs(20), || page.closed());
+        wait_for("the output to be there", Duration::from_secs(20), || {
+            world.transcript(&id).contains("q5")
+        });
+        if !saves {
+            // Nobody knows what the terminal was like: it is reset (FR-52).
+            let page = world.attach(&id);
+            wait_for("the history", Duration::from_secs(20), || !page.texts.lock().unwrap().is_empty());
+            page.say(&json!({ "type": "terminal_reset" }));
+            shows(&page);
+            wait_for("input to be taken", Duration::from_secs(20), || {
+                page.texts.lock().unwrap().iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
+            });
+        }
+        let pages = [world.attach(&id), world.attach(&id)];
+        for page in &pages {
+            wait_for("the history", Duration::from_secs(20), || {
+                page.bytes.lock().unwrap().ends_with(b"\x1b[5n")
+            });
+        }
+        pages.iter().for_each(shows);
+        pages.iter().for_each(|page| answer_all(page, "new"));
+        says("<5 new>");
+        wait_for("its end", Duration::from_secs(20), || {
+            world.transcript(&id).split("<5 new>").nth(1).unwrap().contains(">")
+        });
+        let text = world.transcript(&id);
+        assert!(text.contains("<5 new><then 0>"), "{saves} {restarts} {prints}: {text}\n{}", host.output());
+        kept.close();
+    }
+}
+
 /// An explicit restart is no update: another process of the same version, the
 /// same programs, and nothing selected.
 #[test]

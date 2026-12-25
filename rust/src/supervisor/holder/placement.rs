@@ -195,9 +195,17 @@ thread_local! {
     static FAIL_REMOVE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
+/// How long whoever has a file open is waited for.
+const RELEASED: Duration = Duration::from_secs(2);
+
 // Windows can still deny delete sharing just after process exit. Retry
 // only the blocked operation, never replay Stop or the whole release.
 fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -> io::Result<()> {
+    remove_until(path, remove, Instant::now() + RELEASED)
+}
+/// Tried once at least.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn remove_until<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>, until: Instant) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_REMOVE.with(|p| p.borrow().as_deref() == Some(path)) {
         return Err(io::Error::other("injected removal failure"));
@@ -206,12 +214,11 @@ fn remove_released<'a>(path: &'a Path, remove: fn(&'a Path) -> io::Result<()>) -
     #[cfg(windows)]
     let result = {
         use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
-        let deadline = Instant::now() + Duration::from_secs(2);
         let mut result = result;
         while result
             .as_ref()
             .is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32))
-            && Instant::now() < deadline
+            && Instant::now() < until
         {
             thread::sleep(Duration::from_millis(25));
             result = remove(path);
@@ -376,9 +383,37 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What was recorded of a start of which nothing is left: the states of its
+/// terminal, which hold what its screen showed, and its recovery record. The
+/// newest were written a moment ago, and on Windows another program (a virus
+/// scanner) may have one open just then: nobody comes back for it before the
+/// next host. An error: the record is still there, as far as can be told.
+pub(in super::super) fn forget_records(records: &Path, birth: Uuid) -> io::Result<()> {
+    let until = Instant::now() + RELEASED;
+    let stays = |e| crate::log_warn!("what was recorded of a terminal stays for now: {e}");
+    let (prefix, record) = (format!("{birth}."), format!("{birth}.json"));
+    let names = fs::read_dir(records).into_iter().flatten().flatten().map(|entry| entry.file_name());
+    // (All of them first: the directory changes below.)
+    let names: Vec<_> = names.filter(|name| name.to_str().is_some_and(|n| n.starts_with(&prefix) && n != record)).collect();
+    for name in names {
+        let _ = missing_is_fine(remove_until(&records.join(name), fs::remove_file, until)).map_err(stays);
+    }
+    let done = missing_is_fine(remove_until(&records.join(record), fs::remove_file, until));
+    forget_visitors(records);
+    // (Not where there is anything of another start.)
+    if fs::read_dir(records).is_ok_and(|mut left| left.next().is_none()) {
+        let removed = missing_is_fine(remove_until(records, fs::remove_dir, until));
+        let _ = removed.or_else(|e| if e.kind() == io::ErrorKind::DirectoryNotEmpty { Ok(()) } else { Err(e) }).map_err(stays);
+    }
+    done
+}
+fn missing_is_fine(removed: io::Result<()>) -> io::Result<()> {
+    removed.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 11] = [
+const FILES: [&str; 12] = [
     "secret",
     "generation",
     "startup",
@@ -386,6 +421,7 @@ const FILES: [&str; 11] = [
     LOGIN_END,
     left::SHELL,
     left::LOCK,
+    left::ANSWERED,
     left::RUNNING,
     "finished",
     "result",
@@ -484,6 +520,58 @@ mod tests {
         remove_released(&path, fs::remove_file).unwrap();
         closer.join().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_was_recorded_of_a_start_goes_and_that_of_another_stays() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let records = root.join("records");
+        let (over, other) = (Uuid::new_v4(), Uuid::new_v4());
+        forget_records(&records, over).unwrap(); // (there never was one)
+        fs::create_dir_all(&records).unwrap();
+        for name in ["json", "tmp", "7-9.state", "7-9.state.tmp"] {
+            fs::write(records.join(format!("{over}.{name}")), b"").unwrap();
+        }
+        let its = records.join(format!("{other}.json"));
+        fs::write(&its, b"").unwrap();
+        // Another program has the state open, and lets nobody remove it.
+        #[cfg(windows)]
+        let closer = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            let path = records.join(format!("{over}.7-9.state"));
+            let held = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(held);
+            })
+        };
+        forget_records(&records, over).unwrap();
+        #[cfg(windows)]
+        closer.join().unwrap();
+        let left: Vec<_> = fs::read_dir(&records).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left, [its]);
+        forget_records(&records, other).unwrap();
+        assert!(!records.exists());
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_record_that_stays_is_an_error() {
+        let records = env::temp_dir().join(Uuid::new_v4().to_string());
+        let birth = Uuid::new_v4();
+        let of = |name| records.join(format!("{birth}.{name}"));
+        for (stays, goes) in [("json", "7-9.state"), ("7-9.state", "json")] {
+            fs::create_dir_all(&records).unwrap();
+            fs::write(of(stays), b"").unwrap();
+            fs::write(of(goes), b"").unwrap();
+            FAIL_REMOVE.set(Some(of(stays)));
+            assert_eq!(forget_records(&records, birth).is_err(), stays == "json");
+            FAIL_REMOVE.set(None);
+            assert_eq!((of(stays).exists(), of(goes).exists()), (true, false));
+            forget_records(&records, birth).unwrap();
+            assert!(!records.exists());
+        }
     }
 
     #[cfg(unix)]
@@ -608,6 +696,7 @@ mod tests {
             LOGIN_END,
             left::SHELL,
             left::LOCK,
+            left::ANSWERED,
             left::RUNNING,
             "finished",
             "result",
@@ -676,7 +765,7 @@ mod tests {
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::RUNNING] {
+            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::ANSWERED, left::RUNNING] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {

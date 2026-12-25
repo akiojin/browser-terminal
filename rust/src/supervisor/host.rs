@@ -10,12 +10,12 @@ pub use aside::{listed, Aside};
 pub use quit::look_back;
 pub(super) use quit::{said, NOT_SEEN};
 
-use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
+use super::holder::{forget_records, forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
 use super::shutdown::{self, Save, RECLAIM_WAIT};
 use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
 use crate::pty::{
-    native_backend, CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty,
+    native_backend, Answered, CwdReader, EndHandle, EventSink, Identity, KillHandle, Left, LeftNow, Pty,
     PtyBackend, PtyEvent, Retained, SpawnSpec, NOT_INHERITED,
 };
 use crate::session_lock::Lock;
@@ -117,6 +117,8 @@ struct Seat {
     bare: AtomicBool,
     state: Mutex<State>,
     changed: Condvar,
+    /// For the next host, if there is anything to say.
+    answered: Mutex<Option<Option<Answered>>>,
 }
 
 #[derive(Default)]
@@ -274,6 +276,7 @@ impl PtyBackend for Backend {
             bare: AtomicBool::new(false),
             state: Mutex::default(),
             changed: Condvar::new(),
+            answered: Mutex::default(),
         });
         let sink = Arc::new(sink);
         host.seats
@@ -360,6 +363,7 @@ impl PtyBackend for Backend {
                             lost: false,
                         }),
                         changed: Condvar::new(),
+                        answered: Mutex::default(),
                     });
                     seat.control(rx)?;
                     let mut seats = host.seats.lock().unwrap();
@@ -437,7 +441,8 @@ impl PtyBackend for Backend {
             seat.gone_within(until.saturating_duration_since(Instant::now()));
         }
         let seats = host.seats.lock().unwrap();
-        let seats: Vec<_> = seats.values().map(|s| (s.id.clone(), s.birth)).collect();
+        let answered = |s: &Seat| s.answered.lock().unwrap().clone();
+        let seats: Vec<_> = seats.values().map(|s| (s.id.clone(), s.birth, answered(s))).collect();
         host.controller()?.leave(&seats)
     }
 
@@ -698,12 +703,12 @@ impl Seat {
             }
         }
         let records = &self.host.records;
-        let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
-        super::terminal::file::forget(records, self.birth.into_bytes(), None);
-        // (Both only if they are empty. The directory of the records is made
-        // again for the next one.)
-        forget_visitors(records);
-        let _ = std::fs::remove_dir(records);
+        if let Err(e) = forget_records(records, self.birth) {
+            let id = &self.id;
+            crate::log_warn!("terminal {id}: its recovery record stays for now: {e}");
+        }
+        // (Both directories go only if they are empty. That of the records is
+        // made again for the next one.)
         controller.tidy();
         self.host.seats.lock().unwrap().remove(&self.id);
         self.state.lock().unwrap().gone = true;
@@ -807,6 +812,12 @@ impl Retained for Seat {
     }
     fn lock(&self) -> io::Result<Option<Option<Lock>>> {
         self.host.controller()?.kept_lock(&self.id, self.birth)
+    }
+    fn answered(&self, answered: Option<Answered>) {
+        *self.answered.lock().unwrap() = Some(answered);
+    }
+    fn was_answered(&self) -> io::Result<Option<Answered>> {
+        self.host.controller()?.was_answered(&self.id, self.birth)
     }
     fn origin(&self) -> io::Result<Point> {
         if let Some(origin) = self.origin.get() {

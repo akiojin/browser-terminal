@@ -1,5 +1,6 @@
 # The libraries the Windows product may import: what Windows itself
-# provides (BT-001 NFR-1). The release workflow fails on any other.
+# provides (BT-001 NFR-1). The release workflow and CI fail on any other
+# (windows-imports.ps1).
 # A new entry is a decision: add it here with the change that needs it.
 advapi32.dll
 api-ms-win-core-synch-l1-2-0.dll
@@ -17,3 +18,4 @@ shell32.dll
 user32.dll
 winhttp.dll
 ws2_32.dll
+wtsapi32.dll
