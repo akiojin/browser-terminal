@@ -57,8 +57,12 @@ const quoted = (text) => `'${text.replaceAll("'", "''")}'`;
 function processes() {
   const all = new Map();
   if (WINDOWS) {
-    const rows = JSON.parse(powershell("ConvertTo-Json -Compress @(Get-CimInstance Win32_Process | ForEach-Object { ,@([long]$_.ProcessId, [long]$_.ParentProcessId, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks.ToString() } else { '' }), $_.Name) })"));
-    for (const [pid, parent, created, name] of rows) all.set(pid, { pid, parent, created, name });
+    const list = 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId) $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().Ticks } else { 0 }) $($_.Name)" }';
+    for (const line of powershell(list).split(/\r?\n/)) {
+      const found = /^(\d+) (\d+) (\d+) (.*)$/.exec(line);
+      if (found) all.set(+found[1], { pid: +found[1], parent: +found[2], created: found[3], name: found[4] });
+    }
+    if (!all.has(process.pid)) throw new Error('the list of processes is not whole');
     return all;
   }
   for (const line of run('ps', ['-axo', 'pid=,ppid=,uid=,stat=,lstart=,comm='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n')) {
@@ -165,10 +169,10 @@ process.stdin.resume();
     if (WINDOWS) {
       powershell(`$l=(New-Object -ComObject WScript.Shell).CreateShortcut(${quoted(path.join(double, `${one.name}.lnk`))}); $l.TargetPath=${quoted(entry(one))}; $l.Arguments=${quoted(`--config "${one.config}"`)}; $l.WorkingDirectory=${quoted(one.dir)}; $l.Save()`);
     } else {
-      const set = Object.entries(settings(folder)).map(([name, value]) => `export ${name}='${value}'\n`).join('');
       // (Not in the window: Terminal would ask before it closes it, and the
-      // hang-up would end bt before the logout does.)
-      fs.writeFileSync(path.join(double, `${one.name}.command`), `#!/bin/sh\n${set}nohup '${entry(one)}' --config '${one.config}' > '${path.join(one.dir, 'said.txt')}' 2>&1 < /dev/null &\n`, { mode: 0o755 });
+      // hang-up would end bt before the logout does. Nor with nohup, which on
+      // a Mac takes a program out of its login.)
+      fs.writeFileSync(path.join(double, `${one.name}.command`), `#!/bin/sh\nexec '${node(folder)}' '${path.join(folder, 'logout.cjs')}' open '${folder}' ${one.name}\n`, { mode: 0o755 });
     }
   }
   for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm']]) {
@@ -231,7 +235,10 @@ function begin(folder, one) {
   const env = { ...process.env, ...settings(folder) };
   for (const name of ['BROWSER_TERMINAL_SESSION', 'BT_LAUNCH_INSTALL', 'BT_LAUNCH_SLOT']) delete env[name];
   if (WINDOWS) run('cmd.exe', ['/d', '/s', '/c', `"start "${one.name}" /min "${entry(one, true)}" --config "${one.config}""`], { env, windowsVerbatimArguments: true, stdio: 'ignore' });
-  else spawn(entry(one), ['--config', one.config], { env, detached: true, stdio: ['ignore', fs.openSync(path.join(one.dir, 'said.txt'), 'a'), 'inherit'] }).unref();
+  else {
+    const said = fs.openSync(path.join(one.dir, 'said.txt'), 'a');
+    spawn(entry(one), ['--config', one.config], { env, detached: true, stdio: ['ignore', said, said] }).unref();
+  }
 }
 
 /// Two tabs, one of which prints. Answers with every process of it.
@@ -260,8 +267,11 @@ async function fill(folder, one) {
 function snapshot(all, one, found) {
   const shells = found.programs.map((pid) => all.get(pid)?.parent).filter((pid) => !found.programs.includes(pid));
   const role = (pid) => (pid === found.host ? 'host' : found.holders.includes(pid) ? 'holder' : found.programs.includes(pid) ? 'program' : shells.includes(pid) ? 'shell' : 'other');
-  // (The one that started the host is the system's or a console's.)
-  return withChildren(all, [found.host, ...found.holders, ...shells, ...found.programs]).map((process) => ({ ...process, role: role(process.pid), of: one.name }));
+  // (The entry that a console waits for goes with its host. What started that
+  // is the system's or a console's.)
+  const above = all.get(all.get(found.host)?.parent);
+  const entries = above && /^btw?(\.exe)?$/i.test(above.name) && older(above, all.get(found.host)) ? [above.pid] : [];
+  return withChildren(all, [...entries, found.host, ...found.holders, ...shells, ...found.programs]).map((process) => ({ ...process, role: role(process.pid), of: one.name }));
 }
 // What has to be there until the sign-out. The rest (a console's own process,
 // a prompt's helper) may come and go; if it is there, it has to go as well.
@@ -314,20 +324,20 @@ async function start(folder, rehearse) {
   // With what has come since.
   const targets = first.filter((one) => runs(now, one));
   const known = new Set(targets.map((one) => one.pid));
-  for (const [one, its] of found) targets.push(...snapshot(now, one, its).filter((more) => !known.has(more.pid)));
+  for (const [one, its] of found) targets.push(...snapshot(now, one, one.name.endsWith('-killed') ? { ...its, host: null } : its).filter((more) => !known.has(more.pid)));
   // Until this one is gone, the logon is there. (On a Mac a program can stay
   // behind a logout, which is what this is about: there it is the Dock.)
   const witness = MAC && !rehearse ? [...now.values()].find((one) => one.name === 'Dock' && one.uid === process.getuid()) : now.get(process.pid);
   if (!witness) throw new Error('no Dock of this user');
   write(ready, { witness, rehearse, targets });
+  await until('the count', 120, () => fs.existsSync(path.join(folder, 'counting.json')));
   if (rehearse) {
     for (const one of used) fs.writeFileSync(path.join(one.data, 'login-ends'), '');
     const serving = found.filter(([one]) => !one.name.endsWith('-killed')).map(([, its]) => `quit@${its.host}\n`);
     fs.appendFileSync(picks(folder), serving.join(''));
     return console.log('rehearsed');
   }
-  await until('the count', 120, () => fs.existsSync(path.join(folder, 'counting.json')));
-  if (MAC) return console.log('\n準備ができました。開いたターミナルの窓を閉じて、ログアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
+  if (MAC) return console.log('\n準備ができました。ログアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
   console.log('\n準備ができました。サインアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
   setInterval(() => {}, 1000);
 }
@@ -346,8 +356,17 @@ async function count(folder) {
   const { all, product, made_by } = setup(folder);
   if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
   const own = all.find((one) => one.name === 'counts');
-  for (const file of ['counting.json', 'result.json']) fs.rmSync(path.join(folder, file), { force: true });
   if (await host(own)) throw new Error('its bt serves already: is another count at work?');
+  try {
+    await counted(folder, all, own, product);
+  } finally {
+    const pid = await host(own);
+    if (pid) fs.appendFileSync(picks(folder), `quit@${pid}\n`);
+    await until('the bt of this logon to end', 60, async () => !(await host(own)));
+  }
+}
+async function counted(folder, all, own, product) {
+  for (const file of ['counting.json', 'result.json']) fs.rmSync(path.join(folder, file), { force: true });
   // Does this build end on a line that is for it alone?
   begin(folder, own);
   const tried = await until('the bt of this logon', 60, () => host(own));
@@ -370,7 +389,23 @@ async function count(folder) {
   // with the only sign-out.
   if (!rehearse) for (const of of new Set(told.map((one) => one.of))) notesOf(all.find((one) => one.name === of), 'startup');
   write(path.join(folder, 'counting.json'), { pid: process.pid });
-  await until('the sign-out', 3600, () => !runs(processes(), witness));
+  // (One list that fails is no end: a system on its way out gives some.)
+  const names = [...new Set(targets.map((one) => one.of))];
+  const whole = new Map(names.map((of) => [of, Date.now()]));
+  let failed = 0;
+  await until('the sign-out', 3600, () => {
+    let now;
+    try {
+      now = processes();
+      failed = 0;
+    } catch (e) {
+      if (++failed > 60) throw e;
+      return false;
+    }
+    if (!runs(now, witness)) return true;
+    for (const of of names) if (targets.every((one) => one.of !== of || !strict(one) || runs(now, one))) whole.set(of, Date.now());
+    return false;
+  });
   const from = Date.now();
   const looks = [];
   for (const second of LOOKS) {
@@ -386,24 +421,29 @@ async function count(folder) {
   }
   const back = [];
   for (const one of all) if (one !== own && await host(one)) back.push(one.name);
-  const now = processes();
-  const goesOn = stays.every((one) => !strict(one) || runs(now, one)) && Boolean(await host(own));
-  const rows = [...new Set(targets.map((one) => one.of))].map((of) => {
+  let goesOn = null;
+  for (let i = 0; goesOn === null && i < 5; i++) {
+    try {
+      const now = processes();
+      goesOn = stays.every((one) => !strict(one) || runs(now, one)) && Boolean(await host(own));
+    } catch { await pause(2000); }
+  }
+  const rows = names.map((of) => {
     const one = all.find((one) => one.name === of);
     // (Where the host had time to end everything, the folder has gone.)
     let notes;
     try { notes = notesOf(one, 'login-end'); } catch (e) { notes = [{ unreadable: e.message }]; }
     const none = looks.find((look, i) => looks.slice(i).every((later) => !later.left.some((one) => one.of === of)));
     const heard = !of.endsWith('-killed') || (notes.length === 2 && notes.every((note) => note.ended));
-    return { of, processes: targets.filter((one) => one.of === of).length, nothing_left_after: none?.second ?? null, came_back: back.includes(of), notes, passed: Boolean(none) && !back.includes(of) && heard };
+    // Gone long before the logon was: somebody closed it, and not the sign-out.
+    const early = !rehearse && from - whole.get(of) > 20000;
+    return { of, ended_before_the_sign_out: early, processes: targets.filter((one) => one.of === of).length, nothing_left_after: none?.second ?? null, came_back: back.includes(of), notes, passed: Boolean(none) && !early && !back.includes(of) && heard };
   });
-  const passed = rows.length === (rehearse ? 3 : 9) && rows.every((row) => row.passed) && goesOn;
+  const passed = rows.length === (rehearse ? 3 : 9) && rows.every((row) => row.passed) && goesOn === true;
   const result = { rehearse, passed, the_other_logon_goes_on: goesOn, product, system: `${process.platform} ${os.release()}`, at: new Date().toISOString(), rows, looks };
   write(path.join(folder, 'result.json'), result);
-  for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  残り 0 になるまで ${row.nothing_left_after ?? '60 秒を超えた'} 秒以内${row.came_back ? '  bt が戻った' : ''}`);
+  for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  ${row.nothing_left_after === null ? '60 秒たっても残っている' : `${row.nothing_left_after} 秒までに残り 0`}${row.ended_before_the_sign_out ? '  サインアウトの前に終わっていた' : ''}${row.came_back ? '  bt が戻った' : ''}`);
   console.log(`別のログオンの席: ${goesOn ? '続いている' : '続いていない'}\n全体: ${rehearse ? '（予行）' : ''}${passed ? '合格' : '不合格'}`);
-  fs.appendFileSync(picks(folder), `quit@${await host(own)}\n`);
-  await until('the bt of this logon to end', 60, () => !stays.some((one) => runs(processes(), one)));
   process.exitCode = passed ? 0 : 1;
 }
 
@@ -417,7 +457,7 @@ async function clean(folder) {
   const left = targets.filter((one) => runs(now, one));
   // (It ends nothing: that is for a person to decide.)
   if (left.length) throw new Error(`still there: ${left.map((one) => `${one.of} ${one.role} ${one.pid}`).join(', ')}`);
-  const kept = path.join(path.dirname(folder), `${path.basename(folder)}-result.json`);
+  const kept = path.join(os.homedir(), `bt291-logout-${new Date().toISOString().replaceAll(/[:.]/g, '-')}.json`);
   const result = path.join(folder, 'result.json');
   if (fs.existsSync(result)) fs.copyFileSync(result, kept);
   for (const dir of [folder, beside(folder)]) fs.rmSync(dir, { recursive: true });
@@ -425,7 +465,9 @@ async function clean(folder) {
 }
 
 const [step, where, more] = process.argv.slice(2);
-const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean };
+const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean,
+  // (What a double click opens on a Mac.)
+  open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
   console.error('node logout.cjs prepare|arm|start|disarm|count|clean <folder>');
   process.exit(2);
