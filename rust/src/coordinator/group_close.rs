@@ -61,7 +61,7 @@ impl Core {
             Operation::Close { confirmation, .. } => self.confirmations.consume(confirmation, now),
             _ => None,
         };
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Row(MoveError::Updating));
         }
         let group = self

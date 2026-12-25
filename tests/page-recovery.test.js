@@ -315,6 +315,19 @@ async function open(options = {}) {
     eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /does not answer/.test(seen)], ["aaaa0001", true, !pane], (pane ? "pane: " : "") + "on hold after the break: what was not sent stays said");
   }
   {
+    // A quit: the tab is there again with the next server, and its shell is another.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(60000);
+    tab.run = "run-a2"; t.server.up = true;
+    await t.wait(6000);
+    eq([t.connected(), t.server.inputs], ["aaaa0001", []], "a kept tab after a quit: gone back to when the next server has started it");
+  }
+  {
     // A composition that the break came into, confirmed after the return.
     const t = await open();
     t.page.ime.on.compositionstart({}); t.page.composing = true;
