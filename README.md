@@ -3,7 +3,7 @@
 <p align="center"><strong>A local terminal for AI agents to run commands and read output in your browser.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/akiojin/browser-terminal/actions/workflows/ci.yml"><img alt="CI on develop" src="https://github.com/akiojin/browser-terminal/actions/workflows/ci.yml/badge.svg?branch=develop"></a>
+  <a href="https://github.com/akiojin/browser-terminal/actions/workflows/release.yml"><img alt="Checks and release candidate of develop" src="https://github.com/akiojin/browser-terminal/actions/workflows/release.yml/badge.svg?branch=develop&event=push"></a>
   <a href="https://github.com/akiojin/browser-terminal/releases/latest"><img alt="Latest stable release" src="https://img.shields.io/github/v/release/akiojin/browser-terminal"></a>
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-blue"></a>
   <a href="#quick-start"><img alt="Windows, macOS and Linux" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-475569"></a>
