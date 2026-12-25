@@ -1101,7 +1101,7 @@ impl Again {
     /// did not know it, is known in the holder's count.
     fn meets(&mut self, loss: &Loss, out: u64) {
         let more = self.until.out.saturating_sub(out);
-        self.until.at.get_or_insert(loss.from + more);
+        self.until.at.get_or_insert(loss.from.saturating_add(more));
     }
 }
 
@@ -1130,11 +1130,17 @@ impl Session {
     /// For the next host, as this one leaves the tab (BT-009 FR-53): input is
     /// refused from here on. `None`: it is not known how far the output is.
     fn answered(&self) -> Option<crate::pty::Answered> {
-        if let Some(again) = &self.again {
-            return Some(again.until.clone());
-        }
         let kept = self.kept.as_ref()?;
         let (_, end) = kept.place.as_ref()?;
+        if let Some(again) = &self.again {
+            let mut until = again.until.clone();
+            // (The next host may have the output from this one's record, and
+            // count as this one: other output can have been lost for it.)
+            if let (Some(at), Some(there)) = (kept.at, until.at) {
+                until.out = end.out.saturating_add(there.saturating_sub(at));
+            }
+            return Some(until);
+        }
         let here = self.escapes as i64;
         Some(crate::pty::Answered {
             raw: end.raw,
@@ -1155,8 +1161,8 @@ impl Session {
         }
     }
     fn answered_until(&mut self, until: &crate::pty::Answered, here: i64) {
-        self.asked_before = here + until.before;
-        self.answered = until.since.iter().map(|asked| here + asked).collect();
+        self.asked_before = here.saturating_add(until.before);
+        self.answered = until.since.iter().map(|asked| here.saturating_add(*asked)).collect();
     }
 
     /// More output was passed on: `data`, which ends at `raw`. If that is all

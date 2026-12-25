@@ -306,6 +306,29 @@ fn a_loss_after_a_record_says_where_the_host_before_was() {
     assert!(session.first_to_answer(last), "it came after that host");
 }
 
+/// A host that is replaced before it has come to where the one before let go
+/// says where that is as it counts itself: its record is what the next has.
+#[test]
+fn a_host_on_its_way_says_the_place_in_its_own_count() {
+    let p = Persisted::new();
+    let (mut rig, _page, id) = asking(&p, true);
+    writes(&mut rig, 0, b"\x1b[6n");
+    save(&mut rig, &p);
+    let session = rig.core.session_mut(&id).unwrap();
+    // 4 bytes were passed on to this host, and 156 lost.
+    session.kept.as_mut().unwrap().at = Some(160);
+    let until = Answered {
+        raw: 219,
+        out: 219,
+        at: Some(219),
+        before: -3,
+        since: vec![-1],
+    };
+    session.was_answered(until.clone(), 160);
+    let expected = Answered { out: 63, ..until };
+    assert_eq!(session.answered(), Some(expected));
+}
+
 /// A host that cannot go on with a tab answers nothing in it. What the one
 /// before had noted is there for the next.
 #[test]
