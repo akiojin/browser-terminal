@@ -33,6 +33,10 @@ const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at o
   cut("async function refreshSessions() {", "// Poll the session list so the tabs follow") +
   cut("function retryNow() {", 'document.getElementById("errreconnect").onclick');
 
+// The note under the tabs, and what the server has to say as a page comes to it.
+const NOTES = cut("const KEEPS_TOLD_KEY", "function closeSettings(refocus) {") +
+  cut("const tabNoteEl = document", 'document.getElementById("tabnoteclose").onclick');
+
 // A server with tabs, and a page that is open on one of them.
 async function open(options = {}) {
   const server = {
@@ -92,7 +96,7 @@ async function open(options = {}) {
         if (!tab) { this.say({ type: "error", code: "no_such_session", message: "no such session" }); this.end(); return; }
         this.tab = tab.id;
         const hello = server.hello ? server.hello(tab) : tab;
-        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, replay_bytes: 0 });
+        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, keeps: hello.keeps, absence: hello.absence, replay_bytes: 0 });
       } });
     }
     say(msg) { this.seq++; this.onmessage && this.onmessage({ data: JSON.stringify(msg) }); }
@@ -148,9 +152,18 @@ async function open(options = {}) {
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
     "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
-    "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
+    "tabNoteToo", "noteKeeps", "noteAbsence", "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatHeld, seatNotice, SEAT_KEPT, sessionHeld, heldNote };")();
   Object.assign(page, helpers);
+  if (options.note) {
+    // The real ones, over elements made up here.
+    const made = (id) => options.note[id] || (options.note[id] = { hidden: true, textContent: "",
+      classList: { own: false, toggle(_, on) { this.own = on; }, contains() { return this.own; } } });
+    const told = new Map();
+    Object.assign(page, new Function("document", "settingStored", "storeSetting", "setTimeout", "clearTimeout", "pastSupported",
+      NOTES + "\nreturn { tabNote, tabNoteToo, noteKeeps, noteAbsence };")({ hidden: false, getElementById: made },
+      (key) => told.get(key) ?? null, (key, value) => told.set(key, value), page.setTimeout, page.clearTimeout, true));
+  }
   const scope = new Proxy(page, {
     has: (_, name) => name !== Symbol.unscopables,
     get(target, name) {
@@ -448,6 +461,46 @@ async function open(options = {}) {
     t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
     eq(t.connected(), "aaaa0001", "a tab that is kept no more: a list from before that word is not believed");
+  }
+  for (const [what, news, says] of [
+    ["its absence", { absence: { from: 0, to: 600000, kept: ["one"], ended: [] } }, "bt was not running for 10 minutes"],
+    ["that sessions run on", { keeps: true }, "New sessions now keep running"],
+    ["why the tab waits", { held: "its holder does not answer" }, "On hold: its holder does not answer."],
+  ]) {
+    // What the server says as the page comes back stands beside the other.
+    for (const typed of [true, false]) {
+      const note = {};
+      const t = await open({ note });
+      t.server.refuse = true; t.server.cut(); t.server.resumable = null;
+      await t.wait(1000);
+      if (typed) t.type("rm x");
+      t.server.hello = (is) => ({ ...is, ...news });
+      t.server.refuse = false;
+      if (news.held) { // (That one is opened by "Try again" only.)
+        Object.assign(t.server.tabs[0], news, { alive: false });
+        await t.wait(20000);
+        t.api.retryNow();
+      }
+      await t.wait(3000);
+      const text = (note.tabnotetext || {}).textContent || "";
+      eq([t.connected(), !!note.tabnote && !note.tabnote.hidden, text.startsWith("What was typed while the connection was gone was not sent. "), text.includes(says), !!note.tabnote && note.tabnote.classList.own],
+        ["aaaa0001", true, typed, true, typed], "typed while away: " + typed + ", and the server tells " + what);
+      await t.wait(13000);
+      eq(!note.tabnote || note.tabnote.hidden, true, "and the note goes");
+    }
+  }
+  {
+    // A quit: the tab is there again with the next server, and its shell is another.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(60000);
+    tab.run = "run-a2"; t.server.up = true;
+    await t.wait(6000);
+    eq([t.connected(), t.server.inputs], ["aaaa0001", []], "a kept tab after a quit: gone back to when the next server has started it");
   }
   {
     // Another tab picked after typing: the note is not about that one.

@@ -6205,7 +6205,7 @@ const KEEPS_TOLD_KEY = "bt.keepsTold";
 function noteKeeps() {
   if (document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
   storeSetting(KEEPS_TOLD_KEY, "1");
-  tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
+  tabNoteToo("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
 }
 // There was no server for a while, and sessions ran on (BT-005 FR-19): said
 // once in each browser.
@@ -6213,7 +6213,7 @@ const ABSENCE_TOLD_KEY = "bt.absenceTold";
 function noteAbsence(absence) {
   if (document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
   storeSetting(ABSENCE_TOLD_KEY, String(absence.to));
-  tabNote(absenceNote(absence));
+  tabNoteToo(absenceNote(absence));
   return true;
 }
 function absenceNote({ from, to, kept, ended }) {
@@ -7940,7 +7940,7 @@ function connect() {
           noteHistoryHello(msg);
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
-          if (sessionHeld(msg)) tabNote(heldNote(msg.held));
+          if (sessionHeld(msg)) tabNoteToo(heldNote(msg.held));
           else if (msg.absence && noteAbsence(msg.absence)) { /* (one note at a time) */ }
           else if (msg.keeps === true) noteKeeps();
           // The hello says how much history follows (replay_bytes): the
@@ -8013,8 +8013,8 @@ function connect() {
         } else if (msg.type === "history_retention") {
           noteHistoryRetention(msg);
         } else if (msg.type === "renewed") {
-          // It gets another shell now, on somebody's word: that one is gone
-          // back to, when this connection has been closed for it.
+          // It gets another shell now or, after a quit, with the next
+          // server: that one is gone back to when the connection has ended.
           if (seat && seat.id === sessionId && seat.shown) { seat.any = true; seat.after = sessionListSeq; }
         } else if (msg.type === "not_saved") {
           // The new tab works, and the store does not have it yet (BT-003 FR-91).
@@ -9515,6 +9515,12 @@ function tabNote(text, own) {
   document.getElementById("tabnotepast").hidden = !pastSupported || !!own;
   tabNoteEl.hidden = !text;
   if (text) tabNoteTimer = setTimeout(() => tabNote(""), 12000);
+}
+// What the server has to say as the page comes back does not take the place of
+// what the page itself has just said about its connection (BT-009 FR-50).
+function tabNoteToo(text) {
+  const own = !tabNoteEl.hidden && tabNoteEl.classList.contains("own");
+  tabNote((own ? document.getElementById("tabnotetext").textContent + " " : "") + text, own);
 }
 document.getElementById("tabnoteclose").onclick = () => { tabNote(""); ime.focus({ preventScroll: true }); };
 document.getElementById("tabnotepast").onclick = () => { tabNote(""); pastBtn.click(); };

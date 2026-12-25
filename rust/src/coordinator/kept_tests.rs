@@ -1079,7 +1079,7 @@ fn the_end_of_the_server_says_what_became_of_the_final_save() {
         let p = Persisted::new();
         let mut rig = if store { p.started() } else { rig() };
         *rig.backend.kept_in.lock().unwrap() = kept.then(|| p.dir.clone());
-        rig.attach_new();
+        let mut page = rig.attach_new();
         p.disk.flush();
         if kept {
             writes(&mut rig, 0, b"last words");
@@ -1094,6 +1094,11 @@ fn the_end_of_the_server_says_what_became_of_the_final_save() {
         rig.core.handle(Command::Shutdown { reply });
         let ending = rig.backend.ending.lock().unwrap().clone();
         assert_eq!(ending[0], format!("quit after {before}"));
+        // A page that knows the tab as a kept one goes back to it all the same
+        // when the next server has started it again.
+        let said = page.drain();
+        assert_eq!(said.contains(&Outbound::Text(RENEWED_MSG.into())), kept, "{said:?}");
+        assert_eq!(said.last(), Some(&Outbound::Close));
         if store {
             // What went wrong is on record.
             let noted = p.audit_lines().iter().any(|l| l.contains("a note"));
@@ -1114,7 +1119,7 @@ fn a_handover_asks_for_the_end_of_nothing() {
     let p = Persisted::new();
     let mut rig = p.started();
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
-    rig.attach_new();
+    let mut page = rig.attach_new();
     let ticket = rig.core.ticket();
     let _answer = proceed(&mut rig, &ticket);
     deliver_final_save(&mut rig, &p);
@@ -1122,6 +1127,8 @@ fn a_handover_asks_for_the_end_of_nothing() {
     rig.backend.leave().unwrap();
     let (reply, _done) = oneshot::channel();
     rig.core.handle(Command::Shutdown { reply });
+    // (The next version has the same shell.)
+    assert!(!page.drain().contains(&Outbound::Text(RENEWED_MSG.into())));
     assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
 }
 

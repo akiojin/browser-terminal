@@ -88,8 +88,9 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
 /// To the pages of a tab whose hello said that its shell outlives the server:
-/// the tab gets another one now, because somebody asked for that. They go back
-/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+/// the tab gets another one, now or (after a quit) with the next server. They
+/// go back to it by themselves, though it is not the one they know (BT-009
+/// FR-50).
 pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
@@ -3273,6 +3274,9 @@ impl Core {
             } else {
                 // Attached clients see why the session ended, then the close.
                 session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
+                if quitting && session.kept_said {
+                    session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+                }
                 if self.backend.starts() {
                     self.audit(&session.name, "server", "session closed: server stopped");
                 }
