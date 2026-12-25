@@ -2,6 +2,7 @@
 //! generation must not. No operation of a controller overlaps a transfer;
 //! they do not wait for each other, and least of all for a slow seat.
 use super::*;
+use crate::pty::Answered;
 use query::Target;
 use std::sync::RwLockReadGuard;
 
@@ -70,9 +71,10 @@ impl<'a> Controller<'a> {
 
     /// Another host is to follow. From here on this one does nothing to any
     /// seat, whatever the answer, until it has taken them back
-    /// ([`retake`]). `seats`: all that it has. An error: a holder that runs did
+    /// ([`retake`]). `seats`: all that it has, with what the next one is to
+    /// know of each. An error: a holder that runs did
     /// not confirm that nothing of this host reaches it any more.
-    pub fn leave(&self, seats: &[(String, Uuid)]) -> io::Result<()> {
+    pub fn leave(&self, seats: &[(String, Uuid, Option<Option<Answered>>)]) -> io::Result<()> {
         let mut gate = self.writer.ownership.write().unwrap();
         require(gate.is(self.epoch), "superseded writer")?;
         *gate = Ownership::Paused(vec![]);
@@ -80,7 +82,7 @@ impl<'a> Controller<'a> {
         thread::scope(|scope| {
             let all: Vec<_> = seats
                 .iter()
-                .map(|(seat, birth)| (seat, scope.spawn(|| self.let_go(seat, *birth))))
+                .map(|(seat, birth, answered)| (seat, scope.spawn(|| self.let_go(seat, *birth, answered))))
                 .collect();
             all.into_iter().try_for_each(|(seat, done)| {
                 let done = done.join().unwrap();
@@ -89,7 +91,7 @@ impl<'a> Controller<'a> {
         })
     }
 
-    fn let_go(&self, seat: &str, birth: Uuid) -> io::Result<()> {
+    fn let_go(&self, seat: &str, birth: Uuid, answered: &Option<Option<Answered>>) -> io::Result<()> {
         let dir = seat_dir(self.area, seat)?;
         let intent: Intent = match load(&dir.join("intent")) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -106,6 +108,13 @@ impl<'a> Controller<'a> {
         // again (a tab that is held).
         if let Ok(None) = load::<Option<Generation>>(&dir.join("generation")) {
             return Ok(());
+        }
+        // (Also that nothing is known. An update does not wait for this:
+        // without it the next host answers nothing of what was asked before.)
+        let place = dir.join(left::ANSWERED);
+        if let Some(Err(e)) = answered.as_ref().map(|answered| save(&place, answered)) {
+            crate::log_warn!("terminal {seat}: what it was answered is not handed over: {e}");
+            let _ = fs::remove_file(&place);
         }
         match self.request(&dir, &intent, Action::Detach) {
             Err(_) if !holder.is_running() => Ok(()),

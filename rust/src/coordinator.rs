@@ -29,6 +29,7 @@ use crate::commands::{CommandView, Commands};
 use crate::osc7::Osc7Tracker;
 use crate::image::{Image, Images};
 use crate::title::TitleTracker;
+use crate::supervisor::output::CLOSED;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
 use crate::supervisor::{replay::{Loss, Point}, shutdown::Save};
 use crate::restore::{
@@ -1024,6 +1025,8 @@ struct Session {
     /// When its shell was started. `None`: its program was there before this
     /// server; what it asked then may have been answered.
     shell_started: Option<Instant>,
+    /// Output that the host before had already comes once more.
+    again: Option<Again>,
     /// Restored with a marker; the first attach seals it (`replay_end`).
     restored_pending_seal: bool,
     /// Created from a stored record: every replay carries a marker.
@@ -1067,6 +1070,9 @@ struct KeptSeat {
     /// Where the output of this PTY begins in the tab's stream, and the end
     /// of what the tab has of it. `None`: that is not known.
     place: Option<(u64, Point)>,
+    /// How far that is in the holder's own count, which goes on over what is
+    /// lost. `None`: this host has it from a record, and nothing was lost since.
+    at: Option<u64>,
     /// There may be no recovery record yet: nothing of it was saved.
     started: bool,
 }
@@ -1077,6 +1083,26 @@ const SHELL_STARTING: Duration = Duration::from_secs(10);
 
 fn escapes_in(data: &[u8]) -> u64 {
     data.iter().filter(|b| **b == 0x1b).count() as u64
+}
+
+/// Until the output is where the host before let the PTY go, the questions in
+/// it cannot be told from those that it had answered (BT-009 FR-53).
+struct Again {
+    until: crate::pty::Answered,
+    /// Some of it is lost: what was asked in front of that has no name that
+    /// both hosts know.
+    lost_to: i64,
+    /// What the pages answer meanwhile: which question, and what.
+    said: Vec<(i64, Vec<u8>)>,
+}
+impl Again {
+    /// The holder says how far it had passed the output on to this host, whose
+    /// own count of that is `out`: with that the place of the host before, which
+    /// did not know it, is known in the holder's count.
+    fn meets(&mut self, loss: &Loss, out: u64) {
+        let more = self.until.out.saturating_sub(out);
+        self.until.at.get_or_insert(loss.from.saturating_add(more));
+    }
 }
 
 /// How many answered questions a tab remembers.
@@ -1097,7 +1123,75 @@ impl Session {
     fn shell_starts(&mut self) {
         self.asked_before = self.escapes as i64;
         self.answered.clear();
+        self.again = None;
         self.shell_started = Some(Instant::now());
+    }
+
+    /// For the next host, as this one leaves the tab (BT-009 FR-53): input is
+    /// refused from here on. `None`: it is not known how far the output is.
+    fn answered(&self) -> Option<crate::pty::Answered> {
+        let kept = self.kept.as_ref()?;
+        let (_, end) = kept.place.as_ref()?;
+        if let Some(again) = &self.again {
+            let mut until = again.until.clone();
+            // (The next host may have the output from this one's record, and
+            // count as this one: other output can have been lost for it.)
+            if let (Some(at), Some(there)) = (kept.at, until.at) {
+                until.out = end.out.saturating_add(there.saturating_sub(at));
+            }
+            return Some(until);
+        }
+        let here = self.escapes as i64;
+        Some(crate::pty::Answered {
+            raw: end.raw,
+            out: end.out,
+            at: kept.at,
+            before: self.asked_before - here,
+            since: self.answered.iter().map(|asked| asked - here).collect(),
+        })
+    }
+
+    /// What the host before said of that. `raw`: how far the output is.
+    fn was_answered(&mut self, until: crate::pty::Answered, raw: u64) {
+        match raw.cmp(&until.raw) {
+            std::cmp::Ordering::Less => self.again = Some(Again { until, lost_to: i64::MIN, said: vec![] }),
+            std::cmp::Ordering::Equal => self.answered_until(&until, self.escapes as i64),
+            // (That was another time.)
+            std::cmp::Ordering::Greater => {}
+        }
+    }
+    fn answered_until(&mut self, until: &crate::pty::Answered, here: i64) {
+        self.asked_before = here.saturating_add(until.before);
+        self.answered = until.since.iter().map(|asked| here.saturating_add(*asked)).collect();
+    }
+
+    /// More output was passed on: `data`, which ends at `raw`. If that is all
+    /// that the host before had, what was said meanwhile goes to whoever still
+    /// waits. `lost`: some was, in front of `data`. `open`: input is taken.
+    fn came_again(&mut self, raw: u64, data: &[u8], lost: bool, open: bool) {
+        let kept = self.kept.as_ref();
+        let (at, out) = (kept.and_then(|k| k.at), kept.and_then(|k| k.place.as_ref()).map(|(_, end)| end.out));
+        let begins = self.escapes as i64 - escapes_in(data) as i64;
+        if let Some(again) = self.again.as_mut().filter(|_| lost) {
+            // (It begins with what ends a sequence that was open.)
+            again.lost_to = begins + escapes_in(CLOSED) as i64;
+        }
+        let Some(again) = self.again.take_if(|again| raw >= again.until.raw) else { return };
+        // How much of `data` is behind that. (Of two hosts that have the output
+        // from a record neither knows more than what was passed on: the same
+        // as long as nothing is lost, and see [`Again::meets`].)
+        let (at, until) = at.zip(again.until.at).unwrap_or((out.unwrap_or(0), again.until.out));
+        let new = at.saturating_sub(until);
+        let new = data.len().min(new as usize);
+        self.answered_until(&again.until, self.escapes as i64 - escapes_in(&data[data.len() - new..]) as i64);
+        self.asked_before = self.asked_before.max(again.lost_to);
+        // (Too late, or nothing may be typed: whoever waits still does.)
+        let open = open && self.input_held().is_none();
+        for (asked, answer) in again.said.into_iter().filter(|_| open) {
+            if self.first_to_answer(asked) {
+                self.write(answer);
+            }
+        }
     }
 
     /// A page answers what was asked by the time of the `asked`th ESC:
@@ -1695,6 +1789,7 @@ impl Core {
         self.persist_due = None;
         if self.cfg.store.is_none() {
             // Saving is off: there is nothing to save, and the ticket said so.
+            self.hand_over_answered();
             return self.final_saved(true);
         }
         if !self.restore_executed || self.saves_blocked {
@@ -1708,11 +1803,23 @@ impl Core {
             terminal.record_anew();
         }
         let snapshot = Snapshot { last: true, ..self.snapshot() };
+        self.hand_over_answered();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
             target.save_and_report(snapshot, None, move |saved| {
                 let _ = events.send(Command::FinalSaved { saved });
             });
+        }
+    }
+
+    /// No input is taken any more: what the programs that go on have the
+    /// answers to is what it is now.
+    fn hand_over_answered(&self) {
+        for session in &self.sessions {
+            // (A tab on hold was not used: what the host before said holds.)
+            if let Some(kept) = session.kept.as_ref().filter(|_| session.held.is_none()) {
+                kept.link.0.answered(session.answered());
+            }
         }
     }
 
@@ -2317,6 +2424,7 @@ impl Core {
             escapes: 0,
             answered: BTreeSet::new(),
             asked_before: 0,
+            again: None,
             shell_started: kept.is_none().then(Instant::now),
             restored_pending_seal: false,
             restored_replay: false,
@@ -2482,6 +2590,18 @@ impl Core {
         if !allowed(source) || !targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).all(allowed) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
+        }
+        if let Some(again) = self.session_mut(id).and_then(|s| s.again.as_mut()) {
+            if let Some(asked) = input.asked {
+                if !again.said.iter().any(|(said, _)| *said == asked) {
+                    // (The newest is the one that somebody may wait for.)
+                    if again.said.len() == ANSWERED_KEPT {
+                        again.said.remove(0);
+                    }
+                    again.said.push((asked, input.data));
+                }
+                return;
+            }
         }
         // (While input is refused, no question is used up.)
         if self.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
@@ -2704,9 +2824,10 @@ impl Core {
             // (With frames left out, a page would give what was asked in front
             // of them, and answered, the name of something else. In front of a
             // state none are left out.)
-            answer_after: session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).filter(|_| state.is_none()).map_or(session.asked_before, |after| {
+            // (While output comes again, the server sorts out what is said.)
+            answer_after: if session.again.is_some() { i64::from(i32::MIN) } else { session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).filter(|_| state.is_none()).map_or(session.asked_before, |after| {
                 session.asked_before.max(session.escapes as i64 - escapes_in(after) as i64)
-            }),
+            }) },
             cast: true,
             assignment: &session.binding.assignment,
             run: run_mark(session.generation),
@@ -2783,6 +2904,7 @@ impl Core {
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
         // (A holder has done so already.)
+        let came = kept.as_ref().map(|(end, loss, _)| (end.raw, loss.is_some()));
         let (mut lost, mut follows, mut to) = (0, None, 0);
         let data = match kept {
             None => session.images.lift(&data),
@@ -2791,6 +2913,19 @@ impl Core {
                 to = end.raw;
                 let from = (session.scrollback.base() + session.scrollback.len()) as u64;
                 if let Some(kept) = &mut session.kept {
+                    // (Its holder may have taken its time over the start.)
+                    if kept.place.as_ref().is_some_and(|(_, before)| before.out == 0) && session.shell_started.is_some() {
+                        session.shell_started = Some(Instant::now());
+                    }
+                    if let (Some(loss), Some(again), Some((_, before))) = (&loss, &mut session.again, &kept.place) {
+                        again.meets(loss, before.out);
+                    }
+                    // (Of a program that had not started yet nothing was known.)
+                    let begins = kept.at.or((kept.started && kept.place.is_none()).then_some(0));
+                    kept.at = match &loss {
+                        Some(loss) => Some(loss.resume + data.len().saturating_sub(CLOSED.len()) as u64),
+                        None => begins.map(|at| at + data.len() as u64),
+                    };
                     kept.place = Some((kept.starts_at(from), end));
                 }
                 lost = loss.map_or(0, |loss| loss.resume - loss.from);
@@ -2806,7 +2941,13 @@ impl Core {
             self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
             self.terminal_lost(id);
         }
+        let open = self.accepts_work();
         if data.is_empty() {
+            if let Some((raw, lost)) = came {
+                if let Some(session) = self.session_mut(id) {
+                    session.came_again(raw, &data, lost, open);
+                }
+            }
             self.terminal_comes_to(id, to);
             return; // (all of it is an image that has not ended yet)
         }
@@ -2835,7 +2976,11 @@ impl Core {
         session.touch();
         session.commands.feed(&data);
         let rang = session.bells.feed(&data);
+        let again = came.filter(|_| session.again.is_some()).map(|came| (came, data.clone()));
         session.broadcast(&Outbound::Binary(data));
+        if let Some(((raw, lost), data)) = again {
+            session.came_again(raw, &data, lost, open);
+        }
         // Nobody is looking at a tab that was shown before: it is marked
         // (BT-003 FR-68). (The pages that are gone were dropped just now.)
         let mut news = false;
@@ -4685,6 +4830,7 @@ mod tests {
     mod follow_tests {
         include!("coordinator/follow_tests.rs");
         mod model { use super::*; include!("coordinator/follow_model.rs"); }
+        mod answered { use super::*; include!("coordinator/answered_tests.rs"); }
     }
 
     fn rig_with_cap(cap: usize) -> Rig {

@@ -305,9 +305,7 @@ pub fn asked(area: &Path) -> Vec<String> {
 /// its terminal (they hold what its screen showed).
 fn forget(area: &Path, birth: Uuid) {
     let records = area.join(super::super::STATE).join(super::super::RECORDS);
-    let _ = fs::remove_file(records.join(format!("{birth}.json")));
-    super::super::terminal::file::forget(&records, birth.into_bytes(), None);
-    let _ = fs::remove_dir(records);
+    let _ = placement::forget_records(&records, birth);
 }
 
 /// Clear the requests of which every seat is confirmed, also those that an

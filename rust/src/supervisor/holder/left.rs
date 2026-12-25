@@ -4,7 +4,10 @@
 //! seats can be. Nothing that still runs is touched. A seat of which nothing
 //! runs any more is cleared away here.
 use super::{super::shutdown, *};
-use crate::{pty::Away, session_lock::Lock};
+use crate::{
+    pty::{Answered, Away},
+    session_lock::Lock,
+};
 
 /// In the seat's folder: which process the PTY was started with; null from
 /// just before that. Without it there never was a program.
@@ -14,6 +17,9 @@ pub(super) const SHELL: &str = "shell";
 pub(super) const RUNNING: &str = "running";
 /// The lock of its tab, as the host changed it last.
 pub(super) const LOCK: &str = "lock";
+/// What its program has the answers to, as the host noted it that let it go for
+/// the next one (BT-009 FR-53).
+pub(super) const ANSWERED: &str = "answered";
 /// A holder that is not told what to start ends by itself before this.
 const UNDER_WAY: Duration = Duration::from_secs(90);
 
@@ -102,6 +108,22 @@ impl Controller<'_> {
             Ok(lock) => Ok(Some(lock)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+    /// See [`ANSWERED`]. (It says nothing about what this host answers: it is
+    /// not left there for one after it.)
+    pub fn was_answered(&self, seat: &str, birth: Uuid) -> io::Result<Option<Answered>> {
+        let _owner = self.active()?;
+        let note = self.of(seat, birth)?.join(ANSWERED);
+        match load(&note) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            answered => {
+                // (It counts only as long as it is known who let go last.)
+                if let Err(e) = fs::remove_file(&note) {
+                    crate::log_warn!("terminal {seat}: a note cannot be removed: {e}");
+                }
+                answered
+            }
         }
     }
     fn of(&self, seat: &str, birth: Uuid) -> io::Result<PathBuf> {

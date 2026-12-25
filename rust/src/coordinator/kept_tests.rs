@@ -1,5 +1,5 @@
 use super::*;
-use crate::pty::{Identity, Left, LeftNow, Retained};
+use crate::pty::{Answered, Identity, Left, LeftNow, Retained};
 use crate::split::{fault, recovery};
 use crate::supervisor::output::{Keep, Next, Output, LIMITS};
 use crate::update::process::ProcessId;
@@ -17,9 +17,14 @@ pub(super) struct Holder {
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
+    /// Nobody can go on with it.
+    pub(super) refuses: std::sync::atomic::AtomicBool,
     /// Its program is not there yet.
     pub(super) starting: std::sync::atomic::AtomicBool,
-    away: Mutex<Option<crate::pty::Away>>,
+    pub(super) away: Mutex<Option<crate::pty::Away>>,
+    /// The note beside its seat, and what the host now says for the next one.
+    pub(super) note: Mutex<Option<Answered>>,
+    pub(super) says: Mutex<Option<Option<Answered>>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -35,8 +40,11 @@ impl Holder {
             awaited: Mutex::default(),
             gone: Mutex::default(),
             lock: Mutex::default(),
+            refuses: Default::default(),
             starting: Default::default(),
             away: Mutex::default(),
+            note: Mutex::default(),
+            says: Mutex::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -46,7 +54,8 @@ impl Holder {
         self.id == id
     }
     pub(super) fn follow(&self, from: Point) -> std::io::Result<()> {
-        let there = self.output.lock().unwrap().attach(Some(from));
+        let there = !self.refuses.load(Ordering::Relaxed)
+            && self.output.lock().unwrap().attach(Some(from));
         there
             .then_some(())
             .ok_or_else(|| std::io::Error::other("no such place"))
@@ -122,6 +131,12 @@ impl Retained for Holder {
     }
     fn lock(&self) -> std::io::Result<Option<Option<Lock>>> {
         Ok(self.lock.lock().unwrap().clone())
+    }
+    fn answered(&self, answered: Option<Answered>) {
+        *self.says.lock().unwrap() = Some(answered);
+    }
+    fn was_answered(&self) -> std::io::Result<Option<Answered>> {
+        Ok(self.note.lock().unwrap().take())
     }
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
@@ -2247,7 +2262,7 @@ fn where_no_shell_is_started_the_other_tabs_stay_as_they_were() {
 }
 
 /// Goes on with an update as far as the final save. Tabs 0 and 1.
-fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
+pub(super) fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
     let ticket = rig.core.ticket();
     assert!(ticket.needs_confirmation() && ticket.sessions.iter().all(|s| s.kept));
     let said = ticket.confirmation().concat();
@@ -2255,7 +2270,8 @@ fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
     let (reply, mut answer) = oneshot::channel();
     rig.core
         .handle(Command::UpdateProceed { token: None, reply });
-    assert!(answer.try_recv().is_err());
+    // (With saving off nothing is waited for.)
+    assert!(rig.core.cfg.store.is_none() || answer.try_recv().is_err());
     p.disk.flush();
     rig.pump();
     answer
