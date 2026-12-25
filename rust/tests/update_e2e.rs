@@ -2667,3 +2667,7 @@ mod comparison;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 #[path = "support/kept_updates.rs"]
 mod kept_updates;
+
+#[cfg(all(feature = "supervisor-lab", debug_assertions))]
+#[path = "support/real_cli.rs"]
+mod real_cli;
