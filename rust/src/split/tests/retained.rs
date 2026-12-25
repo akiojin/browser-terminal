@@ -1645,7 +1645,9 @@ fn a_tail_that_no_record_proves_is_written_again() {
         (done.is_none() && host.restored().unwrap().behind == 200_000).then_some(host)
     };
     let crashed = (0..40).find(|&step| crash(step).is_some()).unwrap();
-    for unread in 0..3 {
+    // (`blind`: the history file itself can't be read either for a while, also
+    // when the record can be again.)
+    for (unread, blind) in [(0, false), (1, false), (2, false), (1, true), (2, true)] {
         for refused in 0..12 {
             let mut host = crash(crashed).unwrap();
             let proven = host.brought;
@@ -1655,14 +1657,19 @@ fn a_tail_that_no_record_proves_is_written_again() {
                 assert!(kept.saved.is_ok() && kept.seats[0].is_err());
             }
             host.put_out(5_000);
+            fault::unreadable(if blind { 1_000 } else { 0 });
             let _ = fault::at(0, Stop::Full(refused), || host.save());
             let file = host.dir.history("open-seat-7.log");
             let mut bytes = fs::read(&file).unwrap();
             bytes[16 + proven + 4_096..][..4_096].fill(0);
             fs::write(&file, &bytes).unwrap();
+            if blind {
+                assert!(host.save().seats[0].is_err());
+                fault::unreadable(0);
+            }
             if host.save().seats[0].is_ok() && refused > 0 {
                 let right = host.whole() == (host.stream.clone(), 0);
-                assert!(right, "{unread} {refused}");
+                assert!(right, "{unread} {blind} {refused}");
             }
         }
     }
