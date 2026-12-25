@@ -131,6 +131,13 @@ jobs:
           cargo test --locked --features supervisor-lab --lib --
           --skip supervisor::spool supervisor::
 
+      # What release.yml asks of the product, asked here of the build that the
+      # tests above have made: a library that is new to it stops the release.
+      - name: the build imports system libraries only (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./.github/windows-imports.ps1 -Product rust/target/debug/browser-terminal.exe -DevBuild
+
       - name: cargo build
         if: env.ALL == 'true'
         working-directory: rust
