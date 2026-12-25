@@ -4,10 +4,12 @@
 #   windows-imports.ps1 -Product <exe> [-DevBuild]
 #
 # The release workflow asks about the product itself. CI asks about the
-# build that its tests have made anyway (-DevBuild), so that a new library
-# is seen in the pull request that brings it. That build is not linked like
-# the product: it takes the C runtime from outside, and only that is let
-# through for it.
+# build that the holder's tests have made anyway (-DevBuild), so that a new
+# library is seen in the pull request that brings it, wherever those tests
+# run (ci-scope.sh; what they leave out is seen by the release only). That
+# build takes the C runtime from outside, and only that is let through for
+# it. It also has the code of `supervisor-lab`, which the product has not:
+# that code keeps to the same list.
 param(
   [Parameter(Mandatory)][string]$Product,
   [switch]$DevBuild
@@ -23,6 +25,10 @@ if (-not $imports) { Write-Output '::error::no import was read from the product'
 # (vcruntime*, msvcp*, ucrtbase, api-ms-win-crt-*) is not in this list.
 $system = Get-Content "$PSScriptRoot\windows-system-dlls.txt" | Where-Object { $_ -and -not $_.StartsWith('#') }
 $bad = @($imports | Where-Object { $_ -notin $system })
-if ($DevBuild) { $bad = @($bad | Where-Object { $_ -notmatch '^(vcruntime\d+(_\d+)?|api-ms-win-crt-[a-z0-9-]+)\.dll$' }) }
+$what = 'the product'
+if ($DevBuild) {
+  $what = 'the test build'
+  $bad = @($bad | Where-Object { $_ -notmatch '^(vcruntime\d+(_\d+)?|api-ms-win-crt-[a-z0-9-]+)\.dll$' })
+}
 $imports | ForEach-Object { Write-Output "  $_" }
-if ($bad.Count) { Write-Output "::error::the product imports $($bad -join ', '), not in .github/windows-system-dlls.txt"; exit 1 }
+if ($bad.Count) { Write-Output "::error::$what imports $($bad -join ', '), not in .github/windows-system-dlls.txt"; exit 1 }
