@@ -17,14 +17,14 @@
 //! are not inherited (`bInheritHandles = FALSE`), and nothing here relies on
 //! a Job Object existing or not existing around the server.
 
-use super::{EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
+use super::{EndAll, EventSink, KillHandle, Pty, PtyBackend, PtyEvent, SpawnSpec, NOT_INHERITED};
 use std::ffi::{c_void, OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::{mpsc, Arc, Mutex};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::{
     ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
 };
@@ -78,8 +78,41 @@ impl PtyBackend for ConPtyBackend {
 }
 
 /// Only retained PTYs use a seat Job. The ordinary backend stays unchanged.
-pub(crate) fn retained(spec: &SpawnSpec, sink: EventSink) -> io::Result<Box<dyn Pty>> {
-    spawn(spec, sink, true).map(|pty| Box::new(pty) as Box<dyn Pty>)
+pub fn retained(spec: &SpawnSpec, sink: EventSink) -> io::Result<(Box<dyn Pty>, EndAll)> {
+    let pty = spawn(spec, sink, true)?;
+    let (process, console) = (pty.process.clone(), pty.console.clone());
+    Ok((Box::new(pty), Box::new(move || end_all(&process, &console))))
+}
+
+/// How long the system gets to end what was in the Job of a seat: the shell,
+/// and then the rest. (The host waits 10 s for the answer.)
+const END_ALL: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// End everything in the seat's Job, and be sure of it: the Job counts what
+/// still runs. Whatever the shell started is in it, and cannot leave it.
+fn end_all(process: &Process, console: &PseudoConsole) -> io::Result<Vec<u32>> {
+    let mut seat = process.seat.lock().unwrap();
+    // (`None`: it had been ended before, to the last one.)
+    let Some(job) = seat.as_ref() else { return Ok(vec![]) };
+    job.terminate()?;
+    // SAFETY: the reference keeps the process handle open for the wait.
+    if unsafe { WaitForSingleObject(process.handle(), END_ALL.as_millis() as u32) } != WAIT_OBJECT_0 {
+        return Err(io::Error::other("the program still runs after it was ended"));
+    }
+    // As in `end_handle`.
+    console.close();
+    let until = std::time::Instant::now() + END_ALL;
+    loop {
+        match job.running()? {
+            0 => break,
+            left if std::time::Instant::now() >= until => {
+                return Err(io::Error::other(format!("{left} of its processes still run after they were ended")));
+            }
+            _ => std::thread::sleep(std::time::Duration::from_millis(5)),
+        }
+    }
+    *seat = None;
+    Ok(vec![])
 }
 
 /// BT-008 FR-18. Only the comparison workload exposes handle numbers.
@@ -652,6 +685,38 @@ mod tests {
         assert_eq!(after_exit, 0, "events after Exited");
         // The tail that only arrives after ClosePseudoConsole (S5).
         assert!(text.contains("\x1b[?9001l\x1b[?1004l"), "no drained tail in {text:?}");
+    }
+
+    /// BT-003 FR-90, AC-83.
+    #[test]
+    fn ending_a_kept_terminal_ends_all_that_its_program_has_started() {
+        use crate::update::process::created_at;
+        let (sink, rx) = collecting_sink();
+        let mut spec = cmd_spec(&[]);
+        spec.program = spec.program.replace("cmd.exe", "WindowsPowerShell\\v1.0\\powershell.exe");
+        // Two with consoles of their own, which no end of this one reaches.
+        let start = "$p = Start-Process ping -ArgumentList '-n','600','127.0.0.1' -WindowStyle Hidden -PassThru; ('child-' + $p.Id + '-'); ";
+        spec.args = vec!["-NoProfile".into(), "-Command".into(), format!("{start}{start}Start-Sleep 600")];
+        let (pty, end) = retained(&spec, sink).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut bytes = Vec::new();
+        let pids = loop {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let found: Vec<u32> = text.split("child-").skip(1).filter_map(|t| t.split_once('-')?.0.parse().ok()).collect();
+            if found.len() == 2 {
+                break found;
+            }
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(PtyEvent::Output(data)) => bytes.extend(data),
+                other => panic!("expected output, got {other:?} after {text:?}"),
+            }
+        };
+        assert!(pids.iter().all(|pid| created_at(*pid).is_some()));
+        assert_eq!(end().unwrap(), Vec::<u32>::new());
+        assert!(pids.iter().all(|pid| created_at(*pid).is_none()), "{pids:?}");
+        assert!(created_at(pty.pid()).is_none());
+        read_to_exit(&rx, Duration::from_secs(20));
+        end().unwrap();
     }
 
     #[test]

@@ -22,6 +22,8 @@ use crate::update::process::ProcessId;
 #[cfg(windows)]
 pub mod conpty;
 #[cfg(unix)]
+pub(crate) mod family;
+#[cfg(unix)]
 pub mod unix;
 
 /// Variables of this process that a session's shell does not inherit.
@@ -170,6 +172,12 @@ pub type KillHandle = Arc<dyn Fn() + Send + Sync>;
 
 /// See [`Pty::end_handle`]. May block for the platform's kill grace period.
 pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
+
+/// End the program of a kept terminal and all that it has started, and
+/// return when none of it runs any more (BT-003 FR-90). The error says what
+/// still does; it can be called again then. Otherwise: the processes that
+/// belong to another user, which nobody but that user can end.
+pub type EndAll = Box<dyn Fn() -> io::Result<Vec<u32>> + Send>;
 
 /// Reads a shell's current working directory from the operating system;
 /// `None` when it cannot be read (the shell is gone, or the lookup failed).
