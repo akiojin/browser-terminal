@@ -199,8 +199,6 @@ pub mod terminal;
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
-pub mod identity;
-
 // BT-005 FR-22. A holder watches its login only where its host says so, and
 // no host does before that is proven on a real computer (`watches_login`).
 #[cfg(any(test, windows, target_os = "macos"))]
@@ -213,6 +211,7 @@ fn watches_login() -> bool {
     cfg!(all(feature = "supervisor-lab", debug_assertions))
         && std::env::var_os("BT_DEBUG_WATCH_LOGIN").is_some_and(|v| v == "1")
 }
+pub mod identity;
 
 #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
 #[path = "../spikes/291/save_probe.rs"]
