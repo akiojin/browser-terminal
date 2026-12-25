@@ -262,9 +262,16 @@ impl Product {
         assert_eq!((close(None), close(lock["key"].as_str())), (409, 200));
     }
     fn nothing_is_left(&self) {
-        self.wait("something was left of the terminals", || {
-            !self.dir.join("pty-supervisor").exists()
-        });
+        let area = self.dir.join("pty-supervisor");
+        let until = Instant::now() + Duration::from_secs(60);
+        while area.exists() {
+            if Instant::now() > until {
+                let mut left = vec![];
+                everything(&area, &mut left);
+                self.wait(&format!("something was left of the terminals: {left:?}"), || false);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
     }
     fn seat(&self, id: &str) -> PathBuf {
         self.dir.join("pty-supervisor").join(id)

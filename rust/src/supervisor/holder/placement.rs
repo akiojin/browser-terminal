@@ -376,6 +376,36 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What was recorded of a start of which nothing is left: its recovery record
+/// and the states of its terminal, which hold what its screen showed. All of
+/// them were written a moment ago, and on Windows another program (a virus
+/// scanner) may have one open just then: nobody comes back for it before the
+/// next host. An error: the record is still there.
+pub(in super::super) fn forget_records(records: &Path, birth: Uuid) -> io::Result<()> {
+    let entries = match fs::read_dir(records) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        entries => entries?,
+    };
+    let (prefix, mut left) = (format!("{birth}."), Ok(()));
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        if !name.starts_with(&prefix) {
+            continue;
+        }
+        match remove_released(&path, fs::remove_file) {
+            Err(e) if path.symlink_metadata().is_ok() => match name.ends_with(".json") {
+                true => left = Err(e),
+                false => crate::log_warn!("what was recorded of a terminal stays for now: {e}"),
+            },
+            _ => {}
+        }
+    }
+    // (Another start may be about to write its own there.)
+    let _ = remove_if_empty(records);
+    left
+}
+
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
 const FILES: [&str; 11] = [
@@ -484,6 +514,40 @@ mod tests {
         remove_released(&path, fs::remove_file).unwrap();
         closer.join().unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn what_was_recorded_of_a_start_goes_and_that_of_another_stays() {
+        let root = env::temp_dir().join(Uuid::new_v4().to_string());
+        let records = root.join("records");
+        let (over, other) = (Uuid::new_v4(), Uuid::new_v4());
+        forget_records(&records, over).unwrap(); // (there never was one)
+        fs::create_dir_all(&records).unwrap();
+        for name in ["json", "tmp", "7-9.state", "7-9.state.tmp"] {
+            fs::write(records.join(format!("{over}.{name}")), b"").unwrap();
+        }
+        let its = records.join(format!("{other}.json"));
+        fs::write(&its, b"").unwrap();
+        // Another program has the state open, and lets nobody remove it.
+        #[cfg(windows)]
+        let closer = {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            let path = records.join(format!("{over}.7-9.state"));
+            let held = File::options().read(true).share_mode(FILE_SHARE_READ).open(path).unwrap();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(100));
+                drop(held);
+            })
+        };
+        forget_records(&records, over).unwrap();
+        #[cfg(windows)]
+        closer.join().unwrap();
+        let left: Vec<_> = fs::read_dir(&records).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left, [its]);
+        forget_records(&records, other).unwrap();
+        assert!(!records.exists());
+        fs::remove_dir(root).unwrap();
     }
 
     #[cfg(unix)]

@@ -5,9 +5,8 @@
 //! The holders act on the request by themselves, whatever becomes of this
 //! process. That they are told directly as well only makes it quicker.
 use super::super::{
-    holder::{forget_visitors, Controller, Over},
+    holder::{forget_records, forget_visitors, Controller, Over},
     shutdown::{self, Outcome, Reclaim, Request, Requests, Save, Seat, Standing, Target, Word, LOST},
-    terminal,
     Writer, RECORDS, STATE,
 };
 use crate::update::build;
@@ -195,12 +194,7 @@ fn forget(controller: &Controller, area: &Path, standing: &Standing) -> Option<S
 /// What is left of a start that is confirmed to be over.
 pub(super) fn clear_away(controller: &Controller, area: &Path, target: &Target) -> io::Result<()> {
     controller.over(target, true)?;
-    let (records, record) = (area.join(STATE).join(RECORDS), format!("{}.json", target.birth));
-    terminal::file::forget(&records, target.birth.into_bytes(), None);
-    match fs::remove_file(records.join(record)) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+    forget_records(&area.join(STATE).join(RECORDS), target.birth)
 }
 
 /// The place of the records, if none is left.
