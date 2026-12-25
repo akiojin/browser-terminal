@@ -27,6 +27,7 @@ const HELPERS = cut("/* === UI-HELPERS-BEGIN === */", "/* === UI-HELPERS-END ===
 const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at once (BT-009 FR-39)") +
   cut("function sendInput(data, typed, auto) {", "function sendResize(cols, rows) {") +
   cut("function leaveClosedTab(sock) {", "function landAfterClose() {") +
+  cut("function expectReplay(hello) {", "// `pieces`: see replayPieces") +
   cut('ime.addEventListener("input", () => {', "// --- the clipboard ----") +
   cut("function inputOwner() {", "function operationHeaders(id) {") +
   cut("function switchToSession(id, chosen = true) {", "function openNewSession(profile, cwdOf, group) {") +
@@ -121,7 +122,7 @@ async function open(options = {}) {
     ime: { value: "", focus: noop, on: {}, addEventListener(type, f) { this.on[type] = f; } }, composing: false, preeditText: "",
     sideId: null, groupsOff: true, groupList: [], groupRecent: [], groupsKnown: false, activePending: null, serverHasTray: false, currentAlive: false,
     castIds: new Set(), castSupported: false, sayTyped: false, boxSel: null, olderAsked: false, errorAlertArmed: false,
-    closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
+    closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayPieces: null, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
     closedTabPending: null, sessionListShown: 0, sessionListSeq: 0, sessionListHeard: 0, LAST_SESSION_KEY: "last",
     status: "", setStatus(text) { page.status = text; },
     loadFail(error, note) { if (!page.load || page.load.state !== "failed") page.load = { state: "failed", error: "", note: "" }; if (!page.load.error) page.load.error = error; if (note !== undefined) page.load.note = note; },
@@ -147,7 +148,7 @@ async function open(options = {}) {
     readOnlySession: () => false, inputReadOnly: () => false, ownsLock: () => false, tabAfterClose: () => null, liveGroups: () => [], showedNone: 0,
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
-    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
+    "resetOutputQueue", "noteTerminalHold", "takeTerminalStep", "takeTerminalState", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
     "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatHeld, seatNotice, SEAT_KEPT, sessionHeld, heldNote };")();
   Object.assign(page, helpers);
