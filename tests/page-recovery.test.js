@@ -31,6 +31,7 @@ const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at o
   cut("function inputOwner() {", "function operationHeaders(id) {") +
   cut("function switchToSession(id, chosen = true) {", "function openNewSession(profile, cwdOf, group) {") +
   cut("async function refreshSessions() {", "// Poll the session list so the tabs follow") +
+  cut("const KEEPS_TOLD_KEY =", "function closeSettings(refocus) {") +
   cut("function retryNow() {", 'document.getElementById("errreconnect").onclick');
 
 // A server with tabs, and a page that is open on one of them.
@@ -92,7 +93,7 @@ async function open(options = {}) {
         if (!tab) { this.say({ type: "error", code: "no_such_session", message: "no such session" }); this.end(); return; }
         this.tab = tab.id;
         const hello = server.hello ? server.hello(tab) : tab;
-        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, replay_bytes: 0 });
+        this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, absence: hello.absence, keeps: hello.keeps, replay_bytes: 0 });
       } });
     }
     say(msg) { this.seq++; this.onmessage && this.onmessage({ data: JSON.stringify(msg) }); }
@@ -114,6 +115,7 @@ async function open(options = {}) {
     sessionStorage: options.storage || { getItem: () => null, setItem: noop, removeItem: noop },
     localStorage: { setItem: noop },
     PANE: !!options.pane, notes: [], tabNote(text, own) { page.notes.push(own ? text : "(not in a pane) " + text); }, outer: [], toOuter(m) { page.outer.push(m); },
+    settings: {}, settingStored: (key) => page.settings[key], storeSetting(key, value) { page.settings[key] = value; },
     sessionId: "aaaa0001", token: "", newSessionWanted: false, newProfile: null, newCwdOf: null, newGroup: null,
     ws: null, inputSocket: null, lastHello: null, sessionList: [], pastList: [], pastSupported: true, pastPreviewOff: false,
     load: null, term: { cols: 80, rows: 24, feed: noop, setHistoryStart: noop }, viewOffset: 0, screenSession: "aaaa0001",
@@ -276,6 +278,25 @@ async function open(options = {}) {
       eq([t.connected(), t.page.notes.filter((n) => /^What was typed/.test(n)).length, t.page.notes.length, t.server.inputs.length], ["aaaa0001", said, said, 0],
         (pane ? "pane: " : "") + name + " " + when + " after the break: " + (said ? "said once after the return" : "nothing to say"));
     }
+  }
+  // …and it stays said where the hello brings something else to say.
+  for (const pane of [false, true]) for (const typed of [false, true]) {
+    const t = await open({ pane });
+    const absence = { from: 0, to: 300000, kept: ["one"], ended: [] };
+    t.server.hello = (is) => ({ ...is, absence, keeps: true });
+    const name = (pane ? "pane, " : "") + (typed ? "typed" : "nothing typed") + " while there was no server";
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(100);
+    if (typed) t.type("rm x");
+    t.server.up = true;
+    await t.wait(9000);
+    const seen = t.page.notes[t.page.notes.length - 1] || "";
+    eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /bt was not running for 5 minutes/.test(seen), /keep running/.test(seen)],
+      ["aaaa0001", typed, !pane, false], name + ": what the notice says in the end");
+    t.server.cut(); t.server.resumable = null;
+    await t.wait(9000);
+    const next = t.page.notes.slice(-1)[0] || "";
+    eq([/now keep running/.test(next), t.page.notes.filter((n) => /not running/.test(n)).length], [!pane, pane ? 0 : 1], name + ": the rest with the next hello, and nothing twice");
   }
   {
     // A composition that the break came into, confirmed after the return.

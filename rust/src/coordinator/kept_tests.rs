@@ -1266,8 +1266,14 @@ fn a_tab_that_nothing_can_keep_gets_its_shell_without() {
     assert!(tab.alive && tab.kept.is_none() && tab.id == id);
     assert_eq!(tab.size, (101, 33));
     rig.output(1, b"here");
-    let shown = format!("{:?}", client.drain());
+    let heard = client.drain();
+    let shown = format!("{heard:?}");
     assert!(!shown.contains("could not"), "{shown}");
+    // The page knew it by the shell that never started, as one that goes on
+    // without the server.
+    let renewed = Outbound::Text(RENEWED_MSG.into());
+    assert_eq!(heard.iter().filter(|m| **m == renewed).count(), 1, "{shown}");
+    assert!(!heard.contains(&Outbound::Close), "{shown}");
     assert!(rig.core.sessions[0]
         .transcript
         .text_since(0.0)
@@ -1316,6 +1322,34 @@ fn what_is_typed_before_there_is_a_shell_is_not_lost_unsaid() {
         let shown = format!("{:?}", client.drain());
         let text = rig.core.sessions[0].transcript.text_since(0.0);
         assert_eq!(text.contains("was not passed on"), passed.is_none(), "{shown}");
+    }
+}
+
+/// Nor where a person starts another shell first.
+#[test]
+fn what_never_came_to_a_shell_that_is_replaced_is_said_to_be_lost() {
+    for typed in [true, false] {
+        let p = Persisted::new();
+        let mut rig = restart_tests::setup(&p, true);
+        *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+        let id = rig.attach_new().session();
+        holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+        if typed {
+            rig.core.input(&id, b"make\r".to_vec(), true);
+        }
+        let mut answer = restart_tests::restart(&mut rig, &id, None, "saved");
+        p.disk.flush();
+        while let Ok(command) = rig.rx.try_recv() {
+            rig.core.handle(command);
+        }
+        rig.emit(0, PtyEvent::Exited);
+        p.disk.flush();
+        holder(&rig, 0).goes(&mut rig);
+        assert!(answer.try_recv().unwrap().is_ok());
+        assert!(rig.list()[0].alive);
+        assert_eq!(rig.backend.births.lock().unwrap().len(), 2);
+        let text = rig.core.sessions[0].transcript.text_since(0.0);
+        assert_eq!(text.matches("was not passed on").count(), usize::from(typed), "{text}");
     }
 }
 

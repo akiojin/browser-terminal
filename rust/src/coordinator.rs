@@ -2719,6 +2719,11 @@ impl Core {
                 let session = &mut self.sessions[index];
                 let kept = session.kept.take();
                 session.generation = generation;
+                // (A page that knows this tab as one that goes on without
+                // the server knows it by the shell that never started.)
+                if std::mem::take(&mut session.kept_said) {
+                    session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+                }
                 let (cols, rows) = session.size;
                 worker.send(PtyOp::Resize(cols, rows));
                 // (A command meant for another directory is not typed here.)
