@@ -474,11 +474,13 @@ impl World {
     /// Start the product through the console entry, as a user would.
     fn start_host(&self, extra: &[(&str, &str)]) -> Host {
         let mut command = Command::new(self.install.join(CONSOLE_ENTRY));
+        let mut stdin = Stdio::null();
         // (Named, it is a window of its own whatever the default terminal is.
-        // What bt says goes there and is not in `Host::output`.)
+        // It passes on what is written there, and closes when its input ends.)
         if extra.contains(&WINDOW_CLOSES) {
             command = Command::new("conhost.exe");
             command.arg(self.install.join(CONSOLE_ENTRY));
+            stdin = Stdio::piped();
         }
         let mut child = command
             .arg("--config")
@@ -487,7 +489,7 @@ impl World {
             .envs(extra.iter().copied())
             .env_remove("BT_DEBUG_UPDATE_DIE_AT")
             .envs(extra.iter().copied())
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
