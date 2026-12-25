@@ -474,9 +474,11 @@ impl World {
     /// Start the product through the console entry, as a user would.
     fn start_host(&self, extra: &[(&str, &str)]) -> Host {
         let mut command = Command::new(self.install.join(CONSOLE_ENTRY));
-        #[cfg(windows)]
+        // (Named, it is a window of its own whatever the default terminal is.
+        // What bt says goes there and is not in `Host::output`.)
         if extra.contains(&WINDOW_CLOSES) {
-            std::os::windows::process::CommandExt::creation_flags(&mut command, 0x10); // CREATE_NEW_CONSOLE
+            command = Command::new("conhost.exe");
+            command.arg(self.install.join(CONSOLE_ENTRY));
         }
         let mut child = command
             .arg("--config")
@@ -2641,8 +2643,8 @@ $window = $k::GetConsoleWindow()
 [void]$k::FreeConsole()
 $name = New-Object System.Text.StringBuilder 100
 [void]$k::GetClassNameW($window, $name, 100)
-# (Windows Terminal has it: the window that is seen is another one.)
-if ($name.ToString() -ne 'ConsoleWindowClass') { exit 3 }
+# (A terminal has it: the window that is seen is another one.)
+if ($name.ToString() -ne 'ConsoleWindowClass') { [Console]::Error.WriteLine("window $window of class '$name'"); exit 3 }
 if (-not $k::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)) { exit 4 }
 exit 0
 "#,
@@ -2654,7 +2656,7 @@ exit 0
     let why = match ran.status.code() {
         Some(0) => return,
         Some(2) => "it has no console",
-        Some(3) => "it has no window of the classic console: set the default terminal to Windows Console Host for this test",
+        Some(3) => "it has no window of the classic console",
         _ => "it failed",
     };
     panic!("the window of {pid} was not closed: {why}\n{}", String::from_utf8_lossy(&ran.stderr));
