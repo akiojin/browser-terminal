@@ -775,8 +775,17 @@ fn launches_that_wait_for_their_turn_do_not_get_it_after_the_quit() {
     product.wait("the quit has not begun", RECLAIM, || !tab.shell.is_running());
     thread::sleep(Duration::from_secs(1));
     // (From here on each launch would take as long as this.)
+    // (Once the one that is on its way has gone on: a busy machine may take a
+    // while to look.)
+    let seats = fs::read_dir(product.area()).unwrap().flatten();
+    let mut seats = seats.filter(|seat| seat.file_name() != *tab.id && seat.path().join("secret").exists());
+    let going = seats.next().unwrap().path();
     fs::remove_file(&slow).unwrap();
-    thread::sleep(Duration::from_millis(150));
+    let until = Instant::now() + RECLAIM;
+    while going.exists() && !going.join("result").exists() {
+        assert!(Instant::now() < until, "{}", product.log());
+        thread::sleep(Duration::from_millis(1));
+    }
     let _ = fs::write(&slow, "");
     let (code, took) = product.ended();
     assert_eq!(code, 0);
