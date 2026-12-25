@@ -96,6 +96,11 @@ fn logon_sid() -> io::Result<String> {
     }
 }
 
+pub fn is_ending() -> bool {
+    // SAFETY: a plain query.
+    unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }
+}
+
 pub fn current() -> io::Result<Login> {
     Ok(Login {
         session: session()?,

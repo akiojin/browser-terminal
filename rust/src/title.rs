@@ -136,7 +136,7 @@ impl TitleTracker {
 /// A title as it is kept: its text (what is not UTF-8 is replaced),
 /// without control characters, without the blanks around it, and no
 /// longer than [`TITLE_MAX`] characters.
-fn clean(bytes: &[u8]) -> String {
+pub(crate) fn clean(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let shown: String = text.chars().filter(|c| !c.is_control()).collect();
     shown.trim().chars().take(TITLE_MAX).collect::<String>().trim_end().to_string()

@@ -4,7 +4,7 @@
 //! out. It has to notice that by itself, and must not take a lock, sleep,
 //! a disconnected remote desktop or the end of another login for it. Where
 //! the end cannot be noticed this says so, and nothing may be retained
-//! there. No product path calls this yet.
+//! there. Holders call this only where their host says so.
 //!
 //! What a message or a list of logins means is decided by plain functions
 //! in this file. The modules below only ask the system.
@@ -34,7 +34,12 @@ mod os {
     pub fn start(_: &Login, _: Call) -> Result<Stop, String> {
         Err(WHY.into())
     }
+    pub fn is_ending() -> bool {
+        false
+    }
 }
+#[path = "login/ending.rs"]
+pub mod ending;
 #[cfg(test)]
 #[path = "login/tests.rs"]
 mod tests;
@@ -78,6 +83,12 @@ pub enum Event {
     /// The watch itself broke. The login may well go on: never reap for
     /// this, but the end will not be noticed any more.
     Lost(String),
+}
+
+/// The system has begun to end this login, as far as can be asked. (On macOS
+/// it cannot.) The end can still be called off.
+pub fn is_ending() -> bool {
+    os::is_ending()
 }
 
 /// There is no watch: retention must not be enabled here.

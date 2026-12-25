@@ -1114,6 +1114,8 @@ pub struct Snapshot {
     pub held: Vec<String>,
     /// PTYs that nothing is wanted of once this is on disk.
     pub over: Vec<Link>,
+    /// No other one follows: another process goes on with what this says.
+    pub last: bool,
 }
 
 /// The other end of a PTY that a holder keeps.
@@ -1129,6 +1131,8 @@ impl std::fmt::Debug for Link {
 pub struct KeptSave {
     pub link: Link,
     pub place: recovery::Retained,
+    /// The state of its terminal there, if that is not on disk yet.
+    pub terminal: Option<crate::coordinator::follow::Recorded>,
 }
 
 impl Snapshot {

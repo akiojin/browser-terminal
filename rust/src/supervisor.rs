@@ -259,9 +259,7 @@ pub mod shutdown;
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod rollback;
 
-// BT-009 FR-51/52. Followed and recorded by the writer once it retains
-// seats; until then only the tests and the comparison build it.
-#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+// BT-009 FR-51/52. Only for the tabs whose PTY a holder keeps.
 pub mod terminal;
 
 // No ordinary startup or restore path calls the holder controller.
@@ -271,9 +269,18 @@ pub mod enable;
 pub mod holder;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod host;
-// BT-005 FR-22. The holder does not watch its login yet.
-#[cfg(any(test, all(debug_assertions, feature = "supervisor-lab")))]
+// BT-005 FR-22. A holder watches its login only where its host says so, and
+// no host does before that is proven on a real computer (`watches_login`).
+#[cfg(any(test, windows, target_os = "macos"))]
 pub mod login;
+
+/// Whether holders that this process starts end with their login. Only a build
+/// for the comparison can be told to.
+#[cfg(any(windows, target_os = "macos"))]
+fn watches_login() -> bool {
+    cfg!(all(feature = "supervisor-lab", debug_assertions))
+        && std::env::var_os("BT_DEBUG_WATCH_LOGIN").is_some_and(|v| v == "1")
+}
 pub mod identity;
 
 // `bt supervisor …` (BT-006 FR-30).

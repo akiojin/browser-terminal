@@ -23,14 +23,13 @@
 //! hold nothing. `tests/terminal-state.test.js` tries every mode there is and
 //! fails when the page begins to act on one that is not followed here.
 
-mod redraw;
+pub mod file;
 mod screen;
 mod state;
 #[cfg(test)]
 mod tests;
 
 pub mod hold;
-pub use redraw::Inexpressible;
 pub use state::{Difference, Item, State, STATE_MAX, VERSION};
 
 use screen::Screen;
@@ -65,6 +64,8 @@ pub enum Reason {
     Unlisted,
     /// The record contradicts itself.
     Damaged,
+    /// Nothing was recorded for this place.
+    NoRecord,
 }
 impl Reason {
     /// For the page, the CLI and the audit log; not a text for people.
@@ -77,7 +78,22 @@ impl Reason {
             Self::UnknownVersion => "unknown-version",
             Self::Unlisted => "unlisted-state",
             Self::Damaged => "damaged-record",
+            Self::NoRecord => "no-record",
         }
+    }
+    pub fn named(id: &str) -> Option<Self> {
+        [
+            Self::OutputGap,
+            Self::ImageSize,
+            Self::TooLarge,
+            Self::TooMuchWork,
+            Self::UnknownVersion,
+            Self::Unlisted,
+            Self::Damaged,
+            Self::NoRecord,
+        ]
+        .into_iter()
+        .find(|r| r.id() == id)
     }
 }
 
@@ -171,6 +187,37 @@ impl Follower {
         Ok(Self::over(state.to_screen()?, at))
     }
 
+    /// A new program's terminal in a tab that has a history: its page moved
+    /// what was on the screen there, and waits on the last row.
+    pub fn below(cols: u16, rows: u16, at: u64) -> Self {
+        let mut new = Self::new(cols, rows);
+        (new.at, new.safe) = (at, at);
+        if new.away.is_none() {
+            new.screen.cy = new.screen.rows - 1;
+        }
+        new
+    }
+
+    /// Nothing is known of it at `at`, until the program resets it.
+    pub fn unknown(cols: u16, rows: u16, at: u64, why: Reason) -> Self {
+        let mut new = Self::new(cols, rows);
+        (new.at, new.safe) = (at, at);
+        new.doubt_all(why);
+        new
+    }
+
+    /// The same after `recent`, the last of the output up to `end`: a sequence
+    /// that is open there is one for whoever goes on.
+    pub fn unknown_after(cols: u16, rows: u16, recent: &[u8], end: u64, why: Reason) -> Self {
+        // (Only its sequences count: the smallest screen costs least. A reset
+        // in there says too little, as the sizes since are not known.)
+        let mut new = Self::unknown(2, 1, end - recent.len() as u64, why);
+        new.feed(recent);
+        let screen = Self::unknown(cols, rows, end, why);
+        (new.screen, new.away, new.credit) = (screen.screen, screen.away, screen.credit);
+        new
+    }
+
     fn over(screen: Screen, at: u64) -> Self {
         Self {
             screen,
@@ -230,6 +277,11 @@ impl Follower {
     }
     pub fn safe(&self) -> u64 {
         self.safe
+    }
+
+    /// Whether [`Self::state`] has one (but for its size).
+    pub fn known(&self) -> bool {
+        self.away.is_none() && !self.screen.doubt.any()
     }
 
     /// The state at [`Self::safe`].
