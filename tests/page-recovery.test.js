@@ -298,9 +298,9 @@ async function open(options = {}) {
     const next = t.page.notes.slice(-1)[0] || "";
     eq([/now keep running/.test(next), t.page.notes.filter((n) => /not running/.test(n)).length], [!pane, pane ? 0 : 1], name + ": the rest with the next hello, and nothing twice");
   }
-  for (const typed of [false, true]) {
+  for (const pane of [false, true]) for (const typed of [false, true]) {
     // The same where "Try again" opens a tab that is on hold, and of no other tab.
-    const t = await open();
+    const t = await open({ pane });
     const on = { alive: false, held: "NO ANSWER" };
     t.server.refuse = true; t.server.cut(); t.server.resumable = null;
     await t.wait(1000);
@@ -310,10 +310,10 @@ async function open(options = {}) {
     await t.wait(20000);
     t.api.retryNow();
     await t.wait(1000);
-    t.choose("bbbb0002");
+    if (!pane) t.choose("bbbb0002"); // (A side pane stays with its tab.)
     await t.wait(1000);
-    const said = t.page.notes.slice(-2).map((n) => [/not sent/.test(n), /On hold: NO ANSWER/.test(n)]);
-    eq([t.connected(), said], ["bbbb0002", [[typed, true], [false, true]]], (typed ? "typed" : "nothing typed") + ", then a tab on hold: both are said, then only its own of the next");
+    const said = t.page.notes.slice(pane ? -1 : -2).map((n) => [/^What was typed .* not sent\./.test(n), /On hold: NO ANSWER/.test(n)]);
+    eq([t.connected(), said], [pane ? "aaaa0001" : "bbbb0002", pane ? [[typed, true]] : [[typed, true], [false, true]]], (pane ? "pane, " : "") + (typed ? "typed" : "nothing typed") + ", then a tab on hold: both are said, then only its own of the next");
   }
   {
     // A quit: the tab is there again with the next server, and its shell is another.
