@@ -156,9 +156,18 @@ directly. Humans can of course use it as a plain browser terminal too.
     the server, set the current `sessions.index.json` aside, copy the
     kept file in its place, and start the earlier version; tabs opened
     since then are not listed by it.
-- Sessions persist across server restarts: names, working directories and
-  history are restored from `sessions.json` in the config directory, with a
-  fresh shell per session.
+- On Windows and macOS, the programs in your tabs go on running while bt
+  restarts, updates itself or crashes. The page comes back to the same
+  tabs, and what the programs printed meanwhile is there. **Quit** in the
+  tray menu, a sign-out and a shutdown still end them; the tabs come back
+  with a fresh shell. A new install does this from the first tab (after a
+  switch from the Node version, from the first tab opened then). Coming
+  from v0.5.6 or older, the programs still end at that update and at the
+  one after it. To run the installer again over an existing bt, choose
+  **Quit** first, also before you install an older version by hand:
+  v0.5.6 and older would start a second shell for each tab.
+- Names, working directories and history are kept in the config directory
+  in any case, also where a program could not be kept.
 - The mouse reaches full-screen programs that ask for it (xterm mouse
   reports: clicks, drags, moves and the wheel), so what they draw can be
   clicked. Hold Shift to select text with the mouse instead.
@@ -269,13 +278,15 @@ builds launched directly can bypass the writer lock and run a job twice.
 If the directory is busy, quit the instance holding it before retrying.
 Do not remove the lock file.
 
-This build checks for PTY supervisor state before restoring sessions. It
-does not yet keep shells alive across server restarts. If it cannot verify
-the supervisor, the tray shows **Restore on hold**. Open the page to see
-which saved tabs are on hold. Unsaved work may also be running. The server
-accepts no terminal input and starts no shells. Quit this server, use the
-version that enabled retention to inspect the sessions and finish shutdown,
-then restart and reload the page. Keep the `pty-supervisor` directory intact.
+On Windows and macOS, the programs in your tabs run in a process of their
+own for each tab.
+While bt is not running, `browser-terminal supervisor list` shows those
+that go on without it, `supervisor stop <id>` ends one, and
+`supervisor quit` ends them all. If bt cannot tell what became of a
+terminal, it starts no second shell for it: the page shows which tabs
+wait and why. If the last **Quit** could not be confirmed, the tray shows
+**Restore on hold**.
+Leave the `pty-supervisor` directory in the config directory as it is.
 
 For a manual rollback, stop the installed host and run `browser-terminal update rollback` with the same config. Review the affected session count before typing `ROLLBACK`. Older versions may start the default shell. Saving there can drop assignments and reset numbers to 0 even after upgrading again, allowing stale commands that omit the number.
 
