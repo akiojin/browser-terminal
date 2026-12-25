@@ -142,6 +142,19 @@ pub fn set(place: &Place, install: &Path, on: bool) -> Result<Status, String> {
     status(place, install)
 }
 
+/// Whether the login starts the very program `program`: a loose copy that
+/// was registered by hand (Issue #249) starts at login although it has no
+/// fixed entry to register.
+pub fn starts(place: &Place, program: &Path) -> bool {
+    matches!(registry::read(place), Ok(Some(found)) if is_program(&found, program))
+}
+
+/// Whether the registered command `found` is `program` and nothing else.
+fn is_program(found: &str, program: &Path) -> bool {
+    let own = if cfg!(windows) { format!("\"{}\"", program.display()) } else { program.display().to_string() };
+    same_command(found, &own) || (cfg!(windows) && same_command(found, &program.display().to_string()))
+}
+
 /// Whether `found` — what is registered — is `own`, this install's
 /// entry. Windows compares paths without regard to case. Elsewhere the
 /// registration is a path, and it is the entry when it is that file:
@@ -473,8 +486,12 @@ pub fn run_command(args: &[String], install: Option<&Path>, place: &Place) -> (V
         _ => return (vec!["usage: browser-terminal autostart [on|off]".to_string()], 2),
     };
     let Some(install) = install else {
-        let line = "autostart: not an installed copy — there is no fixed entry to register (<install>/slots/<a|b|c>/browser-terminal)";
-        return (vec![line.to_string()], 1);
+        let mut lines = vec![format!("autostart: {}", crate::install::why_this_is_not_installed())];
+        // What the login starts is said all the same (Issue #249).
+        if let Ok(Some(found)) = registry::read(place) {
+            lines.push(format!("registered: {found}"));
+        }
+        return (lines, 1);
     };
     let result = match wanted {
         Some(on) => set(place, install, on),
@@ -823,6 +840,27 @@ mod macos_tests {
         if std::env::var_os("BT_DEBUG_AUTOSTART_KEY").is_none() {
             let agents = crate::config::home_dir().join("Library").join("LaunchAgents");
             assert_eq!(Place::for_this_build(), Place { key: agents.to_str().unwrap().to_string(), value: "com.browser-terminal".to_string() });
+        }
+    }
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::*;
+
+    /// Issue #249: a loose copy is what the login starts when it is the
+    /// whole of what is registered.
+    #[test]
+    fn the_registered_program_is_told_from_others() {
+        let program = std::env::current_exe().unwrap();
+        let spelled = program.parent().unwrap().join("..").join(program.parent().unwrap().file_name().unwrap()).join(program.file_name().unwrap());
+        let written = |path: &Path| if cfg!(windows) { format!("\"{}\"", path.display()) } else { path.display().to_string() };
+        assert!(is_program(&written(&program), &program));
+        if cfg!(unix) {
+            assert!(is_program(&written(&spelled), &program), "another spelling of the same file");
+        }
+        for other in [format!("{} --config x", written(&program)), format!("{} (not run at load)", written(&program)), written(program.parent().unwrap()), String::new()] {
+            assert!(!is_program(&other, &program), "{other}");
         }
     }
 }

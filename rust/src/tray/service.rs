@@ -41,6 +41,8 @@ pub struct Service {
     cfg_path: PathBuf,
     /// The install this product runs from, if it is an installed copy.
     install: Option<PathBuf>,
+    /// This program's own file: a loose copy can be what the login starts.
+    program: Option<PathBuf>,
     place: Place,
     state: Mutex<State>,
     icon: Mutex<Option<Icon>>,
@@ -99,6 +101,7 @@ impl Service {
         let service = Arc::new(Service {
             cfg_path,
             install,
+            program: std::env::current_exe().ok(),
             place,
             state: Mutex::new(state),
             icon: Mutex::new(None),
@@ -219,10 +222,14 @@ impl Service {
         let _one = self.reading.lock().unwrap();
         let cfg = config::load_existing(&self.cfg_path).ok().map(|loaded| loaded.cfg);
         let available = self.install.as_deref().is_some_and(|install| autostart::available(install).is_ok());
-        let registered = self
-            .install
-            .as_deref()
-            .is_some_and(|install| matches!(autostart::status(&self.place, install), Ok(autostart::Status::On)));
+        // A loose copy cannot change the registration, but the check mark
+        // says what is the case: the login may start this very program
+        // (Issue #249).
+        let registered = match (&self.install, &self.program) {
+            (Some(install), _) => matches!(autostart::status(&self.place, install), Ok(autostart::Status::On)),
+            (None, Some(program)) => autostart::starts(&self.place, program),
+            (None, None) => false,
+        };
         let experiments = cfg.as_ref().map(experiments::on).unwrap_or_default();
         self.experiments.send_if_modified(|on| std::mem::replace(on, experiments.clone()) != experiments);
         self.change(|state| {
@@ -501,7 +508,7 @@ impl Service {
                     let on = !matches!(autostart::status(&self.place, install), Ok(autostart::Status::On));
                     autostart::set(&self.place, install, on).map(|_| ())
                 }
-                None => Err("not an installed copy: there is no fixed entry to start at login".to_string()),
+                None => Err(crate::install::why_this_is_not_installed()),
             },
             ItemId::Channel => {
                 let rc = !self.state().rc;
@@ -774,6 +781,39 @@ mod tests {
         assert!(service.handle(ItemId::Open, None).await.is_err());
         service.handle(ItemId::Update, None).await.unwrap();
         assert_eq!(service.state().update, Update::Unavailable);
+    }
+
+    /// Issue #249: a loose copy that serves says so — Stop can be picked,
+    /// Start cannot —, and offers no update.
+    #[test]
+    fn a_loose_copy_that_serves_shows_a_running_server() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        service.serving(false);
+        let enabled = |id: ItemId| model::items(&service.state()).into_iter().find(|item| item.id == id).unwrap().enabled;
+        assert!(enabled(ItemId::Stop) && !enabled(ItemId::Start));
+        assert!(!enabled(ItemId::Update) && !enabled(ItemId::UpdateNow) && !enabled(ItemId::Autostart));
+        service.stopped();
+        assert!(!enabled(ItemId::Stop) && enabled(ItemId::Start));
+    }
+
+    /// Issue #249: … and when the login starts that very program, the
+    /// check mark says so, although the item cannot be picked.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn a_loose_copy_the_login_starts_is_shown_as_started_at_login() {
+        let f = Fixture::new();
+        let service = f.service(false);
+        assert!(!service.state().autostart);
+        let program = std::env::current_exe().unwrap();
+        let command = if cfg!(windows) { format!("\"{}\"", program.display()) } else { program.display().to_string() };
+        autostart::registry::write(&f.place, &command).unwrap();
+        service.read_settings();
+        assert!(service.state().autostart && !service.state().autostart_available);
+        // Another program under the name is not this one.
+        autostart::registry::write(&f.place, "/elsewhere/browser-terminal").unwrap();
+        service.read_settings();
+        assert!(!service.state().autostart);
     }
 
     /// Issue #238: the answer of a look is shown by the look the item

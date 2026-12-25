@@ -1243,7 +1243,7 @@ built binary itself.
   status` from a command line finds nobody.
 - The first check's delay and the interval are provisional.
 
-## Installing, and the switch from the Node version (BT-007 v5)
+## Installing, and the switch from the Node version (BT-007 v9)
 
 The installer is the product itself (`src/installer/`). The binary of a
 release carries the launcher's entries (`build.rs` builds `bt` / `btw` from
@@ -1416,6 +1416,15 @@ what it always writes).
    under the Node version is manual work.
 4. `node src/tray.js autostart on`, then `node src/tray.js start`, in the
    Node version's tree.
+
+To come back to the Rust version, run the switch again (`install
+--from-node <tree>`, FR-34): the record of the first switch does not stand in
+the way, an older version in the install is brought up on the way, and the
+Rust version restores the sessions the Node version saved last. (Step 1 above
+has to be done: with the entry still registered the installer says so and
+changes nothing.) What holds the port is stopped only where the system says
+that it is a `node` program — on Windows, all that listens on that port
+number, since the Node version's `stop` ends all of it.
 
 ### By hand
 

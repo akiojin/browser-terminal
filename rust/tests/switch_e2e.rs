@@ -279,6 +279,14 @@ impl World {
         }
     }
 
+    /// What the entry's own `autostart on` wrote: its path as the system has
+    /// it, which on macOS is not the one it was called by (`/var` is a link).
+    fn assert_the_entry_registered_itself(&self) {
+        let value = self.run_value().expect("a registration");
+        let real = |path: &str| fs::canonicalize(path.trim_matches('"')).unwrap_or_else(|e| panic!("{path}: {e}"));
+        assert_eq!(real(&value), real(&self.entry_command()));
+    }
+
     fn record(&self) -> Option<progress::Record> {
         progress::read(&self.install).unwrap()
     }
@@ -565,12 +573,15 @@ fn a_first_install_sends_a_serving_node_version_that_reports_its_pid_to_the_swit
     let pid = world.node_server().expect("the Node version's server").pid;
     // (The stand-in says it of itself, also to this test.)
     assert_eq!(world.request("/version").unwrap().json().unwrap()["pid"].as_u64(), Some(pid as u64));
+    let data = tree(&world.config_dir);
     let (code, said) = world.install(&[], &[]);
     assert_eq!(code, Some(1), "{said}");
     assert!(said.contains("the Node version of browser-terminal") && said.contains(&format!("pid {pid}")) && said.contains("--from-node"), "{said}");
     assert!(!said.contains("another install") && !said.contains("--dir") && said.contains("Nothing was changed."), "{said}");
     assert!(!world.install.exists(), "nothing was placed");
     world.assert_node_as_before(&None);
+    assert_eq!(world.node_server().map(|server| server.pid), Some(pid), "the same process still serves");
+    assert!(tree(&world.config_dir) == data, "the configuration and the saved sessions are as they were");
 
     // And that way on works.
     let (code, said) = world.switch(&[]);
@@ -658,7 +669,9 @@ fn switch_inside_node(reports_pid: bool) {
     // Otherwise the prompt must explain how to resume before asking.
     #[cfg(target_os = "macos")]
     inside("no-lsof", true);
-    assert_eq!(world.record(), Some(record));
+    // (Up to the plan the steps are gone through again.)
+    let again = world.record().unwrap();
+    assert_eq!((again.reached, again.initial, again.backup), (record.reached, record.initial, None));
 
     // The same command outside the session completes the switch.
     let (code, said) = world.switch(&[]);
@@ -878,6 +891,29 @@ fn a_server_the_node_versions_stop_misses_is_ended_and_the_older_agent_is_set_as
     assert_eq!(fs::read_to_string(kept).unwrap(), older);
     assert_eq!(fs::read_to_string(renamed).unwrap(), "an old copy");
     assert_eq!(tree(&world.node_tree), node_tree_before);
+}
+
+/// macOS: the tree was renamed while its server runs. Neither the Node
+/// version's `stop` nor the installer finds that server by the tree's path: it
+/// is named, to be ended by hand, and then the switch goes through.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_server_started_from_the_trees_former_place_is_named_to_be_ended() {
+    let mut world = World::with_node_data();
+    world.node_running_and_registered();
+    let now = world.root.join("moved tree");
+    fs::rename(&world.node_tree, &now).unwrap();
+    world.node_tree = now;
+    let server = world.node_server().unwrap();
+    let (code, said) = world.switch(&[("NODE_STUB_STOP_DOES_NOTHING", "1")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&format!("pid {}", server.pid)) && said.contains("end it yourself, then run the same command again"), "{said}");
+    assert_eq!(world.node_server(), Some(server.clone()));
+    server.kill();
+    wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
 }
 
 /// macOS: what holds the port and is not this tree's server is not
@@ -1303,6 +1339,989 @@ fn a_product_that_is_not_this_installs_is_never_ended() {
     assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
 }
 
+// ---- a loose copy the login starts (Issue #249; BT-007 FR-30 – FR-32) ----
+
+impl World {
+    /// The machine Issue #249 was found on: `product` is the single file
+    /// `<install>/browser-terminal`, the login starts that file, and it
+    /// serves the two sessions of the store. There are no slots, no entry
+    /// and no selection record.
+    fn with_loose(product: &Path) -> (World, PathBuf) {
+        let world = World::with_node_data();
+        fs::create_dir_all(&world.install).unwrap();
+        let file = world.install.join(layout::PRODUCT_FILE);
+        fs::copy(product, &file).unwrap();
+        registry::write(&world.place(), &World::command_of(&file)).unwrap();
+        (world, file)
+    }
+
+    fn command_of(file: &Path) -> String {
+        if cfg!(windows) { format!("\"{}\"", file.display()) } else { file.display().to_string() }
+    }
+
+    /// Start the loose copy as the login does: the file, no arguments.
+    fn start_loose(&self, file: &Path, version: &str) -> u32 {
+        let mut started = Command::new(file).envs(self.env()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+        std::thread::spawn(move || started.wait());
+        let pid = self.wait_serving(version);
+        // (It says its version before the sessions are back.)
+        wait_for("the sessions", Duration::from_secs(30), || self.request("/sessions").is_some_and(|reply| reply.status == 200));
+        assert_eq!(self.sessions(), ["sess0001", "sess0002"]);
+        pid
+    }
+
+    /// The state every completed move ends in.
+    fn assert_lifted(&self, file: &Path, product: &Path, what: &str) {
+        assert_eq!(self.serving().map(|(version, _)| version).as_deref(), Some(browser_terminal::VERSION), "{what}");
+        assert_eq!(self.sessions(), ["sess0001", "sess0002"], "{what}: the sessions, under their ids");
+        assert_eq!(self.run_value(), Some(self.entry_command()), "{what}: the login starts the fixed entry");
+        assert_eq!(fs::read(file).ok(), fs::read(product).ok(), "{what}: the loose file is as it was");
+        let confirmed = selection::read(&self.install).unwrap().confirmed();
+        assert!(self.slot_holds(confirmed, Path::new(PRODUCT)), "{what}");
+    }
+}
+
+/// The older single binary, serving and registered: the installer of a newer
+/// version moves it into an install and brings that up — with consent, and
+/// without a word of the Node version.
+#[test]
+fn a_loose_copy_that_serves_is_moved_into_an_install_with_its_sessions() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (world, file) = World::with_loose(&older);
+    let old_pid = world.start_loose(&file, OLDER);
+    let registration = world.run_value();
+
+    // Without consent: it serves on, and the login starts what it started.
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("not confirmed") && !said.contains("Node") && !said.contains("--from-node"), "{said}");
+    assert_eq!(world.serving(), Some((OLDER.to_string(), old_pid)));
+    assert_eq!(world.run_value(), registration);
+    // Not with the registration left to it either.
+    let (code, said) = world.install(&["--yes", "--no-autostart"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("--no-autostart"), "{said}");
+
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains(&format!("{OLDER} → {}", browser_terminal::VERSION)) && !said.contains("Node"), "{said}");
+    world.assert_lifted(&file, &older, "moved");
+    wait_for("the loose copy to be gone", Duration::from_secs(10), || !world.still_runs(old_pid));
+    // Its version is the one before: the way back.
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a");
+    assert!(world.slot_holds(Slot::A, &older));
+    // What the login started is kept.
+    let kept: Vec<_> = fs::read_dir(world.install.join("backups").join("login-registrations")).unwrap().flatten().collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(String::from_utf8_lossy(&fs::read(kept[0].path()).unwrap()).contains(layout::PRODUCT_FILE));
+
+    // Again: an install like any other.
+    let (_, pid) = world.serving().unwrap();
+    let (code, again) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{again}");
+    assert!(again.contains(&format!("install: already serving (pid {pid})")), "{again}");
+}
+
+/// Stopped: its version is asked of the file, and the install is started.
+#[test]
+fn a_loose_copy_that_is_stopped_is_moved_into_an_install_and_started() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (world, file) = World::with_loose(&older);
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, &older, "stopped");
+}
+
+/// A move that fails goes back to the version before; one that is cut off
+/// anywhere is run again. Until the end the login starts the loose copy.
+#[test]
+fn a_loose_copys_move_that_fails_or_is_cut_off_can_be_run_again() {
+    for (variable, point) in [
+        ("BT_DEBUG_SWITCH_FAIL_AT", "upgrade-stopped"),
+        ("BT_DEBUG_SWITCH_FAIL_AT", "loose-register"),
+        ("BT_DEBUG_SWITCH_DIE_AT", "loose-placed"),
+        ("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed"),
+        ("BT_DEBUG_SWITCH_DIE_AT", "upgrade-stopped"),
+        ("BT_DEBUG_SWITCH_DIE_AT", "loose-serving"),
+    ] {
+        let world = World::with_node_data();
+        let older = world.versioned(OLDER);
+        let (world, file) = World::with_loose(&older);
+        world.start_loose(&file, OLDER);
+        let (code, said) = world.install(&["--yes"], &[(variable, point)]);
+        assert_eq!(code, Some(if variable.ends_with("DIE_AT") { 97 } else { 1 }), "{point}: {said}");
+        assert_eq!(world.run_value(), Some(World::command_of(&file)), "{point}: the login starts the loose copy still");
+        if (variable, point) == ("BT_DEBUG_SWITCH_FAIL_AT", "upgrade-stopped") {
+            assert!(said.contains(&format!("version {OLDER} serves again")), "{point}: {said}");
+            world.wait_serving(OLDER);
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{point}");
+        }
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        world.assert_lifted(&file, &older, point);
+    }
+}
+
+/// The way out a loose copy names itself: its own file run with `install`.
+#[test]
+fn a_loose_copy_is_its_own_installer() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    world.start_loose(&file, browser_terminal::VERSION);
+    let said = world.request("/update/status").and_then(|reply| reply.json()).unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(said.contains(layout::PRODUCT_FILE) && said.ends_with("\" install"), "{said}");
+
+    let (code, said) = world.install_by(&file, &["--yes"], &[("BT_DEBUG_SWITCH_FAIL_AT", "loose-stopped")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("serves again"), "{said}");
+    assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+    assert_eq!(world.run_value(), Some(World::command_of(&file)));
+
+    let (code, said) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "itself");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-");
+}
+
+/// Never down.
+#[test]
+fn a_loose_copy_of_a_newer_version_is_left_alone() {
+    let world = World::with_node_data();
+    let newer = world.versioned(NEWER);
+    let (world, file) = World::with_loose(&newer);
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("newer") && said.contains("Nothing was changed.") && !said.contains("Node"), "{said}");
+    assert_eq!(world.run_value(), Some(World::command_of(&file)));
+    assert_eq!(fs::read_dir(&world.install).unwrap().count(), 1, "nothing was placed");
+}
+
+/// The name proves nothing: a registered program that is not the product is
+/// neither started nor replaced.
+#[test]
+fn a_program_that_only_has_the_products_name_is_not_started() {
+    let world = World::with_node_data();
+    let other = world.root.join("other");
+    let started = world.root.join("started");
+    fs::write(&other, format!("#!/bin/sh\ntouch '{}'\n", started.display())).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let (world, file) = World::with_loose(&other);
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Nothing was changed."), "{said}");
+    assert!(!started.exists(), "it was started");
+    assert_eq!(world.run_value(), Some(World::command_of(&file)));
+    assert_eq!(fs::read_dir(&world.install).unwrap().count(), 1);
+}
+
+/// An install that is there already and is not this move's: with the loose
+/// copy serving, a failure could go back to neither. Nothing is stopped, and
+/// the way out that is named works.
+#[test]
+fn a_loose_copy_is_not_moved_into_another_versions_install() {
+    // (The very version of the installer, or an older one, installed but not
+    // registered.)
+    for installed in [browser_terminal::VERSION, OLDER] {
+        let world = World::with_node_data();
+        let loose = world.versioned(if installed == OLDER { "0.0.2" } else { OLDER });
+        let running = if installed == OLDER { "0.0.2" } else { OLDER };
+        let in_slot = if installed == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let (world, file) = World::with_loose(&loose);
+        let slot = layout::product_path(&world.install, Slot::A);
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        fs::copy(&in_slot, &slot).unwrap();
+        fs::write(world.install.join(selection::FILE_NAME), "a\n\n").unwrap();
+        let record = selection::read(&world.install).expect("a record").to_string();
+        let pid = world.start_loose(&file, running);
+
+        let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_FAIL_AT", "upgrade-stopped")]);
+        assert_eq!(code, Some(1), "{installed}: {said}");
+        assert_eq!(world.serving(), Some((running.to_string(), pid)), "{installed}: {said}");
+        assert!(said.contains("--dir") && said.contains("Nothing was changed.") && !said.contains("Node"), "{installed}: {said}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), record, "{installed}");
+        assert_eq!(world.run_value(), Some(World::command_of(&file)), "{installed}");
+
+        let mut world = world;
+        world.install = world.root.join("an install of its own");
+        let (code, said) = world.install(&["--yes"], &[]);
+        assert_eq!(code, Some(0), "{installed}: {said}");
+        world.assert_lifted(&file, &loose, installed);
+    }
+}
+
+/// Declined on a run after one that was cut off: the version before serves
+/// on, and the record stays as the first run left it.
+#[test]
+fn a_move_declined_after_a_cut_off_run_changes_nothing() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (world, file) = World::with_loose(&older);
+    let pid = world.start_loose(&file, OLDER);
+    let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
+    assert_eq!(code, Some(97), "{said}");
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(world.serving(), Some((OLDER.to_string(), pid)), "{said}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a", "{said}");
+}
+
+/// An older install serves, and the login starts a loose copy of this
+/// version: that copy's own `install`, cut off, is completed by a second run.
+#[test]
+fn a_loose_copy_next_to_a_serving_older_install_is_completed_by_a_second_run() {
+    let (world, old, _) = World::with_installed(OLDER);
+    let file = world.install.join(layout::PRODUCT_FILE);
+    fs::copy(PRODUCT, &file).unwrap();
+    registry::write(&world.place(), &World::command_of(&file)).unwrap();
+    // Declined: the record is as it was.
+    let (code, said) = world.install_by(&file, &[], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(selection::read(&world.install).unwrap().to_string(), "a/-", "{said}");
+    let (code, said) = world.install_by(&file, &["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
+    assert_eq!(code, Some(97), "{said}");
+    let (code, said) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "second run");
+    assert!(world.slot_holds(Slot::A, &old));
+}
+
+/// The product registered with more than its path: not taken over, not
+/// called the Node version, and not sent back and forth.
+#[test]
+fn a_product_registered_with_arguments_is_named_as_what_it_is() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    let command = format!("{} --config {}", World::command_of(&file), world.config().display());
+    registry::write(&world.place(), &command).unwrap();
+    let registered = world.run_value();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("the Rust version of browser-terminal as") && said.contains("without --from-node"), "{said}");
+        assert!(!said.contains("the Node version is registered") && said.contains("Nothing was changed."), "{said}");
+        assert_eq!(world.run_value(), registered);
+    }
+}
+
+/// So is one under the name a release gives its file.
+#[test]
+fn a_product_registered_under_another_file_name_is_named_as_what_it_is() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    let downloaded = world.root.join(if cfg!(windows) { "browser-terminal-0.5.6-x.exe" } else { "browser-terminal-0.5.6-x" });
+    fs::rename(&file, &downloaded).unwrap();
+    registry::write(&world.place(), &World::command_of(&downloaded)).unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("the Rust version of browser-terminal as") && said.contains("without --from-node") && said.contains("Nothing was changed."), "{said}");
+        assert!(!layout::product_path(&world.install, Slot::A).exists(), "nothing was placed");
+    }
+}
+
+/// What a registration that is not taken over leads to where an older install
+/// is there already: that is brought up, the login is left alone (FR-22), and
+/// both are said.
+#[test]
+fn an_install_brought_up_with_nothing_registered_says_how_to_turn_that_on() {
+    let (world, _, _) = World::with_installed(OLDER);
+    registry::remove(&world.place()).unwrap();
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(world.run_value(), None);
+    let how = said.lines().find(|line| line.contains("start at login: off")).unwrap_or_else(|| panic!("{said}"));
+    let entry = how.split('"').nth(1).unwrap();
+    let ran = Command::new(entry).args(["autostart", "on"]).envs(world.env()).stdin(Stdio::null()).output().unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    world.assert_the_entry_registered_itself();
+    // Said only where it is so.
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("start at login: off"), "{said}");
+}
+
+/// An older install serves, the login starts a loose copy that is older
+/// still, and the run is cut off when nobody serves any more: there is
+/// nothing to go back to, and a second run goes on.
+#[test]
+fn a_run_cut_off_after_the_stop_of_an_older_install_is_completed_by_a_second_run() {
+    let (world, old, _) = World::with_installed(OLDER);
+    let loose = world.versioned("0.0.2");
+    let file = world.root.join("loose").join(layout::PRODUCT_FILE);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::copy(&loose, &file).unwrap();
+    registry::write(&world.place(), &World::command_of(&file)).unwrap();
+    let (code, said) = world.install(&["--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-stopped")]);
+    assert_eq!(code, Some(97), "{said}");
+    assert_eq!(world.serving(), None);
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(!said.contains("still serves"), "{said}");
+    world.assert_lifted(&file, &loose, "second run");
+    assert!(world.slot_holds(Slot::A, &old));
+}
+
+/// The loose copy is alive and does not answer on the configured port. It has
+/// the data, so the new version could not start: nothing is placed.
+#[test]
+fn a_loose_copy_that_is_alive_without_serving_is_to_be_quit_first() {
+    let world = World::with_node_data();
+    let older = world.versioned(OLDER);
+    let (mut world, file) = World::with_loose(&older);
+    let pid = world.start_loose(&file, OLDER);
+    let port = unused_port();
+    let config = fs::read_to_string(world.config()).unwrap();
+    fs::write(world.config(), config.replace(&format!("port = {}", world.port), &format!("port = {port}"))).unwrap();
+    world.port = port;
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Quit") && said.contains("Nothing was changed.") && !said.contains("Node"), "{said}");
+    assert_eq!(fs::read_dir(&world.install).unwrap().count(), 1, "nothing was placed");
+    World::kill(pid);
+    wait_for("the loose copy to be gone", Duration::from_secs(10), || !world.still_runs(pid));
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, &older, "quit first");
+}
+
+/// The Node version is registered, and a loose Rust copy serves that the login
+/// does not start: both ways say to quit it, and then the switch goes on.
+#[test]
+fn a_loose_copy_that_serves_in_the_node_versions_place_is_to_be_quit_first() {
+    for version in [OLDER, browser_terminal::VERSION] {
+        let world = World::with_node_data();
+        let product = if version == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let (world, file) = World::with_loose(&product);
+        registry::remove(&world.place()).unwrap();
+        world.node(&["autostart", "on"]);
+        let registered = world.run_value();
+        let pid = world.start_loose(&file, version);
+        let tree = world.node_tree.to_string_lossy().into_owned();
+        for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+            let (code, said) = world.install(args, &[]);
+            assert_eq!(code, Some(1), "{version}: {said}");
+            assert!(said.contains("Quit it first") && said.contains("Nothing was changed.") && !said.contains("--from-node"), "{version}: {said}");
+            assert_eq!(world.serving(), Some((version.to_string(), pid)), "{version}");
+            assert_eq!(world.run_value(), registered, "{version}");
+        }
+    }
+}
+
+/// A copy that serves and is not what the login starts: the way out it names
+/// begins with the step the installer asks for.
+#[test]
+fn an_unregistered_loose_copy_says_to_quit_it_first() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    registry::remove(&world.place()).unwrap();
+    world.start_loose(&file, browser_terminal::VERSION);
+    let said = world.request("/update/status").and_then(|reply| reply.json()).unwrap()["reason"].as_str().unwrap().to_string();
+    assert!(said.contains("quit this browser-terminal") && said.ends_with("\" install"), "{said}");
+    let (code, refused) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(1), "{refused}");
+    assert!(refused.contains("stop it first"), "{refused}");
+    world.kill_rust();
+    let (code, said) = world.install_by(&file, &["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "quit first");
+}
+
+/// A Node tree is named, but the login starts the loose Rust copy: nothing
+/// is said that would take that copy down.
+#[test]
+fn a_node_tree_next_to_a_loose_copy_does_not_take_the_copy_down() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    fs::remove_file(world.node_tree.join("src").join("tray.js")).unwrap();
+    fs::write(world.node_tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
+    fs::create_dir_all(world.node_tree.join("scripts")).unwrap();
+    fs::write(world.node_tree.join("scripts").join("install-service.js"), "").unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&*file.to_string_lossy()) && said.contains("without --from-node") && !said.contains("uninstall"), "{said}");
+}
+
+/// macOS: the Node version's older agent next to the loose copy. Both ways
+/// say the same, and doing it leads on.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_node_versions_older_agent_next_to_a_loose_copy_is_no_dead_end() {
+    let (world, file) = World::with_loose(Path::new(PRODUCT));
+    fs::write(world.older_agent(), "<plist/>").unwrap();
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    for args in [&["--yes"][..], &["--from-node", &tree, "--yes"][..]] {
+        let (code, said) = world.install(args, &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&*world.older_agent().to_string_lossy()) && said.contains("without --from-node") && !said.contains("with --from-node"), "{said}");
+    }
+    fs::rename(world.older_agent(), world.root.join("aside.plist")).unwrap();
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_lifted(&file, Path::new(PRODUCT), "the older agent out of the way");
+}
+
+/// Node 0.2.0 has no `src/tray.js`: said as what it is, with what to do.
+#[test]
+fn a_node_version_without_a_command_line_is_named_and_left_alone() {
+    let world = World::with_node_data();
+    fs::remove_file(world.node_tree.join("src").join("tray.js")).unwrap();
+    fs::write(world.node_tree.join("package.json"), r#"{"name":"browser-terminal","version":"0.2.0"}"#).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    // (The tree has no script to take it down, and nothing is registered.)
+    assert!(said.contains("Node version 0.2.0") && !said.contains("install-service.js") && said.contains("Nothing was changed."), "{said}");
+    assert!(!world.install.exists(), "nothing was placed");
+}
+
+// ---- back to the Node version, and to the Rust version again (Issue #406; BT-007 FR-34) ----
+
+impl World {
+    /// A completed switch, and then the way back (FR-18, `README.md`): the
+    /// entry's registration taken away, the Rust version ended, the Node
+    /// version registered (`registered`) and started (`serving`).
+    fn back_to_node(registered: bool, serving: bool, extra: &[(&str, &str)]) -> World {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{said}");
+        world.assert_switched();
+        registry::remove(&world.place()).unwrap();
+        world.kill_rust();
+        world.node_again(registered, serving, extra);
+        world
+    }
+
+    fn node_again(&self, registered: bool, serving: bool, extra: &[(&str, &str)]) {
+        if registered {
+            self.node(&["autostart", "on"]);
+        }
+        if serving {
+            self.node_with(&["start"], extra);
+            assert!(self.node_server().is_some());
+        }
+    }
+
+    /// The entry for a terminal, `bt <words>`.
+    fn bt(&self, words: &[&str]) {
+        let bt = self.install.join(if cfg!(windows) { "bt.exe" } else { "bt" });
+        let ran = Command::new(bt).args(words).envs(self.env()).stdin(Stdio::null()).output().unwrap();
+        assert!(ran.status.success(), "bt {words:?}: {}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    }
+
+    /// `install` names the switch as the way on, and changes nothing.
+    fn assert_sent_to_the_switch(&self, what: &str) {
+        let before = (self.run_value(), self.request("/version").map(|reply| reply.body));
+        let (code, said) = self.install(&["--yes"], &[]);
+        assert_eq!(code, Some(1), "{what}: {said}");
+        assert!(said.contains("--from-node <its tree>") && said.contains("Nothing was changed."), "{what}: {said}");
+        assert_eq!((self.run_value(), self.request("/version").map(|reply| reply.body)), before, "{what}");
+    }
+}
+
+/// The user went back to the Node version after a completed switch: what the
+/// installer names as the way on — the switch — is one. It said "the switch is
+/// complete; there is nothing to do".
+#[test]
+fn after_going_back_to_the_node_version_the_switch_is_made_again() {
+    let pid: &[(&str, &str)] = &[("NODE_STUB_REPORT_PID", "1")];
+    for (what, registered, serving, extra) in [
+        ("registered and serving", true, true, &[][..]),
+        ("registered and serving, with its pid", true, true, pid),
+        ("registered, stopped", true, false, &[][..]),
+        ("serving only", false, true, &[][..]),
+    ] {
+        let world = World::back_to_node(registered, serving, extra);
+        // What the Node version saved since is what counts.
+        let store = STORE.replace("\"build\"", "\"since then\"");
+        fs::write(world.store(), &store).unwrap();
+        world.assert_sent_to_the_switch(what);
+
+        // Without the consent the Node version stays, where it serves.
+        if serving {
+            let tree = world.node_tree.to_string_lossy().into_owned();
+            let (code, said) = world.install(&["--from-node", &tree], &[]);
+            assert_eq!(code, Some(1), "{what}: {said}");
+            assert!(said.contains("not confirmed") && world.node_server().is_some(), "{what}: {said}");
+        }
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{what}: {said}");
+        world.assert_switched();
+        let copy = world.record().unwrap().backup.expect("the copy of the store");
+        assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), store, "{what}");
+        let list = String::from_utf8(world.request("/sessions").unwrap().body).unwrap();
+        assert!(list.contains("since then"), "{what}: {list}");
+
+        // And complete again.
+        let (code, again) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{what}: {again}");
+        assert!(again.contains("the switch is complete"), "{what}: {again}");
+    }
+}
+
+/// The fixed entry is still registered, and the Node version serves.
+#[test]
+fn a_node_version_that_serves_next_to_the_registered_entry_is_switched_from() {
+    let world = World::with_node_data();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.kill_rust();
+    world.node_again(false, true, &[]);
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+    world.assert_sent_to_the_switch("the entry registered");
+    // The Node version's own commands would act on the entry's registration:
+    // it is to be taken away first, by the entry's own command.
+    let node = world.node_server();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    let bt = world.install.join(if cfg!(windows) { "bt.exe" } else { "bt" });
+    assert!(said.contains(&format!("\"{}\" autostart off", bt.display())) && said.contains("Nothing was changed."), "{said}");
+    assert_eq!((world.run_value(), world.node_server()), (Some(world.entry_command()), node));
+    world.bt(&["autostart", "off"]);
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
+/// The Rust version serves, and the Node version is registered: nothing is
+/// ended, and the way out that is named is one.
+#[test]
+fn a_node_registration_left_next_to_the_serving_rust_version_is_named_with_the_way_out() {
+    // Installed: older, this very product, newer, another build of this version.
+    for (version, installer) in [(OLDER, true), (browser_terminal::VERSION, false), (NEWER, true), (browser_terminal::VERSION, true)] {
+        let world = World::with_node_data();
+        let by = if installer { world.versioned(version) } else { PathBuf::from(PRODUCT) };
+        let (code, said) = world.install_by(&by, &[], &[]);
+        assert_eq!(code, Some(0), "{version}: {said}");
+        let pid = world.wait_serving(version);
+        world.node(&["autostart", "on"]);
+        world.assert_sent_to_the_switch(version);
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(1), "{version}: {said}");
+        assert!(said.contains("already serves") && said.contains("autostart on") && !said.contains("autostart off"), "{version}: {said}");
+        world.bt(&["autostart", "on"]);
+        world.assert_the_entry_registered_itself();
+        assert_eq!(world.serving(), Some((version.to_string(), pid)), "{version}: it serves on, the same process");
+    }
+}
+
+/// The install holds an older version than the installer: brought up on the
+/// way. Cut off anywhere, the switch is completed by another run.
+#[test]
+fn a_switch_made_again_brings_an_older_install_up() {
+    for point in ["", "checked", "upgrade-placed", "upgrade-committed", "placed", "stopping-node", "node-stopped", "unregistered"] {
+        let (world, older, _) = World::with_installed(OLDER);
+        registry::remove(&world.place()).unwrap();
+        world.kill_any();
+        world.node_running_and_registered();
+        if !point.is_empty() {
+            let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+            assert_eq!(code, Some(97), "{point}: {said}");
+        }
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(browser_terminal::VERSION), "{point}");
+        assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{point}");
+        assert_eq!(world.run_value(), Some(world.entry_command()), "{point}");
+        assert_eq!(selection::read(&world.install).unwrap().to_string(), "b/a", "{point}");
+        assert!(world.slot_holds(Slot::A, &older) && world.slot_holds(Slot::B, Path::new(PRODUCT)), "{point}");
+    }
+}
+
+/// It holds a newer one: nothing is changed, and that version's own file,
+/// which is named, makes the switch.
+#[test]
+fn a_switch_to_an_install_of_a_newer_version_names_that_versions_own_file() {
+    let (world, newer, _) = World::with_installed(NEWER);
+    registry::remove(&world.place()).unwrap();
+    world.kill_any();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    let installed = layout::product_path(&world.install, Slot::A);
+    assert!(said.contains(NEWER) && said.contains("Nothing was changed.") && said.contains(&format!("\"{}\" install --dir", installed.display())), "{said}");
+    world.assert_node_as_before(&registration);
+    assert_eq!(world.record(), None);
+
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    let (code, said) = world.install_by(&installed, &["--from-node", &tree, "--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(NEWER));
+    assert!(world.slot_holds(Slot::A, &newer));
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+}
+
+/// Where the Rust version was in use, what holds the port is not taken for
+/// the Node version because it answers: this test's own process stays. Once
+/// it is gone, the switch goes through.
+#[test]
+fn what_is_not_seen_to_be_the_node_version_is_not_stopped_by_a_switch_made_again() {
+    let world = World::back_to_node(true, false, &[]);
+    let registration = world.run_value();
+    let listener = TcpListener::bind(("127.0.0.1", world.port)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let serving = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            while !over.load(Ordering::Relaxed) {
+                if let Ok((mut asked, _)) = listener.accept() {
+                    use std::io::{Read, Write};
+                    let _ = asked.set_nonblocking(false);
+                    let _ = asked.set_read_timeout(Some(Duration::from_secs(2)));
+                    let _ = asked.read(&mut [0u8; 4096]);
+                    let _ = asked.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nunrelated");
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("not seen to be the Node version") && said.contains("switch_e2e") && said.contains("Nothing was changed."), "{said}");
+    assert_eq!(world.run_value(), registration);
+    assert_eq!(world.record().map(|record| record.reached), Some(Reached::Done), "no new switch was begun");
+    over.store(true, Ordering::Relaxed);
+    serving.join().unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+}
+
+/// The product is alive and does not serve on the port the Node version has
+/// now: it holds the data. Said before the Node version is stopped.
+#[test]
+fn a_rust_version_alive_without_serving_is_to_be_quit_before_the_switch() {
+    let mut world = World::with_node_data();
+    let (code, said) = world.install(&[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    let pid = world.rust_pid();
+    registry::remove(&world.place()).unwrap();
+    // (It serves on the port it started with.)
+    let port = unused_port();
+    let config = fs::read_to_string(world.config()).unwrap();
+    fs::write(world.config(), config.replace(&format!("port = {}", world.port), &format!("port = {port}"))).unwrap();
+    world.port = port;
+    world.node_running_and_registered();
+    let node = world.node_server();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Quit it") && said.contains("Nothing was changed."), "{said}");
+    assert_eq!(world.node_server(), node, "the Node version was not stopped");
+    assert!(world.still_runs(pid));
+    World::kill(pid);
+    wait_for("the product to be gone", Duration::from_secs(20), || !world.still_runs(pid));
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
+/// A switch that was begun — declined, or cut off after the stop — and goes
+/// on with an installer of another version: the older of the two is brought
+/// up, the newer one is named, and either way it is completed.
+#[test]
+fn a_switch_begun_by_another_version_is_completed() {
+    for point in ["planned", "node-stopped", "serving"] {
+        for (first, second) in [(OLDER, browser_terminal::VERSION), (NEWER, browser_terminal::VERSION)] {
+            let what = format!("{point}, {first} then {second}");
+            let world = World::with_node_data();
+            let begun_by = world.versioned(first);
+            world.node_running_and_registered();
+            let tree = world.node_tree.to_string_lossy().into_owned();
+            let args = ["--from-node", &tree, "--yes"];
+            let (code, said) = world.install_by(&begun_by, &args, &[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+            assert_eq!(code, Some(97), "{what}: {said}");
+            let (mut code, mut said) = world.switch(&[]);
+            if first == NEWER {
+                assert_eq!(code, Some(1), "{what}: {said}");
+                let installed = layout::product_path(&world.install, Slot::A);
+                assert!(said.contains(&format!("\"{}\" install --dir", installed.display())), "{what}: {said}");
+                (code, said) = world.install_by(&installed, &args, &[]);
+            } else if point == "serving" {
+                assert_eq!(code, Some(1), "{what}: {said}");
+                assert!(said.contains("run the same command again") && !said.contains("The Node version is running"), "{what}: {said}");
+                world.kill_any();
+                (code, said) = world.switch(&[]);
+            }
+            assert_eq!(code, Some(0), "{what}: {said}");
+            let version = if first == NEWER { NEWER } else { browser_terminal::VERSION };
+            assert_eq!(world.serving().map(|(version, _)| version).as_deref(), Some(version), "{what}");
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{what}");
+            assert_eq!(world.run_value(), Some(world.entry_command()), "{what}");
+        }
+    }
+}
+
+/// A switch that was begun with the Node version stopped, or got as far as
+/// the login, and the Node version has been in use since: how things are now
+/// is what a failure goes back to.
+#[test]
+fn a_failure_after_the_node_version_was_used_again_goes_back_to_it() {
+    for (point, serving) in [("planned", false), ("switching", true)] {
+        let world = World::with_node_data();
+        world.node_again(true, serving, &[]);
+        let registration = world.run_value();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{point}: {said}");
+        if serving {
+            world.kill_rust();
+        }
+        world.node(&["start"]);
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "start")]);
+        assert_eq!(code, Some(1), "{point}: {said}");
+        world.assert_node_as_before(&registration);
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        world.assert_switched();
+    }
+}
+
+/// A run that goes on finds a Rust version on the port where the Node
+/// version was: it is not ended, and the run after it is gone goes on.
+#[test]
+fn a_switch_that_goes_on_does_not_stop_a_rust_version_in_the_node_versions_place() {
+    for (point, says) in [("planned", "Quit it first"), ("node-stopped", "not seen to be the Node version")] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{point}: {said}");
+        world.node(&["stop"]);
+        wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+        let pid = world.start_loose(&world.versioned(OLDER), OLDER);
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(1), "{point}: {said}");
+        assert!(said.contains(says) && said.contains("run the same command again"), "{point}: {said}");
+        assert_eq!(world.serving(), Some((OLDER.to_string(), pid)), "{point}");
+        world.kill_any();
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{point}: {said}");
+        assert_eq!(world.run_value(), Some(world.entry_command()), "{point}");
+    }
+    // Declined, and the Rust version that was placed is used since: a switch
+    // does not end it, whatever fails.
+    let world = World::with_node_data();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "planned")]);
+    assert_eq!(code, Some(97), "{said}");
+    let pid = world.start_loose(&world.install.join(if cfg!(windows) { "btw.exe" } else { "bt" }), browser_terminal::VERSION);
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "stop")]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("already serves"), "{said}");
+    assert_eq!(world.rust_pid(), pid);
+    world.kill_rust();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+}
+
+/// The Node version was put back by a failure, used since, and stopped: the
+/// copy the switch keeps is of the store the Rust version takes over, not the
+/// one an earlier attempt made.
+#[test]
+fn a_later_attempt_keeps_a_copy_of_the_store_as_it_is_then() {
+    for declined in [true, false] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "start")]);
+        assert_eq!(code, Some(1), "{said}");
+        let first = world.record().unwrap().backup.unwrap();
+        if declined {
+            let tree = world.node_tree.to_string_lossy().into_owned();
+            let (code, said) = world.install(&["--from-node", &tree], &[]);
+            assert_eq!(code, Some(1), "{said}");
+            assert!(said.contains("not confirmed"), "{said}");
+        }
+        let store = STORE.replace("\"build\"", "\"since then\"");
+        fs::write(world.store(), &store).unwrap();
+        world.node(&["stop"]);
+        wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "declined {declined}: {said}");
+        world.assert_switched();
+        let copy = world.record().unwrap().backup.unwrap();
+        assert_ne!(copy, first, "declined {declined}");
+        assert_eq!(fs::read_to_string(copy.join("sessions.json")).unwrap(), store, "declined {declined}");
+        assert_eq!(fs::read_to_string(first.join("sessions.json")).unwrap(), STORE, "the earlier copy stays");
+    }
+}
+
+/// The look at the store (step 3) is made again by a run that goes on: a
+/// store the Rust version cannot read stops it before the Node version is.
+#[test]
+fn a_switch_that_goes_on_looks_at_the_store_again() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let registration = world.run_value();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "planned")]);
+    assert_eq!(code, Some(97), "{said}");
+    fs::write(world.store(), "{ not json").unwrap();
+    let node = world.node_server();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(world.node_server(), node, "the Node version was not stopped: {said}");
+    world.assert_node_as_before(&registration);
+    assert_eq!(fs::read_to_string(world.store()).unwrap(), "{ not json");
+}
+
+/// After the stop, the user started the Rust version by hand, from outside
+/// this install: a run that goes on neither ends it nor takes it for its own.
+#[test]
+fn a_rust_version_started_by_hand_is_not_ended_by_a_switch_that_goes_on() {
+    for (begun_by, fail) in [(browser_terminal::VERSION, ""), (OLDER, "upgrade-place")] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let registration = world.run_value();
+        let by = if begun_by == OLDER { world.versioned(OLDER) } else { PathBuf::from(PRODUCT) };
+        let tree = world.node_tree.to_string_lossy().into_owned();
+        let (code, said) = world.install_by(&by, &["--from-node", &tree, "--yes"], &[("BT_DEBUG_SWITCH_DIE_AT", "node-stopped")]);
+        assert_eq!(code, Some(97), "{begun_by}: {said}");
+        let by_hand = world.root.join("by hand");
+        fs::create_dir_all(&by_hand).unwrap();
+        let file = by_hand.join(layout::PRODUCT_FILE);
+        fs::copy(PRODUCT, &file).unwrap();
+        let pid = world.start_loose(&file, browser_terminal::VERSION);
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", fail)]);
+        assert_eq!(code, Some(1), "{begun_by}: {said}");
+        assert!(said.contains("not seen to be the Node version") && said.contains("by hand"), "{begun_by}: {said}");
+        assert_eq!((world.rust_pid(), world.run_value()), (pid, registration), "{begun_by}");
+        world.kill_rust();
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(0), "{begun_by}: {said}");
+        assert_eq!(world.run_value(), Some(world.entry_command()), "{begun_by}");
+    }
+}
+
+/// The Rust version the switch started is alive and does not serve on the
+/// port: said at once, and the Node version is not started next to it.
+#[test]
+fn a_switch_that_goes_on_says_to_quit_a_rust_version_that_does_not_serve() {
+    let mut world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "serving")]);
+    assert_eq!(code, Some(97), "{said}");
+    let pid = world.rust_pid();
+    let port = unused_port();
+    let config = fs::read_to_string(world.config()).unwrap();
+    fs::write(world.config(), config.replace(&format!("port = {}", world.port), &format!("port = {port}"))).unwrap();
+    world.port = port;
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("Quit it") && !said.contains("did not answer"), "{said}");
+    assert!(world.still_runs(pid) && world.who() == Who::Nobody);
+    World::kill(pid);
+    wait_for("the product to be gone", Duration::from_secs(20), || !world.still_runs(pid));
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
+/// The Node version's tree was moved, or is gone, after the stop.
+#[test]
+fn a_switch_goes_on_with_a_tree_that_was_moved_and_names_the_way_out_of_one_that_is_gone() {
+    for moved in [true, false] {
+        let mut world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_FAIL_AT", "start")]);
+        assert_eq!(code, Some(1), "{said}");
+        world.node(&["stop"]);
+        wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+        let now = world.root.join("moved tree");
+        fs::rename(&world.node_tree, &now).unwrap();
+        // The tree as it was: nothing is done with it.
+        let (code, said) = world.switch(&[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains("name its tree as it is now") && said.contains("autostart on") && said.contains("Nothing was changed."), "{said}");
+        assert_eq!(world.who(), Who::Nobody);
+        if moved {
+            world.node_tree = now;
+            let (code, said) = world.switch(&[]);
+            assert_eq!(code, Some(0), "{said}");
+            world.assert_switched();
+        } else {
+            world.bt(&["autostart", "on"]);
+            let (code, said) = world.install(&["--yes"], &[]);
+            assert_eq!(code, Some(0), "{said}");
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"]);
+            assert_eq!(world.run_value(), Some(world.entry_command()));
+        }
+    }
+}
+
+/// Wherever `install` sends to the switch, and the Node version's tree is
+/// gone or has lost its command line (as an update of the clone does): what
+/// the switch says, done, leads to the Rust version.
+#[test]
+fn a_node_tree_that_is_gone_is_no_dead_end_in_any_state() {
+    for (what, installed, registered, serving) in [
+        ("first install, registered", false, true, false),
+        ("first install, registered and serving", false, true, true),
+        ("gone back, registered", true, true, false),
+        ("gone back, registered and serving", true, true, true),
+        ("gone back, serving", true, false, true),
+    ] {
+        for whole in [true, false] {
+            let what = format!("{what}, {}", if whole { "the tree is gone" } else { "tray.js is gone" });
+            let world = if installed {
+                World::back_to_node(registered, serving, &[])
+            } else {
+                let world = World::with_node_data();
+                world.node_again(registered, serving, &[]);
+                world
+            };
+            let server = world.node_server();
+            fs::remove_dir_all(if whole { world.node_tree.clone() } else { world.node_tree.join("src") }).unwrap();
+            world.assert_sent_to_the_switch(&what);
+            let registration = world.run_value();
+            let (code, said) = world.switch(&[]);
+            assert_eq!(code, Some(1), "{what}: {said}");
+            assert!(said.contains("Nothing was changed.") && said.contains("without --from-node"), "{what}: {said}");
+            assert_eq!((world.run_value(), world.node_server()), (registration, server), "{what}");
+            // As it says.
+            assert_eq!(said.contains("End its server (pid "), serving, "{what}: {said}");
+            if let Some(server) = server.filter(|_| serving) {
+                assert!(said.contains(&format!("pid {}", server.pid)), "{what}: {said}");
+                server.kill();
+                wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+            }
+            assert_eq!(said.contains("\" autostart on`"), installed && registered, "{what}: {said}");
+            if registered && installed {
+                world.bt(&["autostart", "on"]);
+            } else if registered {
+                assert!(said.contains(if cfg!(windows) { "reg delete" } else { "move com.browser-terminal.plist" }), "{what}: {said}");
+                registry::remove(&world.place()).unwrap();
+            }
+            let (code, said) = world.install(&["--yes"], &[]);
+            assert_eq!(code, Some(0), "{what}: {said}");
+            assert_eq!(world.sessions(), ["sess0001", "sess0002"], "{what}");
+            assert_eq!(world.run_value(), Some(world.entry_command()), "{what}");
+        }
+    }
+}
+
+/// A mistyped tree on a run that goes on: the one it was begun from is named.
+/// And a run that finds the Rust version just being started waits for it.
+#[test]
+fn a_switch_that_goes_on_names_its_tree_and_waits_for_a_product_that_is_starting() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "node-stopped")]);
+    assert_eq!(code, Some(97), "{said}");
+    let tree = world.node_tree.to_string_lossy().into_owned();
+    let (code, said) = world.install(&["--from-node", &format!("{tree}x"), "--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains(&format!("A switch from {tree} was begun here")) && !said.contains("without --from-node"), "{said}");
+
+    let mut started = Command::new(world.install.join(if cfg!(windows) { "btw.exe" } else { "bt" }))
+        .envs(world.env())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::spawn(move || started.wait());
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.assert_switched();
+}
+
 // ---- the tests' own cleanup ----
 
 /// The cleanup at the end of a test ends the products that test saw, not
@@ -1432,4 +2451,100 @@ fn supervisor_state_on_resume_leaves_node_and_the_store_untouched() {
     assert!(said.contains("supervisor"), "{said}");
     assert_eq!(tree(&world.config_dir), before);
     world.assert_node_as_before(&registration);
+}
+
+/// The tree is gone and the install holds a version this installer does not
+/// replace: the way out ends in that version, not in a refusal.
+#[test]
+fn with_the_tree_gone_the_installed_version_goes_on_where_it_is_newer() {
+    let world = World::with_node_data();
+    let by = world.versioned(NEWER);
+    let (code, said) = world.install_by(&by, &[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.wait_serving(NEWER);
+    registry::remove(&world.place()).unwrap();
+    world.kill_any();
+    world.node_running_and_registered();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    let installed = layout::product_path(&world.install, selection::read(&world.install).unwrap().confirmed());
+    let run = format!("the installed version, which this installer does not replace: \"{}\" install --dir \"{}\"", installed.display(), world.install.display());
+    assert!(said.contains(&run) && !said.contains("run the installer again without"), "{said}");
+    // What it says, done: the server is ended, the entry registered, …
+    let server = world.node_server().unwrap();
+    assert!(said.contains(&format!("End its server (pid {}).", server.pid)), "{said}");
+    server.kill();
+    wait_for("the port", Duration::from_secs(20), || world.who() == Who::Nobody);
+    world.bt(&["autostart", "on"]);
+    // … and the installed version run.
+    let (code, said) = world.install_by(&installed, &[], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    world.wait_serving(NEWER);
+    assert_eq!(world.run_value(), Some(world.entry_command()));
+    world.kill_any();
+}
+
+/// What serves and is not a `node` program is never called the Node version's
+/// server, whatever tree was named.
+#[test]
+fn with_a_mistyped_tree_what_is_not_node_is_named_by_its_program() {
+    let world = World::with_node_data();
+    world.node(&["autostart", "on"]);
+    let loose = world.versioned("0.9.0");
+    let pid = world.start_loose(&loose, "0.9.0");
+    let mistyped = format!("{}x", world.node_tree.display());
+    let (code, said) = world.install(&["--from-node", &mistyped, "--yes"], &[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("End its server") && said.contains("browser-terminal") && said.contains(&format!("(pid {pid})")) && said.contains("tray menu's Quit"), "{said}");
+    assert!(said.contains("download 0.9.0"), "{said}");
+    world.kill_any();
+}
+
+/// A switch is under way and the tree is mistyped: the right one is named,
+/// wherever the switch was cut off.
+#[test]
+fn with_a_mistyped_tree_the_one_of_the_switch_under_way_is_named() {
+    for point in ["planned", "stopping-node", "node-stopped"] {
+        let world = World::with_node_data();
+        world.node_running_and_registered();
+        let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", point)]);
+        assert_eq!(code, Some(97), "{said}");
+        let mistyped = format!("{}x", world.node_tree.display());
+        let (code, said) = world.install(&["--from-node", &mistyped, "--yes"], &[]);
+        assert_eq!(code, Some(1), "{said}");
+        assert!(said.contains(&format!("A switch from {} was begun here", world.node_tree.display())), "{point}: {said}");
+    }
+}
+
+/// The tree is gone and the login starts another install: that one's
+/// registration is not taken over on the way.
+#[test]
+fn with_the_tree_gone_another_install_registered_is_said_first() {
+    let world = World::back_to_node(false, true, &[]);
+    let other = world.root.join("other install");
+    fs::create_dir_all(&other).unwrap();
+    for entry in ENTRY_FILES {
+        fs::copy(world.install.join(entry), other.join(entry)).unwrap();
+    }
+    registry::write(&world.place(), &world.entry_command().replace(&world.install.display().to_string(), &other.display().to_string())).unwrap();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(said.contains("from another install") && !said.contains("autostart on"), "{said}");
+}
+
+/// Cut off before the selection record was written, the install's commands do
+/// nothing yet: they are not named.
+#[test]
+fn with_the_tree_gone_an_install_without_its_record_is_not_told_to_register() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "placed")]);
+    assert_eq!(code, Some(97), "{said}");
+    fs::remove_file(world.install.join(selection::FILE_NAME)).unwrap();
+    fs::rename(&world.node_tree, world.root.join("gone")).unwrap();
+    let (code, said) = world.switch(&[]);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(!said.contains("autostart on"), "{said}");
 }
