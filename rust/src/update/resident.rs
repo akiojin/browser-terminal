@@ -46,6 +46,14 @@ pub struct HandoverRequest {
     pub to_version: String,
 }
 
+/// Why the host is asked to leave.
+#[derive(Debug, Clone)]
+pub enum Handover {
+    Update(HandoverRequest),
+    /// To another process of the same version ([`super::restart`]).
+    Restart,
+}
+
 /// The update endpoints' view of the host.
 pub struct UpdateHost {
     pub install: PathBuf,
@@ -56,7 +64,9 @@ pub struct UpdateHost {
     /// The compatibility level of the launcher this product was started
     /// through, if it was.
     pub launcher_compat: Option<u64>,
-    pub handover: mpsc::Sender<HandoverRequest>,
+    pub handover: mpsc::Sender<Handover>,
+    /// Why the last explicit restart did not happen.
+    pub restart_failed: Mutex<Option<String>>,
     /// One apply at a time.
     busy: tokio::sync::Mutex<()>,
     /// What the last apply staged, for the call that brings the ticket.
@@ -79,6 +89,8 @@ struct Announced {
     serial: u64,
     version: String,
     due: Instant,
+    /// Some program ends with it (BT-004 FR-28).
+    ends: bool,
 }
 
 /// What is announced, for whoever shows it (the tray).
@@ -99,9 +111,9 @@ fn notice_length() -> Duration {
 }
 
 /// The message every page gets while an update is announced, and the one
-/// that takes it back.
-fn notice_msg(version: &str, seconds: u64) -> String {
-    json!({ "type": "update-notice", "version": version, "seconds": seconds }).to_string()
+/// that takes it back. `ends`: whether running programs end with it.
+fn notice_msg(version: &str, seconds: u64, ends: bool) -> String {
+    json!({ "type": "update-notice", "version": version, "seconds": seconds, "ends": ends }).to_string()
 }
 pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 
@@ -109,19 +121,26 @@ pub const NOTICE_OVER_MSG: &str = r#"{"type":"update-cancelled"}"#;
 pub const LAUNCHER_COMPAT: u64 = 1;
 
 impl UpdateHost {
-    pub fn new(install: PathBuf, slot: Slot, is_host: bool, launcher_compat: Option<u64>, handover: mpsc::Sender<HandoverRequest>) -> UpdateHost {
+    pub fn new(install: PathBuf, slot: Slot, is_host: bool, launcher_compat: Option<u64>, handover: mpsc::Sender<Handover>) -> UpdateHost {
         UpdateHost {
             install,
             slot,
             is_host,
             launcher_compat,
             handover,
+            restart_failed: Mutex::new(None),
             busy: tokio::sync::Mutex::new(()),
             staged: Mutex::new(None),
             channel: Mutex::new(None),
             announced: Mutex::new(None),
             notice: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    /// For a restart: nobody applies an update, or has announced one.
+    pub(super) fn alone(&self, coordinator: &Coordinator) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let one = self.busy.try_lock().ok()?;
+        (!coordinator.updating() && self.announced.lock().unwrap().is_none()).then_some(one)
     }
 
     /// The update that is announced, as it changes.
@@ -328,18 +347,19 @@ pub async fn apply(host: &Arc<UpdateHost>, cfg: &Config, coordinator: &Coordinat
             if let Some(announced) = announced {
                 // Announced already: asked again, it is still that notice.
                 let left = announced.due.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64;
-                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "already": true }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": left, "busy": busy, "ends": announced.ends, "already": true }));
             }
             if !busy.is_empty() {
+                let ends = current.alive().any(|s| !s.kept);
                 let length = notice_length();
                 let seconds = length.as_secs_f64().ceil() as u64;
                 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                *host.announced.lock().unwrap() = Some(Announced { serial, version: version.clone(), due: Instant::now() + length });
+                *host.announced.lock().unwrap() = Some(Announced { serial, version: version.clone(), due: Instant::now() + length, ends });
                 host.notice.send_replace(Some(Notice { version: version.clone(), seconds }));
-                coordinator.tell_pages(notice_msg(&version, seconds));
+                coordinator.tell_pages(notice_msg(&version, seconds, ends));
                 tokio::spawn(apply_when_due(host.clone(), coordinator.clone(), serial));
-                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy }));
+                return (200, json!({ "state": "announced", "version": version, "seconds": seconds, "busy": busy, "ends": ends }));
             }
             None
         }
@@ -381,7 +401,7 @@ async fn apply_when_due(host: Arc<UpdateHost>, coordinator: Coordinator, serial:
         if let Some(announced) = still(&host) {
             let left = announced.due.saturating_duration_since(Instant::now());
             if !left.is_zero() {
-                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64));
+                coordinator.tell_pages(notice_msg(&announced.version, left.as_secs_f64().ceil() as u64, announced.ends));
             }
         }
     }
@@ -481,7 +501,7 @@ async fn go(host: &UpdateHost, coordinator: &Coordinator, version: &str, staged:
             }
             *host.staged.lock().unwrap() = None;
             let request = HandoverRequest { staged, run_id: run_id.clone(), to_version: version.clone() };
-            if host.handover.send(request).await.is_err() {
+            if host.handover.send(Handover::Update(request)).await.is_err() {
                 coordinator.update_resume().await;
                 let _ = close_run(UpdateOutcome::Failed, "the host is stopping").await;
                 return Ok((503, json!({ "state": "error", "error": "the server is stopping" })));

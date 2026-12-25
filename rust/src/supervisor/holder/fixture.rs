@@ -277,7 +277,8 @@ fn exercise_output(host: &Controller<'_>, seat: &str, step: &str) -> io::Result<
             // would throw away what no line can hold instead of waiting.
             // (The console of Windows takes in any amount.)
             read_until(&mut stream, &mut kept, "<raw>")?;
-            let typed = thread::spawn(move || typing.write(&vec![b'x'; 2 * INPUT]));
+            let typed =
+                thread::spawn(move || typing.write(&vec![b'x'; typing::UNREAD + 2 * INPUT]));
             thread::sleep(Duration::from_secs(1));
             #[cfg(unix)]
             require(!typed.is_finished(), "the input was not stuck")?;
@@ -450,6 +451,11 @@ pub fn observe_update(dir: &Path) -> io::Result<()> {
     OWNER_TARGETS
         .set(targets)
         .map_err(|_| io::Error::other("already owned"))
+}
+
+/// Whether this host has a seat to go on after it.
+pub fn fixture_keeps() -> bool {
+    OWNER_TARGETS.get().is_some()
 }
 
 pub fn surrender_update() -> io::Result<()> {

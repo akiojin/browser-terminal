@@ -42,15 +42,16 @@ use std::{
         mpsc, Arc, Condvar, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use uuid::Uuid;
 pub mod transport;
 use transport::Endpoint;
+pub mod absent;
 mod files;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 mod fixture;
-mod handoff;
+pub mod handoff;
 pub(super) use handoff::Ownership;
 pub mod left;
 mod placement;
@@ -60,7 +61,7 @@ mod stream;
 mod typing;
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 pub use fixture::{
-    answer_fixture, check_fixture_trial, committed_update, fixture_target, observe_update,
+    answer_fixture, check_fixture_trial, committed_update, fixture_keeps, fixture_target, observe_update,
     quit_update, resume_update, surrender_update,
 };
 pub use stream::Stream;
@@ -302,10 +303,7 @@ impl<'a> Controller<'a> {
     /// Where the output of the seat began: its first recovery record.
     pub fn origin(&self, seat: &str, birth: Uuid) -> io::Result<Point> {
         let reply = self.ask(seat, Action::Inspect)?;
-        require(
-            reply.status.birth == birth.to_string(),
-            "seat was replaced",
-        )?;
+        require(reply.status.birth == birth.to_string(), "seat was replaced")?;
         Ok(Point::origin(birth.into_bytes(), reply.images))
     }
     /// The output from there on: after the last chunk that this host has, a
@@ -429,12 +427,7 @@ impl<'a> Controller<'a> {
             host: ProcessId::current(),
             nonce: self.epoch.to_string(),
         };
-        // Written through to the disk, so not again for every key.
-        let current = load::<Generation>(&dir.join("generation")).ok();
-        if current.as_ref() != Some(&generation) {
-            require(!matches!(action, Action::Detach), "not the current owner")?;
-            save(&dir.join("generation"), &generation)?;
-        }
+        note_owner(dir, &generation, !matches!(action, Action::Detach))?;
         let req = Request {
             generation,
             holder,
@@ -447,6 +440,43 @@ impl<'a> Controller<'a> {
         send(&mut link, &req)?;
         Ok((link, holder))
     }
+}
+/// One thread of this process at a time writes that file. The others are not
+/// held up: a slow disk would have a holder give its connection up while the
+/// tabs wait for each other.
+struct OneWrites<'a>(&'a Path);
+static WRITTEN: (Mutex<Vec<PathBuf>>, Condvar) = (Mutex::new(Vec::new()), Condvar::new());
+impl<'a> OneWrites<'a> {
+    fn to(path: &'a Path) -> Self {
+        let written = WRITTEN.0.lock().unwrap();
+        let mut written = WRITTEN.1.wait_while(written, |all| all.iter().any(|one| one == path)).unwrap();
+        written.push(path.to_owned());
+        Self(path)
+    }
+}
+impl Drop for OneWrites<'_> {
+    fn drop(&mut self) {
+        WRITTEN.0.lock().unwrap().retain(|one| one != self.0);
+        WRITTEN.1.notify_all();
+    }
+}
+/// This host is the seat's writer from here on, if it `may`. Written through
+/// to the disk, so not again for every key.
+fn note_owner(dir: &Path, generation: &Generation, may: bool) -> io::Result<()> {
+    // What is typed and what is printed go their own ways. After a handover
+    // that did not happen both come here at once, and would take the file
+    // from each other before it has its name.
+    let path = dir.join("generation");
+    let noted = || load::<Generation>(&path).is_ok_and(|noted| noted == *generation);
+    if noted() {
+        return Ok(());
+    }
+    let _one = OneWrites::to(&path);
+    if noted() {
+        return Ok(());
+    }
+    require(may, "not the current owner")?;
+    save(&path, generation)
 }
 fn payload(link: &mut impl Read, len: u32, most: usize) -> io::Result<Vec<u8>> {
     let len = len as usize;
@@ -471,6 +501,21 @@ struct Kept {
     /// It has changed.
     grown: Condvar,
     files: files::Files,
+    /// Since when no host has followed the output. A host always does,
+    /// until it has read the end.
+    alone: Mutex<Option<SystemTime>>,
+}
+impl Kept {
+    /// For the read-only query: nothing of it is consumed.
+    fn more(&self) -> query::More {
+        let output = self.output.lock().unwrap();
+        let alone = *self.alone.lock().unwrap();
+        query::More {
+            exited: Some(output.finished()),
+            lost: Some(output.lost()),
+            away_ms: alone.map(|since| since.elapsed().unwrap_or_default().as_millis() as u64),
+        }
+    }
 }
 
 struct Seat {
@@ -502,6 +547,7 @@ impl Seat {
             )),
             grown: Condvar::new(),
             files: files::Files::new(&gate.dir),
+            alone: Mutex::new(Some(SystemTime::now())),
         });
         files::serve(kept.clone())?;
         let (sink_to, over) = (kept.clone(), ending.clone());
@@ -825,7 +871,8 @@ pub fn run() -> io::Result<()> {
                 let active = seat
                     .as_ref()
                     .ok_or_else(|| io::Error::other("no active PTY"))?;
-                query::reply(link, &request, active.bytes.load(Ordering::Relaxed))?;
+                let raw = active.bytes.load(Ordering::Relaxed);
+                query::reply(link, &request, raw, active.kept.more())?;
                 return link.read_exact(&mut [0]);
             }
             gate.current(&request.generation)?;
@@ -883,6 +930,37 @@ pub fn run() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_notes_itself_from_several_threads_at_once() {
+        let dir = env::temp_dir().join(format!("bt-owner-{}", Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        for round in 0..100 {
+            let writer = Generation { host: ProcessId::current(), nonce: round.to_string() };
+            assert!(note_owner(&dir, &writer, false).is_err());
+            let start = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        note_owner(&dir, &writer, true).unwrap();
+                    });
+                }
+            });
+            note_owner(&dir, &writer, false).unwrap();
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        // Another seat does not wait for this one.
+        let (here, there) = (dir.join("generation"), dir.join("other"));
+        let _writing = OneWrites::to(&here);
+        let (tell, done) = mpsc::channel();
+        thread::spawn(move || {
+            drop(OneWrites::to(&there));
+            tell.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(10)).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_stream_ends_with_the_writer_it_belongs_to_however_many_follow() {

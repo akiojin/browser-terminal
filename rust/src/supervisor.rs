@@ -42,12 +42,61 @@ pub fn check(dir: &Path) -> Result<(), String> {
     ))
 }
 
-/// Ready and Commit must both reject unknown state in the real store.
-/// Only disposable trials supply a separate, explicit inventory for now.
+/// Whether this process has its tabs' terminals kept by a process of their
+/// own (BT-001 FR-14). Only a build for the comparison can be told to: no
+/// other has that choice before its conditions are met (BT-001 FR-16).
+pub fn keeps() -> bool {
+    let lab = cfg!(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ));
+    lab && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "1")
+}
+
+/// Terminals that an earlier server left behind: whoever keeps its own can
+/// look at them seat by seat (BT-003 FR-86), and nobody else may start
+/// anything beside them.
+pub fn left_behind(area: &Path) -> Result<(), String> {
+    if keeps() {
+        return Ok(());
+    }
+    check(area)
+}
+
+/// Ready and Commit must both reject unknown state in the real store. Who
+/// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
+    if keeps() {
+        return holder::query::check_left(area);
+    }
     check(area)?;
-    #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
     holder::check_fixture_trial(area)?;
+    Ok(())
+}
+
+/// The same question of a restart, whose next host is of the same version. A
+/// seat that is held stays that, and is no reason against it.
+pub fn check_successor(area: &Path) -> Result<(), String> {
+    #[cfg(all(
+        feature = "supervisor-lab",
+        debug_assertions,
+        any(windows, target_os = "macos")
+    ))]
+    if keeps() {
+        return holder::query::check_place(area);
+    }
+    let _ = area;
     Ok(())
 }
 
@@ -183,8 +232,8 @@ fn owner(path: &Path) -> io::Result<Option<ProcessId>> {
 // BT-003 FR-87..89. The output that a holder keeps for the next host, and
 // the positions both sides prove to each other. Nothing here gives the
 // product a seat before the rollout gates have been met.
-pub mod replay;
 pub mod output;
+pub mod replay;
 // Files and decisions only (BT-005 FR-21). Nothing calls it yet.
 #[cfg(any(test, windows, target_os = "macos", all(debug_assertions, feature = "supervisor-lab")))]
 pub mod shutdown;
@@ -213,10 +262,26 @@ fn watches_login() -> bool {
 }
 pub mod identity;
 
-#[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
+// `bt supervisor …` (BT-006 FR-30).
+pub mod cli;
+#[cfg(any(windows, target_os = "macos"))]
+mod operate;
+#[cfg(any(windows, target_os = "macos"))]
+mod secret;
+
+#[cfg(all(
+    feature = "supervisor-lab",
+    debug_assertions,
+    any(windows, target_os = "macos")
+))]
 #[path = "../spikes/291/save_probe.rs"]
 pub mod save_probe;
 
-#[cfg(all(test, debug_assertions, feature = "supervisor-lab", target_os = "macos"))]
+#[cfg(all(
+    test,
+    debug_assertions,
+    feature = "supervisor-lab",
+    target_os = "macos"
+))]
 #[path = "../spikes/291/spool.rs"]
 mod spool;

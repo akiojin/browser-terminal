@@ -87,6 +87,10 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
+/// To the pages of a tab whose hello said that its shell outlives the server:
+/// the tab gets another one now, because somebody asked for that. They go back
+/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
 /// session's id.
@@ -367,6 +371,16 @@ pub enum ExecOutcome {
     Updating,
 }
 
+/// A tab as a handover to another version sees it.
+pub struct HandedTab {
+    pub id: String,
+    /// For a person.
+    pub name: String,
+    /// What was typed into a shell that goes on, and has not reached its
+    /// holder.
+    pub unwritten: Option<Arc<crate::pty::Unwritten>>,
+}
+
 /// How going on with a ticket ended (BT-004 FR-9 – FR-13).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandoverStep {
@@ -427,6 +441,22 @@ pub struct SessionInfo {
     pub restarting: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cast_revision: Option<String>,
+    /// Which start of the tab's shell this is ([`run_mark`]; BT-006 FR-31).
+    pub run: String,
+    /// That shell goes on when the server's own process ends.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
+}
+
+/// What tells a page one start of a tab's shell from another (BT-006
+/// FR-31): the same id can come back with another shell. Made of the
+/// start's own number, which stays inside the server (BT-011 FR-11). That
+/// number is random and never given out twice, in this data directory or in
+/// another: marks that agree also mean the same data directory.
+fn run_mark(generation: uuid::Uuid) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::new_with_prefix(b"bt-run\0").chain_update(generation.as_bytes()).finalize();
+    digest[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A past session as `/past-sessions` lists it (field order is the wire
@@ -542,6 +572,11 @@ struct Hello<'a> {
     /// says so.
     cast: bool,
     assignment: &'a Json,
+    /// As in [`SessionInfo`]: the page goes back by itself only to the
+    /// start it was showing (BT-009 FR-50).
+    run: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    kept: bool,
     /// The experiments that are on (BT-006 FR-35). None: the field is not
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
@@ -771,6 +806,8 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// The tabs, as a handover knows them.
+    UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -802,6 +839,8 @@ struct Session {
     pty: Option<PtyWorker>,
     /// Its PTY is kept by a holder.
     kept: Option<KeptSeat>,
+    /// A page was told so.
+    kept_said: bool,
     /// Why the tab waits: an earlier host's PTY may still be there, and it
     /// is not certain that it can be gone on with (BT-003 FR-86).
     held: Option<String>,
@@ -937,6 +976,12 @@ impl Session {
         self.keep_lock();
     }
 
+    /// Whether its shell goes on without the server, as far as is known. (Of
+    /// a tab on hold it is not.)
+    fn outlives(&self) -> bool {
+        self.kept.is_some() && self.held.is_none()
+    }
+
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
     fn kept_save(&self) -> Option<split::KeptSave> {
@@ -1033,6 +1078,12 @@ impl Session {
         }
     }
 
+    /// An update does not end its shell: a holder has it (BT-004 FR-28). (One
+    /// that is only being started cannot be handed over.)
+    fn goes_on(&self) -> bool {
+        self.alive && !self.stopped_by_product && self.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some())
+    }
+
     fn info(&self) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
@@ -1050,6 +1101,8 @@ impl Session {
             binding: self.binding.clone(),
             restarting: self.restarting,
             cast_revision: self.cast_revision.clone(),
+            run: run_mark(self.generation),
+            kept: self.outlives(),
             profile: self.profile.clone(),
             title: self.title.clone(),
             pinned: self.pinned,
@@ -1238,6 +1291,8 @@ pub struct Core {
     over: Vec<split::Link>,
     /// A tab is being made: whether a save was asked for meanwhile.
     opening: Option<bool>,
+    /// Kept shells that ended while a handover is under way.
+    ended: Vec<String>,
     /// New tabs whose first save is under way.
     waiting: Vec<created::Waiting>,
     /// Those that are open and not in the store.
@@ -1301,6 +1356,7 @@ impl Core {
             id_source: Box::new(random_session_id),
             restore_executed: false,
             over: Vec::new(),
+            ended: Vec::new(),
             opening: None,
             waiting: Vec::new(),
             unsaved: Vec::new(),
@@ -1339,6 +1395,7 @@ impl Core {
                 name: s.user_name.clone().unwrap_or_else(|| s.name.clone()),
                 alive: s.alive,
                 cwd_tracked: s.cwd_tracked,
+                kept: s.goes_on(),
                 busy: s.alive && s.pty.as_ref().is_some_and(|pty| parents.has(pty.pid())),
             })
             .collect();
@@ -1436,6 +1493,7 @@ impl Core {
                 self.audit("server", "server", &format!("update: {}", crate::guard::FINAL_SAVE_FAILED));
                 // What arrived meanwhile is saved as usual.
                 self.schedule_persist();
+                self.ended_meanwhile();
                 if let Some(reply) = self.handover_reply.take() {
                     let _ = reply.send(HandoverStep::FinalSaveFailed);
                 }
@@ -1444,9 +1502,26 @@ impl Core {
         }
     }
 
+    fn handed_tabs(&self) -> Vec<HandedTab> {
+        let tab = |session: &Session| HandedTab {
+            id: session.id.clone(),
+            // (A name that a person gave is not written down with saving off.)
+            name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
+            unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
+        };
+        self.sessions.iter().map(tab).collect()
+    }
+
+    /// Service goes on after all: the kept shells that ended are over now.
+    fn ended_meanwhile(&mut self) {
+        for id in std::mem::take(&mut self.ended) {
+            self.pty_exited(&id);
+        }
+    }
+
     /// After Saved: once no shell is left, the waiting caller is answered.
     fn handover_shells_ended(&mut self) {
-        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive) {
+        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive && !s.goes_on()) {
             return;
         }
         if let Some(reply) = self.handover_reply.take() {
@@ -1539,6 +1614,7 @@ impl Core {
         }
         // The set of sessions is not what any earlier ticket was for.
         self.guard.creation_accepted();
+        self.ended_meanwhile();
         self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
         self.audit("server", "server", "update: not applied; service resumed");
         self.persist_now();
@@ -1940,6 +2016,7 @@ impl Core {
             alive: pty.is_some(),
             pty: None,
             kept: None,
+            kept_said: false,
             held: None,
             lost_unsaid: 0,
             cwd: cwd.to_string_lossy().into_owned(),
@@ -1988,7 +2065,10 @@ impl Core {
         if let Some(now) = kept {
             self.go_on(&mut session, now, new.restored.take());
         }
-        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty()) {
+        // (Of a history that is there and could not be read: memory has none
+        // of it, and what comes goes on behind it, not over it.)
+        let unread = |r: &Restored| r.on_disk.is_some_and(|d| !d.saved && d.start > 0);
+        if let Some(restored) = new.restored.filter(|r| r.mark_empty || no_shell.is_some() || !r.scrollback.is_empty() || unread(r)) {
             // Replay the stored history, then mark where the old shell
             // ended: what follows the marker is the fresh shell's output.
             session.adopt = restored.adopt.map(Arc::new);
@@ -2013,7 +2093,7 @@ impl Core {
             session.saved_to = saved_to;
             // The history on disk begins where the file does — or, with
             // no file yet, where memory's history does.
-            session.disk_from = restored.on_disk.filter(|d| d.saved).map_or(session.scrollback.base(), |d| d.from as usize);
+            session.disk_from = restored.on_disk.map_or(session.scrollback.base(), |d| d.from as usize);
             if let Some(to) = saved_to {
                 session.scrollback.mark_saved(to);
             }
@@ -2280,6 +2360,7 @@ impl Core {
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
+        session.kept_said |= session.outlives();
         let _ = client.send_on_attach(Outbound::Text(json(&Hello {
             kind: "session",
             id: &session.id,
@@ -2297,6 +2378,8 @@ impl Core {
             history_stopped,
             cast: true,
             assignment: &session.binding.assignment,
+            run: run_mark(session.generation),
+            kept: session.outlives(),
             experiments: &self.experiments,
         })));
         // Replay scrollback so a reattached tab restores its screen: as
@@ -2441,6 +2524,12 @@ impl Core {
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return };
         let session = &mut self.sessions[index];
         if !session.alive {
+            return;
+        }
+        if session.goes_on() && !self.guard.accepts_work() {
+            // The next version finds that, with its last words (BT-003 FR-86).
+            // Or this one goes on.
+            self.ended.push(id.to_owned());
             return;
         }
         session.alive = false;
@@ -2805,7 +2894,7 @@ impl Core {
     /// tabs first and then drops the sessions, so the ends of the shells
     /// it kills find no session.
     pub fn quiesce(&mut self) {
-        for session in &mut self.sessions {
+        for session in self.sessions.iter_mut().filter(|s| !s.goes_on()) {
             if let Some(pty) = session.pty.take().filter(|_| session.alive) {
                 session.stopped_by_product = true;
                 pty.kill();
@@ -2957,6 +3046,12 @@ impl Core {
     /// would replace it with an empty list). The caller must let the disk
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
+        let left = self.backend.has_left();
+        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
+            // Not handed over after all, and nothing goes on without a host:
+            // an ordinary stop.
+            self.guard.resume();
+        }
         self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
@@ -2978,7 +3073,7 @@ impl Core {
                 self.audit(&session.name, "server", "session closed: server stopped");
             }
             session.broadcast(&Outbound::Close);
-            if let Some(pty) = session.pty.take() {
+            if let Some(pty) = session.pty.take().filter(|_| !(left && session.goes_on())) {
                 pty.kill();
                 shells.push(pty);
             }
@@ -3353,7 +3448,7 @@ impl Core {
             if self.sessions.iter().any(|s| s.id == id) {
                 continue;
             }
-            let on_disk = on_disk.get(at).copied().filter(|on_disk| on_disk.saved);
+            let on_disk = on_disk.get(at).copied();
             let left = kept.remove(&id).and_then(|now| if alive { Some(now) } else { now.over() });
             let mut binding = self.restored_bindings.remove(&id);
             if let Some(reason) = self.recovery.reason(&id).filter(|_| alive) {
@@ -3572,6 +3667,9 @@ impl Core {
                 self.update_resume();
                 let _ = reply.send(());
             }
+            Command::UpdateTabs { reply } => {
+                let _ = reply.send(self.handed_tabs());
+            }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
                     session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
@@ -3665,6 +3763,11 @@ impl Coordinator {
     /// connection (BT-002 FR-32).
     pub async fn update_disconnect(&self) {
         self.ask(|reply| Command::UpdateDisconnect { reply }).await;
+    }
+
+    /// See [`HandedTab`].
+    pub async fn update_tabs(&self) -> Vec<HandedTab> {
+        self.ask(|reply| Command::UpdateTabs { reply }).await.unwrap_or_default()
     }
 
     fn send(&self, cmd: Command) {
@@ -3862,6 +3965,8 @@ mod tests {
         /// The births that were tried: a holder takes none a second time.
         births: Mutex<Vec<uuid::Uuid>>,
         saving_paused: Mutex<bool>,
+        /// See [`PtyBackend::has_left`].
+        gone: AtomicBool,
     }
 
     struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
@@ -3902,6 +4007,16 @@ mod tests {
     }
 
     impl PtyBackend for FakeBackend {
+        fn leave(&self) -> std::io::Result<()> {
+            self.gone.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn retake(&self) {
+            self.gone.store(false, Ordering::Relaxed);
+        }
+        fn has_left(&self) -> bool {
+            self.gone.load(Ordering::Relaxed)
+        }
         fn left(&self) -> std::io::Result<Vec<crate::pty::Left>> {
             if self.kept_in.lock().unwrap().is_none() { return Ok(vec![]) }
             self.left.lock().unwrap().take().ok_or_else(|| std::io::Error::other("something unknown is there"))
@@ -4166,11 +4281,46 @@ mod tests {
         assert_eq!(
             hello,
             &format!(
-                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0}}"#
+                r#"{{"type":"session","id":"{id}","name":"shell-1","user_name":null,"machine":"test-machine","alive":true,"restored":false,"cwd":"/home/test","replay_bytes":0,"replay_from":0,"history_from":0,"history_stopped":false,"cast":true,"assignment":0,"run":"{}"}}"#,
+                run_mark(rig.core.session_mut(&id).unwrap().generation)
             )
         );
         assert_eq!(id.len(), 8);
         assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    /// BT-006 FR-31: a page can tell the start of the shell it was showing
+    /// from another one under the same id, in the list and in the hello.
+    #[test]
+    fn a_page_is_told_which_start_of_the_shell_it_is_shown() {
+        fn said(client: &mut Client) -> String {
+            let msgs = client.drain();
+            let Some(Outbound::Text(hello)) = msgs.first() else { panic!("no hello: {msgs:?}") };
+            serde_json::from_str::<Json>(hello).unwrap()["run"].as_str().unwrap().to_string()
+        }
+        let mut rig = rig();
+        let mut a = rig.attach_new();
+        let id = a.session();
+        let first = said(&mut a);
+        assert_eq!(rig.list()[0].run, first);
+        // The number itself stays inside (BT-011 FR-11).
+        let number = rig.core.session_mut(&id).unwrap().generation;
+        assert_eq!(first.len(), 32);
+        assert_ne!(first, number.simple().to_string());
+        // Another page, output, a new name: the same start.
+        rig.output(0, b"hello");
+        assert_eq!(said(&mut rig.attach(AttachTarget::Existing(id.clone()))), first);
+        // Another tab: another start.
+        assert_ne!(said(&mut rig.attach_new()), first);
+        // A new shell under the same id (a handover that did not happen).
+        let ticket = rig.core.ticket();
+        let _answer = proceed(&mut rig, &ticket);
+        rig.emit(0, PtyEvent::Exited);
+        rig.emit(1, PtyEvent::Exited);
+        rig.core.update_resume();
+        let second = said(&mut rig.attach(AttachTarget::Existing(id.clone())));
+        assert_ne!(second, first);
+        assert_eq!(rig.list().iter().find(|s| s.id == id).unwrap().run, second);
     }
 
     /// BT-006 FR-35, AC-38 (Issue #225): with no experiment on, nothing a
@@ -8392,7 +8542,11 @@ mod tests {
         let wire = serde_json::to_value(&rig.list()[1]).unwrap();
         assert_eq!(wire["title"], "other");
         // (Behind it: the pin and the colour of the tab — BT-003 FR-77, FR-78.)
-        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false}"#));
+        // (And behind that: which start of its shell this is — BT-006 FR-31.)
+        let run = wire["run"].as_str().unwrap();
+        assert!(serde_json::to_string(&rig.list()[1]).unwrap().ends_with(&format!(
+            r#""profile":null,"title":"other","pinned":false,"color":null,"group":"default","profile_ref":null,"launch_revision":null,"assignment":0,"profile_pending":false,"run":"{run}"}}"#
+        )));
     }
 
     // --- review hardening: counter, ids, worker release, backlog -------------
