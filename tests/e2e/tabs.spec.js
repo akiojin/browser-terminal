@@ -429,7 +429,17 @@ test("a list longer than the sidebar scrolls, and the tab on show is kept in vie
 test("a server without past sessions keeps an ended tab and explains disabled commands", async ({ page }) => {
   await page.route(/\/past-sessions(?:\?|$)/, route => route.fulfill({ status: 404 }));
   await open(page);
-  // Model an older server that retains the tab after shell exit.
+  // Model an older server that retains the tab after shell exit — in its
+  // answers too: the page asks for the list again every few seconds.
+  await page.route((url) => url.pathname === "/sessions", async (route) => {
+    try {
+      const response = await route.fetch();
+      const sessions = await response.json();
+      for (const s of sessions) s.alive = false;
+      await route.fulfill({ response, json: sessions });
+    } catch (e) { await route.abort().catch(() => {}); } // (the page is gone)
+  });
+  await page.evaluate(() => refreshSessions());
   await page.evaluate(() => {
     sessionList[0].alive = false;
     setStatus("connected (exited)", true);
