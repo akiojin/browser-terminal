@@ -7649,6 +7649,7 @@ let seatBack = false;  // it came back, and the user has not gone on in it yet
 let seatSlow = false;  // the quick tries are used up: looked at with each poll of the list
 let seatTurn = 0;      // counts the looks: one that was overtaken is void
 let seatDropped = false; // something was typed while it was lost
+let seatClosing = null; // the tab that is being closed from this window
 let seatAsking = false; // the past sessions are being asked for
 const SEAT_QUICK = 5;  // tries with growing delays (15.5 s in all)
 function seatSet(next) {
@@ -9908,7 +9909,7 @@ function leaveClosedTab(sock) {
   if (ws !== sock || !sessionId) return;
   // Closed right after it came back, before the user went on in it, or while
   // its hello is still to come: as if it had ended while it was away (FR-50).
-  if (seatBack || (seatState === "lost" && seat.shown)) { seatEnded(); refreshSessions(); refreshPast(); return; }
+  if (seatBack || (seatState === "lost" && seat.shown && seatClosing !== sessionId)) { seatEnded(); refreshSessions(); refreshPast(); return; }
   // (A pane shows no other session: the outer page takes the pane away.)
   if (PANE) { toOuter({ type: "closed", id: sessionId }); showNoSession(); return; }
   // A group close sends the same frame as a single close. Invalidate older
@@ -10626,8 +10627,10 @@ async function deleteGroup(id) {
       const credential = operationCredential(key);
       if (credential) keys[key] = credential.key;
     }
-    if (data.sessions.includes(sessionId)) seatUsed(); // (closed from here: that is no surprise)
+    const closing = data.sessions.includes(sessionId) ? sessionId : null;
+    if (closing) { seatUsed(); seatClosing = closing; } // (closed from here: that is no surprise)
     result = await rowRequest("POST", path + "/close", { confirmation: data.confirmation, keys }, "close the group");
+    if (!(result && result.ok) && seatClosing === closing) seatClosing = null;
   } else {
     result = await rowRequest("DELETE", path, undefined, "delete the empty group");
   }

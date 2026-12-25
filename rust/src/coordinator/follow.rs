@@ -377,6 +377,9 @@ impl Terminal {
         self.size
     }
 
+    pub(super) fn record_anew(&mut self) {
+        self.recorded = None;
+    }
     /// No page waits for the state.
     pub(super) fn is_served(&self) -> bool {
         let waits = |p: &Page| matches!(p.step, Showing::Waits { .. });

@@ -1603,6 +1603,10 @@ impl Core {
             return self.final_saved(false);
         }
         self.expire_past(chrono::Utc::now());
+        // (Also what the save before has asked for: that one may give up on it.)
+        for terminal in self.sessions.iter_mut().filter_map(|s| s.terminal.as_mut()) {
+            terminal.record_anew();
+        }
         let snapshot = Snapshot { last: true, ..self.snapshot() };
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
@@ -1757,6 +1761,7 @@ impl Core {
                         session.note(EARLY_LOST, cap);
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
+                    self.no_program(&id);
                     crate::log_warn!("{line}");
                     self.audit("server", "server", &line);
                 }

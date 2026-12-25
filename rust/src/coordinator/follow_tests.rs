@@ -715,6 +715,98 @@ fn a_handover_waits_for_a_state_that_comes_late() {
     assert!(after.len() == 1 && after != before, "{after:?}");
 }
 
+/// Nothing can keep its new shell: a page that waits is served, and the
+/// terminal of the one before is nobody's any more.
+#[test]
+fn a_page_that_waits_is_served_when_nothing_keeps_the_new_shell() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+    let mut page = Page::attaches(&mut rig, &id);
+    *rig.backend.kept_in.lock().unwrap() = None;
+    rig.emit(0, PtyEvent::NotKept("no room".into()));
+    drop(stuck);
+    let tab = &rig.core.sessions[0];
+    assert!(tab.alive && tab.kept.is_none() && tab.terminal.is_none());
+    rig.output(1, b"here");
+    page.reads(&mut rig, &id);
+    assert!(page.hello["alive"] == true && page.printed.ends_with(b"filehere"));
+    assert!(page.types(&mut rig, &id));
+}
+
+/// A line of bt's own in front of the new shell is no output that is missing.
+#[test]
+fn what_is_said_before_a_new_shell_does_not_hold_it() {
+    for update in [false, true] {
+        let p = Persisted::new();
+        let (mut rig, _) = at_work(&p);
+        rig.core.sessions[0].early = None; // (typed, and more than is held)
+        if update {
+            holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+            let reply = oneshot::channel().0;
+            rig.core.handle(Command::UpdateProceed { token: None, reply });
+            p.disk.flush();
+            rig.pump();
+        }
+        holder(&rig, 0).clone().goes(&mut rig);
+        rig.emit(0, PtyEvent::NotKept("no answer".into()));
+        rig.core.update_resume();
+        let said = rig.core.sessions[0].transcript.text_since(0.0);
+        assert!(said.contains("was not passed on"), "{said}");
+        writes(&mut rig, 1, b"\x1b[2J\x1b[Hnew");
+        let (tell, known) = std::sync::mpsc::channel();
+        let terminal = rig.core.sessions[0].terminal.as_ref().unwrap();
+        terminal.asks_known(move |known| tell.send(known).unwrap());
+        assert!(known.recv().unwrap(), "update: {update}");
+    }
+}
+
+/// What an ordinary save has asked for just before, and gives up on, is asked
+/// for again by the final one.
+#[test]
+fn a_handover_does_not_rely_on_the_save_before_it() {
+    let p = Persisted::new();
+    let (mut rig, _) = at_work(&p);
+    save(&mut rig, &p);
+    let stuck = rig.core.sessions[0].terminal.as_ref().unwrap().stuck();
+    writes(&mut rig, 0, b"more");
+    rig.core.persist_now();
+    std::thread::sleep(Duration::from_millis(300));
+    rig.core.final_save();
+    std::thread::sleep(2 * follow::SAVE_WAITS);
+    drop(stuck);
+    p.disk.flush();
+    assert_eq!(states(&rig, 0).len(), 1);
+}
+
+/// After an update that was not applied: no shell comes, and the tab says so.
+#[test]
+fn a_shell_that_does_not_come_back_is_said_in_a_tab_taken_over() {
+    let p = Persisted::new();
+    let (mut rig, id) = at_work(&p);
+    save(&mut rig, &p);
+    let mut rig = after(&p, rig, here);
+    let reply = oneshot::channel().0;
+    rig.core.handle(Command::UpdateProceed { token: None, reply });
+    p.disk.flush();
+    rig.pump();
+    let session = &mut rig.core.sessions[0];
+    (session.pty, session.kept) = (None, None);
+    (session.alive, session.stopped_by_product) = (false, true);
+    *rig.backend.fail_all.lock().unwrap() = true;
+    rig.core.update_resume();
+    let mut client = rig.attach_to(&id);
+    let shown = client.drain().into_iter().filter_map(|m| match m {
+        Outbound::Binary(bytes) => Some(bytes),
+        _ => None,
+    });
+    let shown = shown.collect::<Vec<_>>().concat();
+    let shown = String::from_utf8_lossy(&shown);
+    assert!(shown.contains("could not"), "{shown}");
+}
+
 /// The second audit of #403, 1: another page that ends the hold proves nothing
 /// for a page that was never asked, or has not answered.
 #[test]

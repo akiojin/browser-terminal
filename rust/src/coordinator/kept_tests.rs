@@ -18,7 +18,7 @@ pub(super) struct Holder {
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
     /// Its program is not there yet.
-    starting: std::sync::atomic::AtomicBool,
+    pub(super) starting: std::sync::atomic::AtomicBool,
     away: Mutex<Option<crate::pty::Away>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
