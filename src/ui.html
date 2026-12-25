@@ -6203,17 +6203,18 @@ function noteExperiments(on) {
 // browser, when somebody can see it.
 const KEEPS_TOLD_KEY = "bt.keepsTold";
 function noteKeeps() {
-  if (document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
+  if (PANE || document.hidden || settingStored(KEEPS_TOLD_KEY) === "1") return;
   storeSetting(KEEPS_TOLD_KEY, "1");
-  tabNoteToo("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
+  tabNote("New sessions now keep running while bt restarts or updates, and while no page is open. Quit in the tray ends them.");
 }
 // There was no server for a while, and sessions ran on (BT-005 FR-19): said
 // once in each browser.
 const ABSENCE_TOLD_KEY = "bt.absenceTold";
-function noteAbsence(absence) {
-  if (document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
+// `unsent`: what the notice says already (seatUnsent()). It holds one text.
+function noteAbsence(absence, unsent) {
+  if (PANE || document.hidden || settingStored(ABSENCE_TOLD_KEY) === String(absence.to)) return false;
   storeSetting(ABSENCE_TOLD_KEY, String(absence.to));
-  tabNoteToo(absenceNote(absence));
+  tabNote((unsent ? unsent + " " : "") + absenceNote(absence), !!unsent);
   return true;
 }
 function absenceNote({ from, to, kept, ended }) {
@@ -7413,7 +7414,6 @@ let seatBack = false;  // it came back, and the user has not gone on in it yet
 let seatSlow = false;  // the quick tries are used up: looked at with each poll of the list
 let seatTurn = 0;      // counts the looks: one that was overtaken is void
 let seatDropped = false; // something was typed while it was lost
-let seatSaid = "";     // what was said as this tab came back, if anything
 let seatAsking = false; // the past sessions are being asked for
 const SEAT_QUICK = 5;  // tries with growing delays (15.5 s in all)
 function seatSet(next) {
@@ -7440,15 +7440,11 @@ function seatNote(why) {
 function seatTrying() { return (seatState === "lost" ? SEAT_KEPT : "") + "Trying again…"; }
 function seatUnsent() {
   // The notice went with the break. When something was typed during it, that
-  // it was not sent is said once more.
-  seatSaid = seatDropped ? "What was typed while the connection was gone was not sent." : "";
-  if (seatSaid) tabNote(seatSaid, true);
+  // it was not sent is said once more. Gives what was said.
+  const text = seatDropped ? "What was typed while the connection was gone was not sent." : "";
+  if (text) tabNote(text, true);
   seatDropped = false;
-}
-function tabNoteToo(text) {
-  // What the server has to say of the tab that is on show now. As the page
-  // comes back it does not take the place of what the page itself has said.
-  tabNote((seatSaid && seatSaid + " ") + text, !!seatSaid);
+  return text;
 }
 function seatLost() {
   // Its connection broke, or was refused.
@@ -7460,12 +7456,13 @@ function seatLost() {
   if (!composing) { if (ime.value) seatDropped = true; ime.value = ""; }
 }
 function seatHello(msg) {
-  // The tab is on show (again).
+  // The tab is on show (again). Gives what the notice says of the break.
+  let unsent = "";
   const back = seatState === "lost" && seat.id === msg.id && seat.shown;
-  seatSaid = "";
   seatSet({ id: msg.id, shown: true, alive: msg.alive !== false, run: msg.run, assignment: msg.assignment, kept: msg.kept === true, any: false });
-  if (back) { seatBack = true; seatSay("", ""); seatUnsent(); }
+  if (back) { seatBack = true; seatSay("", ""); unsent = seatUnsent(); }
   seatDropped = false;
+  return unsent;
 }
 function seatResumed() {
   // Its stream goes on where it stopped: the same shell, the same screen.
@@ -7902,7 +7899,7 @@ function connect() {
           }
           inputGuardUntil = 0; // the switch has settled (Issue #78)
           resetRecovery();
-          seatHello(msg);
+          const unsent = seatHello(msg);
           errorAlertArmed = false;
           sessionId = msg.id;
           castSupported = msg.cast === true;
@@ -7948,9 +7945,9 @@ function connect() {
           noteHistoryHello(msg);
           noteExperiments(msg.experiments);
           setStatus("connected — " + msg.name + (msg.alive ? "" : sessionHeld(msg) ? " (on hold)" : " (exited)"), true);
-          if (sessionHeld(msg)) tabNoteToo(heldNote(msg.held));
-          else if (msg.absence && noteAbsence(msg.absence)) { /* (one note at a time) */ }
-          else if (msg.keeps === true) noteKeeps();
+          if (sessionHeld(msg)) tabNote((unsent ? unsent + " " : "") + heldNote(msg.held), !!unsent);
+          else if (msg.absence && noteAbsence(msg.absence, unsent)) { /* (one note at a time) */ }
+          else if (msg.keeps === true && !unsent) noteKeeps(); // (or with a later hello)
           // The hello says how much history follows (replay_bytes): the
           // loading display stays until that has been read and drawn. None
           // (a session that has printed nothing yet), or a server that
