@@ -14,6 +14,8 @@ pub(super) const LOCK: &str = "lock";
 /// A holder that is not told what to start ends by itself before this.
 const UNDER_WAY: Duration = Duration::from_secs(90);
 
+pub(super) const SILENT: &str = "the process that keeps its terminal does not answer";
+
 pub enum Now {
     /// The holder answers, and takes this host as its writer.
     Here(Status),
@@ -176,11 +178,7 @@ impl Controller<'_> {
             match self.request(&dir, &intent, Action::Inspect) {
                 Ok(status) => return Ok(Now::Here(status)),
                 // (It may have gone just now.)
-                Err(_) if holder.is_running() => {
-                    return Err(io::Error::other(
-                        "the process that keeps its terminal does not answer",
-                    ))
-                }
+                Err(_) if holder.is_running() => return Err(io::Error::other(SILENT)),
                 Err(_) => {}
             }
         }
@@ -203,7 +201,13 @@ impl Controller<'_> {
 }
 
 /// For a person: what the system calls an error says little.
-fn said(e: &io::Error) -> String {
+pub(super) fn said(e: &io::Error) -> String {
+    if matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        return SILENT.into();
+    }
     let kind = matches!(
         e.kind(),
         io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof

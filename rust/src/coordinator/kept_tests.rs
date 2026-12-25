@@ -17,6 +17,8 @@ pub(super) struct Holder {
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
+    /// Its program is not there yet.
+    starting: std::sync::atomic::AtomicBool,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -32,6 +34,7 @@ impl Holder {
             awaited: Mutex::default(),
             gone: Mutex::default(),
             lock: Mutex::default(),
+            starting: Default::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -81,7 +84,7 @@ impl Retained for Holder {
         &self.id
     }
     fn pid(&self) -> Option<u32> {
-        Some(4242)
+        (!self.starting.load(Ordering::Relaxed)).then_some(4242)
     }
     fn identity(&self) -> Identity {
         Identity {
@@ -677,9 +680,10 @@ fn a_tab_whose_directory_is_gone_gets_its_shell_at_home() {
     assert_eq!(rig.core.sessions[0].generation, who);
 }
 
-/// R3: the final save of an update is under way.
+/// R3: the final save of an update is under way. What ends then is the next
+/// version's to find (BT-003 FR-86), or this one's, if it goes on.
 #[test]
-fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
+fn a_shell_that_ends_during_the_final_save_is_not_released_with_it() {
     for fails in [false, true] {
         let p = Persisted::new();
         let mut rig = started(&p);
@@ -702,17 +706,19 @@ fn a_shell_that_ends_during_the_final_save_is_released_after_it() {
         p.disk.flush();
         let saved: &[&str] = if fails { &[] } else { &["saved 13 13"] };
         assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), 2);
         while let Ok(command) = rig.rx.try_recv() {
             rig.core.handle(command);
         }
         p.disk.flush();
+        assert_eq!(seat.heard(), saved);
+        assert_eq!(rig.list().len(), if fails { 1 } else { 2 });
         if fails {
             // Service goes on, and so does the holder until the next save.
-            assert!(seat.heard().is_empty());
             std::fs::remove_dir_all(&new).unwrap();
             save(&mut rig, &p);
+            assert_eq!(seat.heard().last().unwrap(), "release");
         }
-        assert_eq!(seat.heard().last().unwrap(), "release");
     }
 }
 
@@ -1118,6 +1124,139 @@ fn a_restart_does_not_wait_for_a_holder_that_is_silent() {
     // Its end comes after all: nothing more happens to the tab.
     rig.emit(0, PtyEvent::Exited);
     assert_eq!(rig.list().len(), 1);
+}
+
+/// `start`, while no history can be read by it; and where that of `id` is.
+fn unread(p: &Persisted, id: &str, start: impl FnOnce() -> Rig) -> (Rig, PathBuf) {
+    fault::unreadable(usize::MAX);
+    let rig = start();
+    fault::unreadable(0);
+    let file = split::history_dir(&p.store()).join(format!("open-{id}.log"));
+    (rig, file)
+}
+/// The tab `id` has to wait, and its history could not be read just when the
+/// server started.
+fn started_without_its_history(p: &Persisted, rig: Rig, id: &str) -> (Rig, PathBuf) {
+    let (mut rig, file) = unread(p, id, || after(p, rig, here));
+    assert!(rig.list()[0].held.is_some());
+    // (Without the lock it gets, as nothing says whether it had one.)
+    rig.core.sessions[0].lock = None;
+    (rig, file)
+}
+fn lines(what: &str, many: usize) -> Vec<u8> {
+    let lines = (0..many).map(|n| format!("{what} {n:06}\r\n"));
+    lines.collect::<String>().into_bytes()
+}
+fn holds(bytes: &[u8], part: &[u8]) -> bool {
+    bytes.windows(part.len()).any(|there| there == part)
+}
+
+/// Nothing that comes later is written over it: here, when it is closed.
+#[test]
+fn a_history_that_was_not_read_at_the_start_is_whole_when_its_tab_is_closed() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    writes(&mut rig, 0, &before);
+    save(&mut rig, &p);
+    let (mut rig, file) = started_without_its_history(&p, rig, &id);
+    save(&mut rig, &p);
+    assert_eq!(restored(&p, &holder(&rig, 0)).behind, 0);
+    rig.core.act(&id, None, Action::Close(Close::Ui { unless_running: false })).unwrap();
+    save(&mut rig, &p);
+    let there = std::fs::read_dir(file.parent().unwrap()).unwrap();
+    let mut there = there.map(|f| std::fs::read(f.unwrap().path()).unwrap());
+    assert!(there.any(|bytes| holds(&bytes, &before)));
+}
+
+/// And here, when it gets a new shell, which puts out more than the file has
+/// before the first save.
+#[test]
+fn what_a_new_shell_puts_out_goes_behind_a_history_that_was_not_read() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    writes(&mut rig, 0, &before);
+    save(&mut rig, &p);
+    let (mut rig, file) = started_without_its_history(&p, rig, &id);
+    let start = serde_json::json!({"session": id, "profile_id": null});
+    rig.core.cfg.home = p.dir.clone();
+    // (A restart of it was interrupted: a person starts the tab.)
+    rig.core.sessions[0].binding.profile_pending = true;
+    *holder(&rig, 0).gone.lock().unwrap() = true;
+    rig.core.manage("/profiles/start", start, None).unwrap();
+    assert!(rig.list()[0].alive);
+    let more = lines("new", 10_000);
+    writes(&mut rig, 1, &more);
+    save(&mut rig, &p);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(holds(&bytes, &before) && holds(&bytes, &more));
+}
+
+/// And here, when it is an ordinary tab, which gets its new shell at once.
+#[test]
+fn an_ordinary_history_that_was_not_read_is_not_written_over() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    let id = rig.attach_new().session();
+    let before = lines("line", 5_000);
+    rig.emit(0, PtyEvent::Output(before.clone()));
+    save(&mut rig, &p);
+    drop(rig);
+    let (mut rig, file) = unread(&p, &id, || p.started());
+    let more = lines("new", 10_000);
+    rig.emit(0, PtyEvent::Output(more.clone()));
+    save(&mut rig, &p);
+    let bytes = std::fs::read(&file).unwrap();
+    assert!(holds(&bytes, &before) && holds(&bytes, &more));
+}
+
+/// The host before had also died between a history and the index: the file is
+/// longer than the index says.
+#[test]
+fn an_unread_history_that_the_index_does_not_know_whole_is_gone_on_with() {
+    for kept in [false, true] {
+        let p = Persisted::new();
+        let mut rig = if kept { started(&p) } else { p.started() };
+        let id = rig.attach_new().session();
+        let puts_out = |rig: &mut Rig, n, bytes: &[u8]| match kept {
+            true => writes(rig, n, bytes),
+            false => rig.emit(n, PtyEvent::Output(bytes.to_vec())),
+        };
+        let (before, behind) = (lines("line", 5_000), lines("behind", 1_000));
+        puts_out(&mut rig, 0, &before);
+        save(&mut rig, &p);
+        let index = std::fs::read(p.index()).unwrap();
+        puts_out(&mut rig, 0, &behind);
+        save(&mut rig, &p);
+        let (mut rig, file) = match kept {
+            false => {
+                drop(rig);
+                std::fs::write(p.index(), index).unwrap();
+                unread(&p, &id, || p.started())
+            }
+            true => {
+                p.disk.flush();
+                std::fs::write(p.index(), index).unwrap();
+                let (mut rig, file) = started_without_its_history(&p, rig, &id);
+                rig.core.cfg.home = p.dir.clone();
+                rig.core.sessions[0].binding.profile_pending = true;
+                *holder(&rig, 0).gone.lock().unwrap() = true;
+                let start = serde_json::json!({"session": id, "profile_id": null});
+                rig.core.manage("/profiles/start", start, None).unwrap();
+                (rig, file)
+            }
+        };
+        let more = lines("new", 10_000);
+        let n = usize::from(kept);
+        puts_out(&mut rig, n, &more);
+        save(&mut rig, &p);
+        let bytes = std::fs::read(&file).unwrap();
+        assert!(holds(&bytes, &before) && holds(&bytes, &behind));
+        assert!(holds(&bytes, &more), "{kept}");
+    }
 }
 
 /// The audit of #396, R4: a tab that is held can be closed, which ends its
@@ -1541,135 +1680,114 @@ fn a_new_tab_without_a_holder_is_answered_at_once() {
     assert_eq!(rig.core.save_count, 1);
 }
 
-/// `start`, while no history can be read by it; and where that of `id` is.
-fn unread(p: &Persisted, id: &str, start: impl FnOnce() -> Rig) -> (Rig, PathBuf) {
-    fault::unreadable(usize::MAX);
-    let rig = start();
-    fault::unreadable(0);
-    let file = split::history_dir(&p.store()).join(format!("open-{id}.log"));
-    (rig, file)
-}
-/// The tab `id` has to wait, and its history could not be read just when the
-/// server started.
-fn started_without_its_history(p: &Persisted, rig: Rig, id: &str) -> (Rig, PathBuf) {
-    let (mut rig, file) = unread(p, id, || after(p, rig, here));
-    assert!(rig.list()[0].held.is_some());
-    // (Without the lock it gets, as nothing says whether it had one.)
-    rig.core.sessions[0].lock = None;
-    (rig, file)
-}
-fn lines(what: &str, many: usize) -> Vec<u8> {
-    let lines = (0..many).map(|n| format!("{what} {n:06}\r\n"));
-    lines.collect::<String>().into_bytes()
-}
-fn holds(bytes: &[u8], part: &[u8]) -> bool {
-    bytes.windows(part.len()).any(|there| there == part)
+/// Goes on with an update as far as the final save. Tabs 0 and 1.
+fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
+    let ticket = rig.core.ticket();
+    assert!(ticket.needs_confirmation() && ticket.sessions.iter().all(|s| s.kept));
+    let said = ticket.confirmation().concat();
+    assert!(!said.contains("ended") && said.contains("2 sessions keep running"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    assert!(answer.try_recv().is_err());
+    p.disk.flush();
+    rig.pump();
+    answer
 }
 
-/// Nothing that comes later is written over it: here, when it is closed.
+/// BT-004 FR-28, BT-002 FR-47: an update ends nothing that a holder has, and
+/// the next version goes on with it.
 #[test]
-fn a_history_that_was_not_read_at_the_start_is_whole_when_its_tab_is_closed() {
+fn an_update_leaves_the_kept_shells_to_the_next_version() {
     let p = Persisted::new();
     let mut rig = started(&p);
-    let id = rig.attach_new().session();
-    let before = lines("line", 5_000);
-    writes(&mut rig, 0, &before);
-    save(&mut rig, &p);
-    let (mut rig, file) = started_without_its_history(&p, rig, &id);
-    save(&mut rig, &p);
-    assert_eq!(restored(&p, &holder(&rig, 0)).behind, 0);
-    rig.core.act(&id, None, Action::Close(Close::Ui { unless_running: false })).unwrap();
-    save(&mut rig, &p);
-    let there = std::fs::read_dir(file.parent().unwrap()).unwrap();
-    let mut there = there.map(|f| std::fs::read(f.unwrap().path()).unwrap());
-    assert!(there.any(|bytes| holds(&bytes, &before)));
-}
-
-/// And here, when it gets a new shell, which puts out more than the file has
-/// before the first save.
-#[test]
-fn what_a_new_shell_puts_out_goes_behind_a_history_that_was_not_read() {
-    let p = Persisted::new();
-    let mut rig = started(&p);
-    let id = rig.attach_new().session();
-    let before = lines("line", 5_000);
-    writes(&mut rig, 0, &before);
-    save(&mut rig, &p);
-    let (mut rig, file) = started_without_its_history(&p, rig, &id);
-    let start = serde_json::json!({"session": id, "profile_id": null});
-    rig.core.cfg.home = p.dir.clone();
-    // (A restart of it was interrupted: a person starts the tab.)
-    rig.core.sessions[0].binding.profile_pending = true;
-    *holder(&rig, 0).gone.lock().unwrap() = true;
-    rig.core.manage("/profiles/start", start, None).unwrap();
-    assert!(rig.list()[0].alive);
-    let more = lines("new", 10_000);
-    writes(&mut rig, 1, &more);
-    save(&mut rig, &p);
-    let bytes = std::fs::read(&file).unwrap();
-    assert!(holds(&bytes, &before) && holds(&bytes, &more));
-}
-
-/// And here, when it is an ordinary tab, which gets its new shell at once.
-#[test]
-fn an_ordinary_history_that_was_not_read_is_not_written_over() {
-    let p = Persisted::new();
-    let mut rig = p.started();
-    let id = rig.attach_new().session();
-    let before = lines("line", 5_000);
-    rig.emit(0, PtyEvent::Output(before.clone()));
-    save(&mut rig, &p);
-    drop(rig);
-    let (mut rig, file) = unread(&p, &id, || p.started());
-    let more = lines("new", 10_000);
-    rig.emit(0, PtyEvent::Output(more.clone()));
-    save(&mut rig, &p);
-    let bytes = std::fs::read(&file).unwrap();
-    assert!(holds(&bytes, &before) && holds(&bytes, &more));
-}
-
-/// The host before had also died between a history and the index: the file is
-/// longer than the index says.
-#[test]
-fn an_unread_history_that_the_index_does_not_know_whole_is_gone_on_with() {
-    for kept in [false, true] {
-        let p = Persisted::new();
-        let mut rig = if kept { started(&p) } else { p.started() };
-        let id = rig.attach_new().session();
-        let puts_out = |rig: &mut Rig, n, bytes: &[u8]| match kept {
-            true => writes(rig, n, bytes),
-            false => rig.emit(n, PtyEvent::Output(bytes.to_vec())),
-        };
-        let (before, behind) = (lines("line", 5_000), lines("behind", 1_000));
-        puts_out(&mut rig, 0, &before);
-        save(&mut rig, &p);
-        let index = std::fs::read(p.index()).unwrap();
-        puts_out(&mut rig, 0, &behind);
-        save(&mut rig, &p);
-        let (mut rig, file) = match kept {
-            false => {
-                drop(rig);
-                std::fs::write(p.index(), index).unwrap();
-                unread(&p, &id, || p.started())
-            }
-            true => {
-                p.disk.flush();
-                std::fs::write(p.index(), index).unwrap();
-                let (mut rig, file) = started_without_its_history(&p, rig, &id);
-                rig.core.cfg.home = p.dir.clone();
-                rig.core.sessions[0].binding.profile_pending = true;
-                *holder(&rig, 0).gone.lock().unwrap() = true;
-                let start = serde_json::json!({"session": id, "profile_id": null});
-                rig.core.manage("/profiles/start", start, None).unwrap();
-                (rig, file)
-            }
-        };
-        let more = lines("new", 10_000);
-        let n = usize::from(kept);
-        puts_out(&mut rig, n, &more);
-        save(&mut rig, &p);
-        let bytes = std::fs::read(&file).unwrap();
-        assert!(holds(&bytes, &before) && holds(&bytes, &behind));
-        assert!(holds(&bytes, &more), "{kept}");
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    writes(&mut rig, 0, b"before");
+    let mut answer = updating(&p, &mut rig);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
+    assert!(rig.ops(0, 0).is_empty() && rig.ops(1, 0).is_empty());
+    // This host has it, but it is not saved any more: the holder keeps it.
+    writes(&mut rig, 0, b" between");
+    // One ends just now. It is no tab without a shell yet, and no past one.
+    writes(&mut rig, 1, b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert!(rig.list().iter().all(|s| s.alive));
+    rig.backend.leave().unwrap();
+    rig.core.shutdown();
+    let seats = [holder(&rig, 0), holder(&rig, 1)];
+    for seat in &seats {
+        assert!(!seat.released() && !seat.heard().iter().any(|t| t == "end"));
     }
+    seats[0].output.lock().unwrap().push(b" after");
+    let mut rig = after(&p, rig, here);
+    assert_eq!(new_shells(&rig), 0);
+    assert_eq!(shown(&mut rig, &ids[0]), b"before between after");
+    assert_eq!(shown(&mut rig, &ids[1]), b"last words");
+    rig.emit(1, PtyEvent::Exited);
+    assert_eq!(rig.list().len(), 1);
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+}
+
+/// The next version does not come: this one goes on as if nothing had been.
+#[test]
+fn an_update_that_did_not_happen_leaves_the_kept_shells_as_they_were() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    let _answer = updating(&p, &mut rig);
+    rig.backend.leave().unwrap();
+    writes(&mut rig, 0, b"meanwhile");
+    rig.emit(1, PtyEvent::Exited);
+    rig.backend.retake();
+    rig.core.update_resume();
+    // (Those that were there.)
+    assert_eq!(new_shells(&rig), 2);
+    let tabs = rig.list();
+    assert_eq!((tabs.len(), tabs[0].alive), (1, true));
+    assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
+    assert_eq!(shown(&mut rig, &ids[0]), b"meanwhile");
+    rig.core.input(&ids[0], b"x".to_vec(), true);
+    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"x".to_vec())]);
+    assert!(!holder(&rig, 0).released());
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"meanwhile");
+    p.disk.flush();
+    assert!(holder(&rig, 1).released());
+}
+
+/// bt is asked to stop before the next version is started: an ordinary stop.
+#[test]
+fn a_stop_before_the_handover_ends_the_kept_shells() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let (_a, _b) = (rig.attach_new(), rig.attach_new());
+    let _answer = updating(&p, &mut rig);
+    writes(&mut rig, 0, b"unsaved");
+    rig.core.shutdown();
+    p.disk.flush();
+    assert_eq!(p.saved()[0].scrollback, b"unsaved");
+    for n in 0..2 {
+        assert_eq!(rig.ops(n, 1), [PtyOp::Kill]);
+        assert!(holder(&rig, n).heard().iter().any(|t| t == "end"));
+    }
+}
+
+/// A shell that is still being started cannot be handed over.
+#[test]
+fn an_update_ends_a_kept_shell_that_is_only_starting() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+    let ticket = rig.core.ticket();
+    assert!(ticket.confirmation()[0].contains("will be ended"));
+    let (reply, mut answer) = oneshot::channel();
+    rig.core
+        .handle(Command::UpdateProceed { token: None, reply });
+    p.disk.flush();
+    rig.pump();
+    assert_eq!(rig.ops(0, 1), [PtyOp::Kill]);
+    assert!(answer.try_recv().is_err());
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(answer.try_recv().unwrap(), HandoverStep::Saved);
 }

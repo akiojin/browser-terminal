@@ -367,6 +367,16 @@ pub enum ExecOutcome {
     Updating,
 }
 
+/// A tab as a handover to another version sees it.
+pub struct HandedTab {
+    pub id: String,
+    /// For a person.
+    pub name: String,
+    /// What was typed into a shell that goes on, and has not reached its
+    /// holder.
+    pub unwritten: Option<Arc<crate::pty::Unwritten>>,
+}
+
 /// How going on with a ticket ended (BT-004 FR-9 – FR-13).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HandoverStep {
@@ -771,6 +781,8 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// The tabs, as a handover knows them.
+    UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
 }
 
@@ -1033,6 +1045,12 @@ impl Session {
         }
     }
 
+    /// An update does not end its shell: a holder has it (BT-004 FR-28). (One
+    /// that is only being started cannot be handed over.)
+    fn goes_on(&self) -> bool {
+        self.alive && !self.stopped_by_product && self.kept.as_ref().is_some_and(|kept| kept.link.0.pid().is_some())
+    }
+
     fn info(&self) -> SessionInfo {
         SessionInfo {
             id: self.id.clone(),
@@ -1238,6 +1256,8 @@ pub struct Core {
     over: Vec<split::Link>,
     /// A tab is being made: whether a save was asked for meanwhile.
     opening: Option<bool>,
+    /// Kept shells that ended while a handover is under way.
+    ended: Vec<String>,
     /// New tabs whose first save is under way.
     waiting: Vec<created::Waiting>,
     /// Those that are open and not in the store.
@@ -1301,6 +1321,7 @@ impl Core {
             id_source: Box::new(random_session_id),
             restore_executed: false,
             over: Vec::new(),
+            ended: Vec::new(),
             opening: None,
             waiting: Vec::new(),
             unsaved: Vec::new(),
@@ -1339,6 +1360,7 @@ impl Core {
                 name: s.user_name.clone().unwrap_or_else(|| s.name.clone()),
                 alive: s.alive,
                 cwd_tracked: s.cwd_tracked,
+                kept: s.goes_on(),
                 busy: s.alive && s.pty.as_ref().is_some_and(|pty| parents.has(pty.pid())),
             })
             .collect();
@@ -1436,6 +1458,7 @@ impl Core {
                 self.audit("server", "server", &format!("update: {}", crate::guard::FINAL_SAVE_FAILED));
                 // What arrived meanwhile is saved as usual.
                 self.schedule_persist();
+                self.ended_meanwhile();
                 if let Some(reply) = self.handover_reply.take() {
                     let _ = reply.send(HandoverStep::FinalSaveFailed);
                 }
@@ -1444,9 +1467,26 @@ impl Core {
         }
     }
 
+    fn handed_tabs(&self) -> Vec<HandedTab> {
+        let tab = |session: &Session| HandedTab {
+            id: session.id.clone(),
+            // (A name that a person gave is not written down with saving off.)
+            name: session.user_name.clone().filter(|_| self.cfg.store.is_some()).unwrap_or_else(|| session.name.clone()),
+            unwritten: session.pty.as_ref().filter(|_| session.goes_on()).map(PtyWorker::unwritten),
+        };
+        self.sessions.iter().map(tab).collect()
+    }
+
+    /// Service goes on after all: the kept shells that ended are over now.
+    fn ended_meanwhile(&mut self) {
+        for id in std::mem::take(&mut self.ended) {
+            self.pty_exited(&id);
+        }
+    }
+
     /// After Saved: once no shell is left, the waiting caller is answered.
     fn handover_shells_ended(&mut self) {
-        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive) {
+        if self.guard.state() != GuardState::Saved || self.sessions.iter().any(|s| s.alive && !s.goes_on()) {
             return;
         }
         if let Some(reply) = self.handover_reply.take() {
@@ -1539,6 +1579,7 @@ impl Core {
         }
         // The set of sessions is not what any earlier ticket was for.
         self.guard.creation_accepted();
+        self.ended_meanwhile();
         self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
         self.audit("server", "server", "update: not applied; service resumed");
         self.persist_now();
@@ -2446,6 +2487,12 @@ impl Core {
         if !session.alive {
             return;
         }
+        if session.goes_on() && !self.guard.accepts_work() {
+            // The next version finds that, with its last words (BT-003 FR-86).
+            // Or this one goes on.
+            self.ended.push(id.to_owned());
+            return;
+        }
         session.alive = false;
         let kept = session.kept.take();
         // The stream has ended: release the worker (and its thread) now
@@ -2808,7 +2855,7 @@ impl Core {
     /// tabs first and then drops the sessions, so the ends of the shells
     /// it kills find no session.
     pub fn quiesce(&mut self) {
-        for session in &mut self.sessions {
+        for session in self.sessions.iter_mut().filter(|s| !s.goes_on()) {
             if let Some(pty) = session.pty.take().filter(|_| session.alive) {
                 session.stopped_by_product = true;
                 pty.kill();
@@ -2960,6 +3007,12 @@ impl Core {
     /// would replace it with an empty list). The caller must let the disk
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
+        let left = self.backend.has_left();
+        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
+            // Not handed over after all, and nothing goes on without a host:
+            // an ordinary stop.
+            self.guard.resume();
+        }
         self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
@@ -2981,7 +3034,7 @@ impl Core {
                 self.audit(&session.name, "server", "session closed: server stopped");
             }
             session.broadcast(&Outbound::Close);
-            if let Some(pty) = session.pty.take() {
+            if let Some(pty) = session.pty.take().filter(|_| !(left && session.goes_on())) {
                 pty.kill();
                 shells.push(pty);
             }
@@ -3575,6 +3628,9 @@ impl Core {
                 self.update_resume();
                 let _ = reply.send(());
             }
+            Command::UpdateTabs { reply } => {
+                let _ = reply.send(self.handed_tabs());
+            }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
                     session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
@@ -3668,6 +3724,11 @@ impl Coordinator {
     /// connection (BT-002 FR-32).
     pub async fn update_disconnect(&self) {
         self.ask(|reply| Command::UpdateDisconnect { reply }).await;
+    }
+
+    /// See [`HandedTab`].
+    pub async fn update_tabs(&self) -> Vec<HandedTab> {
+        self.ask(|reply| Command::UpdateTabs { reply }).await.unwrap_or_default()
     }
 
     fn send(&self, cmd: Command) {
@@ -3865,6 +3926,8 @@ mod tests {
         /// The births that were tried: a holder takes none a second time.
         births: Mutex<Vec<uuid::Uuid>>,
         saving_paused: Mutex<bool>,
+        /// See [`PtyBackend::has_left`].
+        gone: AtomicBool,
     }
 
     struct FakePty(Arc<Mutex<Vec<PtyOp>>>, Arc<Mutex<Option<PathBuf>>>, Arc<Mutex<usize>>, Option<Arc<kept_tests::Holder>>);
@@ -3905,6 +3968,16 @@ mod tests {
     }
 
     impl PtyBackend for FakeBackend {
+        fn leave(&self) -> std::io::Result<()> {
+            self.gone.store(true, Ordering::Relaxed);
+            Ok(())
+        }
+        fn retake(&self) {
+            self.gone.store(false, Ordering::Relaxed);
+        }
+        fn has_left(&self) -> bool {
+            self.gone.load(Ordering::Relaxed)
+        }
         fn left(&self) -> std::io::Result<Vec<crate::pty::Left>> {
             if self.kept_in.lock().unwrap().is_none() { return Ok(vec![]) }
             self.left.lock().unwrap().take().ok_or_else(|| std::io::Error::other("something unknown is there"))
