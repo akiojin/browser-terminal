@@ -10,7 +10,7 @@ pub use aside::{listed, Aside};
 pub use quit::look_back;
 pub(super) use quit::{said, NOT_SEEN};
 
-use super::holder::{forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
+use super::holder::{forget_records, forget_visitors, handoff, left::{silent, Now}, no_holder, Controller, Status, Typing};
 use super::shutdown::{self, Save, RECLAIM_WAIT};
 use super::{enable::Rollout, identity, output::Keep, replay::Point, Writer, RECORDS, STATE};
 use crate::image::Image;
@@ -701,12 +701,12 @@ impl Seat {
             }
         }
         let records = &self.host.records;
-        let _ = std::fs::remove_file(records.join(format!("{}.json", self.birth)));
-        super::terminal::file::forget(records, self.birth.into_bytes(), None);
-        // (Both only if they are empty. The directory of the records is made
-        // again for the next one.)
-        forget_visitors(records);
-        let _ = std::fs::remove_dir(records);
+        if let Err(e) = forget_records(records, self.birth) {
+            let id = &self.id;
+            crate::log_warn!("terminal {id}: its recovery record stays for now: {e}");
+        }
+        // (Both directories go only if they are empty. That of the records is
+        // made again for the next one.)
         controller.tidy();
         self.host.seats.lock().unwrap().remove(&self.id);
         self.state.lock().unwrap().gone = true;
