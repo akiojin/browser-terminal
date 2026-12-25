@@ -1,7 +1,9 @@
 # BT-006 設定と互換
 
-- 版: 39
+- 版: 40
 - 状態: 確定
+- 版 40 の出典: Issue #291（2026-12-25）。更新の途中の Quit の契機を監査ログに残す（FR-9。#134 と BT-002 FR-49
+  を合わせたもの）
 - 版 39 の出典: Issue #407（2026-12-24）。macOS の保持側のソケットの置き場が消えたときの作り直し
   （版 35・36 は #411・#134 が使う）
 - 版 38 の出典: Issue #291（2026-12-24）。復帰したタブの端末状態の受け渡しと入力の保留
@@ -185,7 +187,11 @@ Issue #91 により、接続が切れたクライアントへの続きの配送�
       ときは、もう 1 行 `server stopping: <契機> (after Stop server)` を残す。
     - 更新の引き継ぎは従来の `update:` の行が示し、試験中の候補の停止はこの行を
       残さない（BT-002 FR-19）。再起動で交代する間に届いた
-      Quit は、次のプロセスが `quit during a restart:` の行で示す。どの行も無いまま途切れた記録は、強制終了、異常終了、
+      Quit は、次のプロセスが `quit during a restart:` の行で示す。引き継ぎの間に Quit かシグナルが
+      届き、それでも交代したときは、交代した側が `server stopping: <契機> (during the handover: the next
+      process ends too)` を残し、更新で引き継いだ側は `server stopping: Quit, or a signal, during the
+      update` を残して終わる（版 40。BT-002 FR-49）。交代が決まった後に届いたものは、次のプロセスの行だけが
+      示す。頼まれた候補が、確定できず、何も戻さずに終わったことは `update/trial.log` が示す。どの行も無いまま途切れた記録は、強制終了、異常終了、
       電源断などで、製品の終了手順を通らずに終わったことを示す。
 - FR-10: ブラウザ UI（`src/ui.html`）は原則そのまま流用する。Rust バイナリは
   ui.html を埋め込み（`include_str!`）で配信する。
@@ -1263,6 +1269,8 @@ API の操作を人によるタブの選択として記録しない。覚えて�
   別の利用者（root）のプロセスである launchd の名前も引ける（`src/stop_reason.rs` の
   単体試験）。トレイの Stop server と Quit でも契機が残る（`tests/update_e2e.rs`、Windows と macOS）。
   Stop server の後も続いたタブを Quit が終えるときも残る（`tests/quit_e2e.rs`、同じ）。
+  更新の途中の Quit でも、頼まれた側と引き継いだ側に残る（版 40。`tests/update_e2e.rs` の
+  `quits_during_an_update`、同じ）。
 - AC-36（FR-33。版 29）: (a) 行の形、トークンの除去（percent-encode を含む）、上限での
   入れ替え、書けないときに止まらないこと、権限を単体テストで固定する（`src/applog.rs`）。
   (b) 実際の製品で、起動の行が残り、Developer mode の ON／OFF で詳細の行が増え、止まり、

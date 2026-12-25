@@ -72,7 +72,7 @@ use browser_terminal::server::{router, AppState, Sockets, UiSource, SOCKET_DRAIN
 use browser_terminal::stages;
 use browser_terminal::tray::model::ItemId;
 use browser_terminal::tray::service::{Service, Serving};
-use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, ServiceOutcome};
+use browser_terminal::update::journal::{Journal, Phase, RecoveryOutcome, ServiceOutcome, UpdateOutcome};
 use browser_terminal::update::resident::{Handover, UpdateHost, LAUNCHER_COMPAT};
 use browser_terminal::update::trial::{Candidate, Ending, TrialState};
 use browser_terminal::update::{build, handover, lock, now_ms, restart, trial};
@@ -91,6 +91,10 @@ mod comparison;
 
 /// How long a handover waits until what was typed has reached the terminals.
 const INPUT_GOES: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long an end waits for the record of an update that was committed just
+/// before it. The user's tabs are saved by then.
+const RECORD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 struct Args {
     config: Option<PathBuf>,
@@ -314,6 +318,8 @@ fn interrupt_listener() -> std::io::Result<impl std::future::Future<Output = Str
 /// What the audit log calls these two in the tray (BT-006 FR-9).
 const QUIT: &str = "Quit in the tray";
 const STOP: &str = "Stop server in the tray";
+/// Written by the next version: only the one before it knows what asked.
+const MEANWHILE: &str = "Quit, or a signal, during the update";
 
 /// Whether the process was asked to end, by whatever [`interrupt_listener`]
 /// hears. One listener for as long as the process lives: a signal that comes
@@ -330,6 +336,9 @@ impl Interrupt {
             tell.closed().await;
         });
         Ok(Interrupt(heard))
+    }
+    fn is_asked(&self) -> bool {
+        self.0.borrow().is_some()
     }
     /// What asked.
     async fn asked(mut self) -> String {
@@ -433,6 +442,7 @@ fn reside(args: Args) {
             Served::Exit(code) => {
                 // The icon goes before the process does.
                 resident.tray.close();
+                resident.pass_quit_on();
                 log_debug!("the process ends (exit code {code})");
                 applog::flush();
                 std::process::exit(code);
@@ -478,12 +488,47 @@ struct Resident {
     tray: Arc<Service>,
     /// The items picked in the tray's menu.
     picks: tokio::sync::mpsc::UnboundedReceiver<ItemId>,
+    /// What was picked while everything was being handed over (never Quit).
+    picked: std::collections::VecDeque<ItemId>,
     /// The server has served and stopped before in this process.
     again: bool,
     /// Known before the first shell exists.
     interrupt: Option<Interrupt>,
     /// What goes on while the server is stopped (BT-005 FR-19).
     kept: Option<KeptOn>,
+    /// To whom everything was handed over.
+    handed_over: Option<HandedOver>,
+    /// Quit was picked while that was under way.
+    quit_picked: bool,
+}
+
+impl Resident {
+    /// The last act of a process that has handed over: if it was asked to end
+    /// meanwhile, that was meant for bt, and the next version is told (BT-002
+    /// FR-49).
+    fn pass_quit_on(&mut self) {
+        let (Some(next), Some(installed)) = (&self.handed_over, &self.installed) else { return };
+        while let Ok(pick) = self.picks.try_recv() {
+            self.quit_picked |= pick == ItemId::Quit;
+        }
+        if self.quit_picked || self.interrupt.as_ref().is_some_and(Interrupt::is_asked) {
+            log_info!("asked to end after the handover: the next process ends in its place");
+            let told = match next {
+                HandedOver::Update(run_id) => browser_terminal::update::permit::leave_quit(&installed.dir, run_id),
+                HandedOver::Restart => restart::pass_on_quit(&installed.dir),
+            };
+            if let Err(e) = told {
+                log_warn!("the next process could not be told to end: {e}");
+            }
+        }
+    }
+}
+
+/// To the next version, in the run of that id, or to another process of the
+/// same version.
+enum HandedOver {
+    Update(String),
+    Restart,
 }
 
 /// The tabs whose terminals do not end with the server, and what they are
@@ -501,6 +546,7 @@ struct KeptOn {
 }
 impl KeptOn {
     async fn quit(self) {
+        self.coordinator.ends();
         self.coordinator.shutdown().await;
         let _ = tokio::task::spawn_blocking(move || self.disk.flush()).await;
     }
@@ -611,6 +657,9 @@ fn enter(args: &Args) -> Resident {
         again: false,
         interrupt: None,
         kept: None,
+        handed_over: None,
+        quit_picked: false,
+        picked: Default::default(),
     }
 }
 
@@ -639,7 +688,8 @@ async fn while_stopped(resident: &mut Resident) -> Option<String> {
             asked = &mut interrupt => return Some(asked),
             never = &mut measuring => match never {},
             never = &mut counting => match never {},
-            pick = resident.picks.recv() => pick,
+            pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => pick,
+            pick = resident.picks.recv(), if resident.picked.is_empty() => pick,
         };
         match pick {
             Some(ItemId::Start) => return None,
@@ -940,6 +990,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     let ready = Arc::new(AtomicBool::new(went_on));
     let (gave_up_tx, mut gave_up) = tokio::sync::mpsc::channel::<(String, bool)>(1);
     let mut trial_state = None;
+    // bt is to end, and this process is (or was) on trial.
+    let mut trial_asked = Arc::new(AtomicBool::new(false));
+    // What follows a commit, up to its last line on record.
+    let mut settles = None;
     if let Some(candidate) = candidate.clone() {
         // On trial (BT-002 FR-16 – FR-21): the restore stays a plan, no
         // shell is started, nothing of the user's is written. What this
@@ -967,6 +1021,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             resident.ambient_job.take().expect("a candidate is this process's first serving"),
         ));
         trial_state = Some(state.clone());
+        trial_asked = candidate.asked.clone();
         build::die_at("candidate:ready");
         build::hang_at("candidate:ready");
         // From here to the commit — or to giving up — on a thread of its
@@ -981,12 +1036,15 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let writer = writer.clone();
         let pending = pending.clone();
         let (token, developer) = (cfg.token.clone(), cfg.developer_mode());
-        tokio::spawn(async move {
+        settles = Some(tokio::spawn(async move {
             let trial_run = candidate.clone();
             let trial_dir = data_dir.clone();
             let ending = tokio::task::spawn_blocking(move || trial_run.run(&trial_dir)).await;
             match ending {
                 Ok(Ending::Committed(committed)) => {
+                    if candidate.asked.load(Ordering::Acquire) {
+                        coordinator.ends();
+                    }
                     let (install_dir, run_id) = (candidate.install.clone(), candidate.order.run_id.clone());
                     // Before anything of the user's is written: the commit
                     // as far onto the disk as it can be put.
@@ -1049,8 +1107,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                         state.open_service();
                         // The trial is over: the next one can begin.
                         drop(trial_lock.lock().unwrap().take());
-                        let _ = handover::record_committed(&install_dir, &run_id, &stamp());
-                        trial::log(&install_dir, &format!("restored; now serving as v{}", build::version()));
+                        let recorded = tokio::task::spawn_blocking(move || {
+                            trial::wait_at(&install_dir, "candidate:before-record");
+                            if let Err(e) = handover::record_committed(&install_dir, &run_id, &stamp()) {
+                                trial::log(&install_dir, &format!("the update could not be put on record as done: {e}"));
+                            }
+                            trial::log(&install_dir, &format!("restored; now serving as v{}", build::version()));
+                        });
+                        let _ = recorded.await;
                         keep_house();
                     }
                 }
@@ -1061,7 +1125,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     let _ = gave_up_tx.send((e.to_string(), false)).await;
                 }
             }
-        });
+        }));
     } else if went_on {
         log_info!("the terminals that went on are served again");
     } else if pending.sessions().is_none() {
@@ -1206,7 +1270,19 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         Handover(Handover),
         Picked(ItemId),
     }
-    let mut restarting = false;
+    // On trial it is not settled yet who ends what was handed over: that is
+    // left to the trial, and this process ends once it serves (BT-002 FR-49).
+    let ends_after_trial = async {
+        while trial_state.as_ref().is_some_and(|trial| trial.on_trial()) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        if !trial_asked.load(Ordering::Acquire) {
+            std::future::pending::<()>().await;
+        }
+    };
+    tokio::pin!(ends_after_trial);
+    // Who asked for the end while something else is still under way.
+    let mut asked_by = None;
     // Why, for the audit log. `None` where that is on record already: a
     // handover (the coordinator's `update:` lines), a candidate that gave
     // up (its trial log).
@@ -1219,14 +1295,28 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 let why = result.as_ref().err().map_or("the listener ended".to_string(), |e| format!("server error: {e}"));
                 break (Stop::Asked(result), Some(why));
             }
-            asked = &mut interrupt => break (Stop::Asked(Ok(())), Some(asked)),
+            asked = &mut interrupt, if !trial_asked.load(Ordering::Acquire) => {
+                asked_by = Some(asked);
+                Event::Picked(ItemId::Quit)
+            }
+            // (Without a name it is the version before this one that was asked.)
+            _ = &mut ends_after_trial => {
+                break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
+            }
             Some((why, predecessor_gone)) = gave_up.recv() => break (Stop::GaveUp { why, predecessor_gone }, None),
             Some(request) = handover_rx.recv() => Event::Handover(request),
-            Some(pick) = resident.picks.recv() => Event::Picked(pick),
+            pick = async { resident.picked.pop_front() }, if !resident.picked.is_empty() => Event::Picked(pick.expect("there is one")),
+            Some(pick) = resident.picks.recv(), if resident.picked.is_empty() => Event::Picked(pick),
         };
         let request = match event {
             Event::Handover(request) => request,
-            Event::Picked(ItemId::Quit) => break (Stop::Asked(Ok(())), Some(QUIT.to_string())),
+            Event::Picked(ItemId::Quit) if trial_state.as_ref().is_some_and(|trial| trial.on_trial()) => {
+                asked_by.get_or_insert(QUIT.to_string());
+                trial_asked.store(true, Ordering::Release);
+                coordinator.ends();
+                continue;
+            }
+            Event::Picked(ItemId::Quit) => break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(QUIT.to_string()))),
             Event::Picked(ItemId::Stop) if coordinator.running().borrow().is_none() => {
                 break (Stop::Paused, Some(STOP.to_string()));
             }
@@ -1270,10 +1360,17 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             }
             Handover::Restart => log_info!("restart: handing over to another process of v{version}"),
         }
-        // The answer to the request that asked for this goes out first.
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        coordinator.update_disconnect().await;
-        let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
+        // The answer to the request that asked for this goes out first. (Not
+        // where bt is to end: the system may leave it only seconds.)
+        let pages = async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            coordinator.update_disconnect().await;
+            let _ = tokio::time::timeout(SOCKET_DRAIN_TIMEOUT, sockets.drained()).await;
+        };
+        tokio::select! {
+            _ = pages => {}
+            _ = heard.clone().asked() => {}
+        }
         // Whatever was saved is on disk before the candidate reads it.
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
@@ -1284,8 +1381,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         let tabs = coordinator.update_tabs().await;
         let names: Vec<_> = tabs.iter().map(|tab| (tab.id.clone(), tab.name.clone())).collect();
         let leaving = backend.clone();
+        let waits = if heard.is_asked() { std::time::Duration::ZERO } else { INPUT_GOES };
         let left = tokio::task::spawn_blocking(move || {
-            let until = std::time::Instant::now() + INPUT_GOES;
+            let until = std::time::Instant::now() + waits;
             match tabs.iter().find_map(|tab| tab.keeps_back(until)) {
                 Some(why) => Err(std::io::Error::other(why)),
                 None => leaving.leave(),
@@ -1296,8 +1394,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         end_service = tokio::sync::oneshot::channel().0;
         port_hold = None;
         let left = left.map_err(|e| format!("not everything that runs could be handed over: {e}"));
+        // Whoever asks for the end meanwhile is heard (BT-002 FR-49). (Or had
+        // asked for it already, when this process had only just been tried.)
+        let quit = Arc::new(AtomicBool::new(trial_asked.load(Ordering::Acquire)));
         // The run on record, for an update.
-        let (attempt, run_id) = match request {
+        let (mut attempt, run_id) = match request {
             Handover::Update(request) => {
                 let plan = handover::Plan {
                     install: installed.dir.clone(),
@@ -1312,10 +1413,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     timing: browser_terminal::update::verdict::TIMING,
                     tabs: names,
                 };
+                let asked = quit.clone();
                 let attempt = tokio::task::spawn_blocking(move || {
                     let mut journal = Journal::open(&plan.install, &stamp()).map_err(|e| format!("the update record cannot be read: {e}"))?;
                     left.map_err(|why| handover::refused(&plan, &mut journal, &why))?;
-                    handover::hand_over(&plan, &mut journal).map(drop)
+                    handover::hand_over(&plan, &mut journal, &|| asked.load(Ordering::Acquire)).map(drop)
                 });
                 (attempt, Some(request.run_id))
             }
@@ -1328,16 +1430,45 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 (attempt, None)
             }
         };
-        let handed = attempt.await.unwrap_or_else(|e| Err(e.to_string()));
+        let handed = loop {
+            let ends = quit.load(Ordering::Acquire);
+            tokio::select! {
+                handed = &mut attempt => break handed.unwrap_or_else(|e| Err(e.to_string())),
+                asked = &mut interrupt, if !ends => { asked_by.get_or_insert(asked); }
+                Some(pick) = resident.picks.recv() => {
+                    if pick != ItemId::Quit {
+                        resident.picked.push_back(pick);
+                        continue;
+                    }
+                    asked_by.get_or_insert(QUIT.to_string());
+                }
+            }
+            quit.store(true, Ordering::Release);
+            // At once, also for a candidate that this process will not hear of
+            // any more: it may not have the time to say it at its end.
+            if let Some(Err(e)) = run_id.as_ref().map(|run| browser_terminal::update::permit::leave_quit(&installed.dir, run)) {
+                log_warn!("update: the next version could not be told to end: {e}");
+            }
+        };
+        let quit = quit.load(Ordering::Acquire);
         match handed {
             Ok(_) => {
-                restarting = run_id.is_none();
-                break (Stop::HandedOver, None);
+                resident.handed_over = Some(run_id.map_or(HandedOver::Restart, HandedOver::Update));
+                resident.quit_picked = quit;
+                let ends_too = || {
+                    let asked = asked_by.take().unwrap_or(MEANWHILE.to_string());
+                    format!("{asked} (during the handover: the next process ends too)")
+                };
+                break (Stop::HandedOver, quit.then(ends_too));
             }
             Err(why) => {
                 // Not handed over: this version stays. The port again, a
-                // shell for every tab again, and the outcome on record.
+                // shell for every tab again, and the outcome on record. (If
+                // it is to end, only what is needed for that.)
                 let what = if run_id.is_some() { "update" } else { "restart" };
+                if quit {
+                    coordinator.ends();
+                }
                 if run_id.is_some() {
                     log_warn!("update: not applied: {why}");
                     resident.tray.not_applied();
@@ -1357,18 +1488,25 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                 if deferred.is_none() {
                     supervisor::holder::resume_update().unwrap_or_else(|e| fail(e));
                 }
-                let (listener, hold) =
-                    bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
-                port_hold = Some(hold);
-                (serving, end_service) = service(listener, &state);
+                if !quit {
+                    let (listener, hold) =
+                        bind_again(&addr).await.unwrap_or_else(|e| fail(format!("failed to bind {addr} again: {e}")));
+                    port_hold = Some(hold);
+                    (serving, end_service) = service(listener, &state);
+                }
                 if deferred.is_none() {
                     backend.retake();
-                    coordinator.update_resume().await;
-                    log_info!("{what}: service resumed as v{version}");
+                    if !quit {
+                        coordinator.update_resume().await;
+                        log_info!("{what}: service resumed as v{version}");
+                    }
                 }
                 let Some(run_id) = run_id else {
                     if let Some(host) = &state.update {
                         *host.restart_failed.lock().unwrap() = Some(deferred.map_or(why.clone(), |reason| format!("{why}\n{reason}")));
+                    }
+                    if quit {
+                        break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
                     }
                     continue;
                 };
@@ -1381,6 +1519,11 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                                 run.service_outcome = ServiceOutcome::Failed;
                                 run.recovery_outcome = RecoveryOutcome::Failed;
                                 run.detail = Some(format!("{why}\n{reason}"));
+                            } else if quit {
+                                if why == handover::ASKED_TO_END {
+                                    run.update_outcome = UpdateOutcome::Skipped;
+                                }
+                                run.service_outcome = ServiceOutcome::StoppedAsRequested;
                             } else {
                                 run.service_outcome = ServiceOutcome::Running;
                                 run.recovery_outcome = RecoveryOutcome::Recovered;
@@ -1389,6 +1532,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     }
                 })
                 .await;
+                if quit {
+                    break (Stop::Asked(Ok(())), Some(asked_by.take().unwrap_or(MEANWHILE.to_string())));
+                }
             }
         }
     };
@@ -1406,6 +1552,14 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
     );
     let still_on_trial = trial_state.as_ref().is_some_and(|trial| trial.on_trial());
+    // An update that has just been committed is on record before the process
+    // ends: the next start would take it for one whose service failed (BT-002
+    // FR-36).
+    let on_record = async {
+        if let Some(settles) = settles.filter(|_| !still_on_trial) {
+            let _ = tokio::time::timeout(RECORD_TIMEOUT, settles).await;
+        }
+    };
     tray_task.abort();
     experiments_task.abort();
     measure_task.abort();
@@ -1428,6 +1582,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
         }
         let flushing = disk.clone();
         let _ = tokio::task::spawn_blocking(move || flushing.flush()).await;
+        on_record.await;
         backlog.remove_own();
         drop(port_hold);
         resident.kept = Some(KeptOn { coordinator, backend, disk, audit, persist: cfg.persist_sessions, restored });
@@ -1444,6 +1599,10 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // sessions and nothing is saved: the restore was never executed.)
     #[cfg(all(feature = "supervisor-lab", debug_assertions, target_os = "macos"))]
     comparison::before_final_save().await;
+    if matches!(stop, Stop::Asked(_)) {
+        // (Also when an update was about to be handed over.)
+        coordinator.ends();
+    }
     coordinator.shutdown().await;
     // The clients have been queued the note and the close. Give the socket
     // tasks the time to deliver them — and what a client had not read yet
@@ -1454,6 +1613,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     // The snapshot and the last audit lines are on the disk thread's
     // queue: let it finish before the process ends.
     let _ = tokio::task::spawn_blocking(move || disk.flush()).await;
+    on_record.await;
     #[cfg(all(feature = "supervisor-lab", debug_assertions, windows))]
     comparison::witness_window_exit();
     // This server's backlog files go with it: the connections they were
@@ -1467,20 +1627,6 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
     drop(serving);
     drop(end_service);
     drop(port_hold);
-    // Asked to end everything since it began to hand over to a process of
-    // the same version: that one is told (BT-005 FR-20).
-    if restarting {
-        let asked = tokio::select! {
-            biased;
-            _ = &mut interrupt => true,
-            _ = std::future::ready(()) => std::iter::from_fn(|| resident.picks.try_recv().ok()).any(|pick| pick == ItemId::Quit),
-        };
-        if let Some(installed) = installed.as_ref().filter(|_| asked) {
-            if let Err(e) = restart::pass_on_quit(&installed.dir) {
-                log_warn!("restart: the request to quit could not be passed on: {e}");
-            }
-        }
-    }
     match stop {
         Stop::Asked(Err(e)) => {
             resident.tray.close();
@@ -1496,10 +1642,18 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Served::Paused
         }
         Stop::GaveUp { why, predecessor_gone } => {
+            // Asked to end, and nothing runs on that somebody has to look
+            // after: that is all (BT-002 FR-49).
+            let mut picked = || std::iter::from_fn(|| resident.picks.try_recv().ok()).any(|pick| pick == ItemId::Quit);
+            let asked = trial_asked.load(Ordering::Acquire) || heard.is_asked() || picked();
+            let brings_back = predecessor_gone && !(asked && !supervisor::anything_goes_on(&area));
             if let Some(installed) = &installed {
                 trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
+                if why == trial::ASKED_TO_END {
+                    trial::log_the_end(&installed.dir, &why);
+                }
             }
-            if let Some(installed) = installed.as_ref().filter(|_| predecessor_gone) {
+            if let Some(installed) = installed.as_ref().filter(|_| brings_back) {
                 // The orphan rule (FR-31): nobody serves. The trial is
                 // over — the lock and the port are given back — and the
                 // confirmed version is started and waited for.
@@ -1515,6 +1669,9 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
                     Err(e) => e,
                 };
                 trial::log(&installed.dir, &outcome);
+            }
+            if asked && !brings_back {
+                return Served::Exit(0);
             }
             Served::Exit(1)
         }

@@ -5,7 +5,8 @@
 //
 // Started by `rust/tests/update_e2e.rs`, which sets everything else up: an
 // install with the old version running, a release service that offers the
-// new one. The sessions run the machine's PowerShell, as a user's do.
+// new one. The sessions run the machine's PowerShell, as a user's do, or on
+// POSIX the bash that the caller gave a prompt of its own.
 //
 // The page opens two tabs and types into each. The update is then applied
 // through the server's endpoint, as the command line does. The page must

@@ -832,6 +832,7 @@ const PROCESS_CHECKS = [
         const rounds = [[0, 1, 0], [40, 1, 0], [600, 1, 0], [0, 8, 2], [600, 8, 2]];
         let inside = 0;
         const late = [];
+        let marks = ids.map(() => 0);
         // The rounds that did not test what they are for: run again, a few
         // times at the most.
         let again = 0;
@@ -921,10 +922,16 @@ const PROCESS_CHECKS = [
           assertEq((st.store.past_sessions || []).length, 0, `${round}: no tab became a past session`);
           assertEq(dirListing(dir).filter((x) => /\.tmp$|corrupt/.test(x)), [], `${round}: no temporary or quarantined file`);
           await noChildren(server, round);
-          const marks = st.sessions.map((r) => markersIn(r.bytes));
-          assert(marks.every((m) => m === marks[0]), `${round}: the sessions disagree on how often they were restored: ${marks}`);
-          assert(marks[0] <= n + 1, `${round}: ${marks[0]} markers after ${n + 1} starts`);
-          notes.push(`+${delay}ms${presses > 1 ? ` x${presses} (${heard} while it was still there)` : ''}: ${where}, ${marks[0]} marker(s)`);
+          // One marker for each start that gave the session a shell. They
+          // get it in order, and none gets one any more once the end is
+          // asked for (BT-002 FR-49): the others are as they were.
+          const now = st.sessions.map((r) => markersIn(r.bytes));
+          const got = now.map((m, i) => m - marks[i]);
+          const served = before.some((p) => p.status === 200);
+          assert(got.every((g, i) => (g === 0 || g === 1) && g <= (got[i - 1] ?? 1)), `${round}: markers before ${marks}, after ${now}`);
+          assert(!served || got.every((g) => g === 1), `${round}: the restore was over, but not all of them were restored: ${marks}, then ${now}`);
+          marks = now;
+          notes.push(`+${delay}ms${presses > 1 ? ` x${presses} (${heard} while it was still there)` : ''}: ${where}, ${got.filter((g) => g).length} of 6 restored`);
           // Whether a Ctrl+C at +0 ms falls inside the restore is a race
           // between this machine's restore (some tens of ms) and the
           // delivery of the event, and on a fast or busy machine the
@@ -939,13 +946,12 @@ const PROCESS_CHECKS = [
         }
         assert(inside >= 1, `no Ctrl+C fell inside the restore — answers before it: ${late.join('; ')}`);
         // A start that is left alone: all six, each with a shell.
-        const before = markersIn(readStore(dir).sessions[0].bytes);
         server = await startServer({ dir, port });
         assertEq(server.startup.firstList.map((x) => [x.id, x.alive]), ids.map((id) => [id, true]), 'the final start restores all six');
         for (const id of [ids[0], ids[5]]) {
           const c = await wsOpen(server, { session: id });
           await c.waitFor((x) => x.frames.length >= 3);
-          assertEq(markersIn(c.frames[1].data), before + 1, `${id}: one marker per restore, no more`);
+          assertEq(markersIn(c.frames[1].data), marks[ids.indexOf(id)] + 1, `${id}: one marker per restore, no more`);
           await run(c, "echo ('wor'+'ks-'+(2+2))", 'works-4');
           c.close();
         }

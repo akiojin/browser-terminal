@@ -556,7 +556,8 @@ impl Service {
 /// to that file is an item's name, picked as if in the menu. This is how
 /// a test picks items — a menu cannot be clicked from a test — also
 /// while the server is stopped and answers no request. The line
-/// `menu-opened` is the menu being opened, as the icon says it.
+/// `menu-opened` is the menu being opened, as the icon says it. With
+/// `@<pid>` behind it a line is for that process only.
 fn picks_from_file(file: PathBuf, picks: mpsc::UnboundedSender<ItemId>, opened: std::sync::mpsc::Sender<()>) {
     std::thread::spawn(move || {
         let mut taken = 0;
@@ -565,7 +566,11 @@ fn picks_from_file(file: PathBuf, picks: mpsc::UnboundedSender<ItemId>, opened: 
             // Whole lines only: a line still being written waits.
             let whole = text.rfind('\n').map_or(0, |end| end + 1);
             if whole > taken {
-                for name in text[taken..whole].lines() {
+                for line in text[taken..whole].lines() {
+                    let (name, only) = line.split_once('@').unwrap_or((line, ""));
+                    if !only.is_empty() && only.trim() != std::process::id().to_string() {
+                        continue;
+                    }
                     if name.trim() == "menu-opened" {
                         if opened.send(()).is_err() {
                             return;

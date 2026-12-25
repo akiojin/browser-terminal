@@ -82,6 +82,8 @@ pub enum SpawnError {
     WmiReturned(u32),
     /// The mediator did not answer in time.
     NoAnswer { mediator_pid: u32 },
+    /// It was not waited for any longer. A successor may be there all the same.
+    LeftAlone { mediator_pid: u32 },
     /// The mediator answered: the successor could not be started.
     Relay(String),
     /// This platform has no such procedure (yet).
@@ -95,6 +97,7 @@ impl fmt::Display for SpawnError {
             SpawnError::Wmi(why) => write!(f, "WMI could not start the mediator: {why}"),
             SpawnError::WmiReturned(code) => write!(f, "WMI refused to start the mediator (Win32_Process.Create returned {code})"),
             SpawnError::NoAnswer { mediator_pid } => write!(f, "the mediator (pid {mediator_pid}) did not answer"),
+            SpawnError::LeftAlone { mediator_pid } => write!(f, "the mediator (pid {mediator_pid}) was not waited for"),
             SpawnError::Relay(why) => write!(f, "the mediator could not start the successor: {why}"),
             SpawnError::Unsupported => f.write_str("starting a successor is not supported on this platform yet"),
         }
@@ -112,6 +115,11 @@ fn result_path(spec: &Path) -> PathBuf {
 /// (its own); `spec_file` is where the spec is written (it and its answer
 /// are removed again).
 pub fn start_successor(mediator: &Path, spec: &Spec, spec_file: &Path) -> Result<RelayResult, SpawnError> {
+    start_successor_unless(mediator, spec, spec_file, &|| false)
+}
+
+/// The same, and the answer is not waited for once `leave` says so.
+pub fn start_successor_unless(mediator: &Path, spec: &Spec, spec_file: &Path, leave: &dyn Fn() -> bool) -> Result<RelayResult, SpawnError> {
     let io_at = |step: &'static str| move |error: std::io::Error| SpawnError::Io { step, error };
     let answer_file = result_path(spec_file);
     let _ = fs::remove_file(&answer_file);
@@ -138,6 +146,10 @@ pub fn start_successor(mediator: &Path, spec: &Spec, spec_file: &Path) -> Result
             clean();
             return Err(SpawnError::NoAnswer { mediator_pid });
         }
+        if leave() {
+            clean();
+            return Err(SpawnError::LeftAlone { mediator_pid });
+        }
         std::thread::sleep(Duration::from_millis(25));
     };
     clean();
@@ -150,14 +162,18 @@ pub fn start_successor(mediator: &Path, spec: &Spec, spec_file: &Path) -> Result
 /// The mediator's side (`--relay <spec>`): start what the spec says, say
 /// who was started, and leave. Returns the exit code.
 pub fn run_relay(spec_file: &Path) -> i32 {
-    let started = fs::read(spec_file)
+    let spec = fs::read(spec_file)
         .map_err(|e| format!("reading the spec: {e}"))
-        .and_then(|text| serde_json::from_slice::<Spec>(&text).map_err(|e| format!("the spec is malformed: {e}")))
-        .and_then(|spec| spawn_from(&spec));
+        .and_then(|text| serde_json::from_slice::<Spec>(&text).map_err(|e| format!("the spec is malformed: {e}")));
+    let tries = spec.as_ref().is_ok_and(|spec| spec.args.iter().any(|arg| arg == super::trial::TRIAL_ARG));
+    let started = spec.and_then(|spec| spawn_from(&spec));
     let (started, error) = match started {
         Ok(process) => (Some(process), None),
         Err(why) => (None, Some(why)),
     };
+    if tries {
+        super::build::die_at("mediator:after-start");
+    }
     let failed = error.is_some();
     let answer = RelayResult { mediator: ProcessId::current(), started, error };
     let written = write_atomically(&result_path(spec_file), &serde_json::to_vec(&answer).expect("an answer is plain data"));

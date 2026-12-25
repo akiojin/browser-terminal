@@ -513,6 +513,111 @@ fn a_program_prints_on_while_an_update_is_applied() {
     }
 }
 
+/// BT-002 FR-31: the old version has handed over and takes longer to leave
+/// than it may. Whoever would have come next waits for that, so that there is
+/// a bt again for what is kept.
+#[test]
+fn an_old_version_that_leaves_late_does_not_leave_what_is_kept_alone() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let gate = world.root.join("gate");
+    fs::write(&gate, []).unwrap();
+    let (mut host, before) = world.host_with_two_tabs(&[
+        KEEP,
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit"),
+    ]);
+    let shells = kept.shells();
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version to be late", Duration::from_secs(55), || {
+        world.trial_log().contains("to leave all the same")
+    });
+    fs::remove_file(&gate).unwrap();
+    assert!(host.exit_code(Duration::from_secs(30)).is_some());
+    wait_for("the old version again", Duration::from_secs(60), || {
+        world
+            .trial_log()
+            .contains("the confirmed version answers again")
+    });
+    world.wait_serving(OLD);
+    assert_eq!(world.selection(), (Slot::A, None), "{}", world.trial_log());
+    kept.goes_on(&before, &shells, "after that");
+    kept.close();
+}
+
+/// BT-002 FR-49: what is kept is not left without a bt.
+#[test]
+fn a_quit_during_an_update_ends_what_is_kept() {
+    for when in [Quit::Trying, Quit::HandedOver, Quit::Alone, Quit::Committed] {
+        quits_during_an_update(when, &[KEEP]);
+    }
+    #[cfg(unix)]
+    quits_during_an_update(Quit::Starting, &[KEEP]);
+}
+
+/// BT-005 FR-22: the login ends while an update is being tried, and with it bt
+/// is asked to end. The programs have gone, and the tabs are open tabs still.
+#[test]
+fn a_login_that_ends_during_an_update_closes_no_tab() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let picks = world.picks();
+    let env = [KEEP, ("BT_DEBUG_WATCH_LOGIN", "1"), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("on trial"));
+    let ends = world.config_dir.join("login-ends");
+    fs::write(&ends, []).unwrap();
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
+    // (Until the old version would have seen that a holder has gone.)
+    std::thread::sleep(Duration::from_secs(1));
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the holders to go", Duration::from_secs(40), || world.who().is_none() && !kept.state().exists());
+    fs::remove_file(&ends).unwrap();
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+    wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
+    kept.close();
+}
+
+/// Only the next version is asked, and nothing is its own yet: the old one
+/// goes on.
+#[test]
+fn a_next_version_that_is_asked_to_end_leaves_everything_to_the_old_one() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let picks = world.picks();
+    let env = [KEEP, ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    let (host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    let mut next = 0;
+    wait_for("the next version", Duration::from_secs(60), || {
+        let (version, pid) = world.who().unwrap_or_default();
+        next = pid;
+        version == "0.5.1"
+    });
+    world.pick(&format!("quit@{next}"));
+    wait_for("the old version again", Duration::from_secs(60), || {
+        host.output().contains("service resumed")
+    });
+    assert_eq!(world.wait_serving(OLD), old);
+    assert_eq!(world.selection(), (Slot::A, None));
+    let why = world.get("/update/status").json().unwrap().to_string();
+    assert!(why.contains("it was asked to end"), "{why}");
+    kept.goes_on(&before, &shells, "still here");
+    kept.close();
+}
+
 /// `browser-terminal restart` and what it says.
 fn restart(world: &World) -> (String, i32) {
     let product = layout::product_path(&world.install, world.selection().0);

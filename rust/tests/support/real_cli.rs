@@ -30,10 +30,58 @@ fn setting(name: &str) -> Option<String> {
 
 /// What `line` prints, in the kind of shell that a tab has.
 fn ask_cli(line: &str) -> Option<String> {
-    let (shell, args): (_, &[&str]) = if cfg!(windows) { ("powershell", &["-NoProfile", "-Command"]) } else { ("sh", &["-c"]) };
-    let done = Command::new(shell).args(args).arg(line).stdin(Stdio::null()).output();
-    let done = done.ok().filter(|done| done.status.success())?;
-    Some(String::from_utf8_lossy(&done.stdout).trim().to_owned())
+    let mut ask = if cfg!(windows) {
+        // It prints in the code page of its console (932 on a Japanese PC),
+        // which has not every letter of a user's folder and is not UTF-8.
+        let mut ask = Command::new("powershell");
+        ask.args(["-NoProfile", "-Command"]).arg(format!("[Console]::OutputEncoding = New-Object Text.UTF8Encoding $false; {line}"));
+        // (A console of its own: this one's code page stays.)
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut ask, 0x0800_0000);
+        ask
+    } else {
+        let mut ask = Command::new("sh");
+        ask.args(["-c", line]);
+        ask
+    };
+    let done = ask.stdin(Stdio::null()).output().ok().filter(|done| done.status.success())?;
+    // (Never a name with other letters in it than those that were said.)
+    let said = String::from_utf8(done.stdout).unwrap_or_else(|e| panic!("not UTF-8: {:?}", String::from_utf8_lossy(e.as_bytes())));
+    Some(said.trim().to_owned())
+}
+
+/// What the program itself (as [`program`] says it) calls its version.
+/// Nothing else shows before a run that it starts at all.
+fn version_of(program: &str) -> String {
+    let said = ask_cli(&format!("{program} --version")).unwrap_or_else(|| panic!("{program} does not say its version"));
+    assert!(said.contains(|c: char| c.is_ascii_digit()), "{program} --version says {said:?}");
+    said
+}
+
+#[test]
+fn a_program_in_a_folder_with_other_letters_is_asked() {
+    // (What code page 932, 437 or 1252 does not have, each.)
+    let dir = std::env::temp_dir().join(format!("bt 山田 é 한 😀-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let name = format!("bt291cli{}", std::process::id());
+    let there = dir.join(if cfg!(windows) { format!("{name}.cmd") } else { name.clone() });
+    fs::write(&there, if cfg!(windows) { "@echo 1.2.3\r\n" } else { "#!/bin/sh\necho 1.2.3\n" }).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(&there, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Found on the path as a CLI is, and whole.
+    let look = if cfg!(windows) { format!("$env:PATH = '{};' + $env:PATH; (Get-Command {name})[0].Source", dir.display()) } else { format!("PATH='{}':$PATH; command -v {name}", dir.display()) };
+    assert_eq!(ask_cli(&look).as_deref(), there.to_str());
+    let called = |path: &Path| if cfg!(windows) { format!("& '{}'", path.display()) } else { format!("'{}'", path.display()) };
+    assert_eq!(version_of(&called(&there)), "1.2.3");
+    // One that is not there, or says nothing, is no version.
+    for (at, text) in [(dir.join("not-there"), None), (there.clone(), Some(if cfg!(windows) { "@exit /b 0\r\n" } else { "#!/bin/sh\n" }))] {
+        if let Some(text) = text {
+            fs::write(&at, text).unwrap();
+        }
+        let asked = called(&at);
+        assert!(std::panic::catch_unwind(|| version_of(&asked)).is_err(), "{asked}");
+    }
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The program itself: an alias or a function of that name, from the startup
@@ -42,6 +90,7 @@ fn program(cli: &str) -> String {
     let line = if cfg!(windows) { format!("(Get-Command {cli} -CommandType ExternalScript,Application -ErrorAction Stop)[0].Source") } else { format!("command -v {cli}") };
     let path = ask_cli(&line).unwrap_or_else(|| panic!("{cli} is not there"));
     assert!(Path::new(&path).is_absolute() && !path.contains(['\'', '\n']), "{cli} is {path:?}: start this from where it is a program");
+    assert!(Path::new(&path).is_file(), "{cli} is {path:?}, which is not there");
     if cfg!(windows) { format!("& '{path}'") } else { format!("'{path}'") }
 }
 
@@ -233,7 +282,7 @@ fn about(cli: &str) -> Value {
     json!({
         "commit": git("rev-parse HEAD"), "changed": git("status --porcelain").is_none_or(|said| !said.is_empty()),
         "bt": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "os_build": ask_cli(system),
-        "cli_version": (cli != "stand-in").then(|| ask_cli(&format!("{} --version", program(cli)))),
+        "cli_version": (cli != "stand-in").then(|| version_of(&program(cli))),
         "started_from": "the console entry, by the test",
         "command": command(cli),
     })
@@ -681,7 +730,8 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
     let _ = t.world.request("DELETE", &format!("/sessions/{other}"), None);
     let _ = given_back(&other);
 
-    let page_ok = |answer: &Option<Value>| answer.as_ref().is_some_and(|a| a["ok"] == true);
+    // (Without a page there is nothing to say of it: `null`.)
+    let page_ok = |answer: &Option<Value>| answer.as_ref().map(|a| a["ok"] == true);
     let bulk = own.iter().any(|s| s["bulk"].as_u64() > Some(0));
     let checks = json!({
         "new_command_while_away": !own.is_empty(),
@@ -694,7 +744,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         "nothing_left": closed / 100 == 2 && left.is_empty() && seat_goes,
         "another_tab_goes_on": other_goes_on,
     });
-    let passed = checks.as_object().unwrap().values().all(|v| *v == true);
+    let passed = checks.as_object().unwrap().values().all(|v| *v == true || (v.is_null() && !with_page()));
     if let Some(narrow) = &narrow {
         fs::write(pictures.join("lines.json"), narrow.to_string()).unwrap();
     }

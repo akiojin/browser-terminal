@@ -242,6 +242,7 @@ fn reopen(run: &str, by_seat: bool, route: &str, end: &str) -> Lab {
         token: cfg.token,
         releases: Releases::start(),
         seen: Mutex::default(),
+        said: Mutex::default(),
     };
     Lab {
         world,

@@ -6375,7 +6375,7 @@ function noteAbsence(absence, unsent) {
 }
 function absenceNote({ from, to, kept, ended }) {
   const minutes = Math.round((to - from) / 60000);
-  const lasted = minutes < 1 ? "less than a minute"
+  const lasted = to - from < 60000 ? "less than a minute"
     : minutes < 120 ? minutes + (minutes === 1 ? " minute" : " minutes")
     : Math.round(minutes / 60) + " hours";
   const until = new Date(to).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });

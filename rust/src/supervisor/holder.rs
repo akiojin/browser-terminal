@@ -957,7 +957,10 @@ fn leave_after_host(gate: &Gate, ending: &Arc<Ending>) {
     let until = Instant::now() + HOST_GOES;
     let here = || {
         let of: io::Result<Option<Generation>> = load(&gate.dir.join("generation"));
-        of.ok().flatten().is_some_and(|of| of.host.is_running())
+        // (Nobody, where it is being handed over: whoever gave it up may take
+        // it back.)
+        let of = of.ok().flatten().or_else(|| gate.detached.lock().unwrap().clone());
+        of.is_some_and(|of| of.host.is_running())
     };
     while here() && Instant::now() < until {
         thread::sleep(Duration::from_millis(100));

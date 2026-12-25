@@ -77,7 +77,7 @@ cargo test --locked --features supervisor-lab --test update_e2e a_real_cli_goes 
 
 PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows は、出力先を C: の短いパスにする。
 
-1 回につき `results.jsonl` に、始めた行（コミット、bt と CLI の版、OS のビルド、始めたコマンド）と結果の行、画面の写真 4 枚、文字の記録が残る。**結果の 12 行すべてが `"counts": true, "passed": true`** で、途中で失敗した行も、始めたきりの行もないこと。やり直したときは、その前の分も記録に残す。写真で、列数を変えたあとに同じ行が重なっていないかを人が見る。`BT_ACCEPT_CLI=stand-in`、`BT_ACCEPT_COMMAND`、`BT_ACCEPT_PAGE=0` は試験そのものの確認用で、合格に数えない。
+1 回につき `results.jsonl` に、始めた行（コミット、bt と CLI の版、OS のビルド、始めたコマンド）と結果の行、画面の写真 4 枚、文字の記録が残る。**結果の 12 行すべてが `"counts": true, "passed": true`** で、途中で失敗した行も、始めたきりの行もないこと。やり直したときは、その前の分も記録に残す。写真で、列数を変えたあとに同じ行が重なっていないかを人が見る。`BT_ACCEPT_CLI=stand-in`、`BT_ACCEPT_COMMAND`、`BT_ACCEPT_PAGE=0` は試験そのものの確認用で、合格に数えない。`BT_ACCEPT_PAGE=0` では、ページの 3 項目（`same_document_came_back`、`the_page_shows_what_came_meanwhile`、`answers_to_new_input`）は `null`（見ていない）になる。
 
 途中で止めたとき（Ctrl+C や強制終了）は、保持側と CLI、場合によっては本体と一時フォルダーが残る。同じ `BT_ACCEPT_OUT` でもう一度始めると、始める前にそれを終わらせて片付ける。もう動かさないなら `BT_ACCEPT_CLI=stand-in` で始めればよい。同じ `BT_ACCEPT_OUT` で 2 つ同時には始められない（後の方が断る）。
 
@@ -126,6 +126,28 @@ PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows �
 | 本体を強制終了したあと | 同じ。本体はいない | 同じ。保持側自身の記録に、終わりを知った行がある |
 
 起動経路（ログイン時の起動、エクスプローラーか Finder、コンソール）ごとに、更新中を除く 3 条件。更新中は、普段使う経路 1 つでよい。経路 1 つにつき、頼む操作は「起動する、サインアウトを選ぶ、入り直す」を 3 回。数えるのと判定は、別のログオンの側で機械が行う。
+
+更新中を除く 9 条件は、`logout.cjs` で 1 回のサインアウトにまとめて見る。使い捨ての bt を 9 個（別々の導入先・設定・ポート・トークン）と、数える側に 1 個用意する。落ちた条件だけを、上のとおり 1 つずつやり直して原因を分ける。
+
+| 順 | だれが | 何を |
+|---|---|---|
+| 1 | 数える側（普段のログオン） | `node logout.cjs prepare <空のフォルダー> <試験用ビルドの bt>`。パスは 40 字まで（例 `C:\bt291out`、`/Users/Shared/bt291out`）。続けて、下のとおりそのフォルダーだけの権限を足す |
+| 2 | 数える側 | `node logout.cjs count <フォルダー>`。最後まで動かしておく |
+| 3 | 試験用のログオン | フォルダーの `1.cmd`（macOS は `1.command`）を開き、サインアウトして入り直す |
+| 4 | 試験用のログオン | `2.cmd`（`2.command`）を開き、開いたフォルダーの 3 つをダブルクリックする。「準備ができました」と出たらサインアウトする。1 分は入り直さない |
+| 5 | 数える側 | `result.json` を見る。合格は `"passed": true` で `"rehearse": false` |
+| 6 | 数える側 | `node logout.cjs clean <フォルダー>`。結果だけ残して片付ける |
+
+- ビルドは 更新中の Quit（#419）を含むもの。`supervisor-lab` つきの debug。含まないビルドは `count` が最初に断る。
+- 権限は、これから作られるフォルダーにも両方のユーザーのぶんが付くようにする。数える側が読めないときは、サインアウトの前に止まる。
+  - Windows：`icacls <フォルダー> /grant "<試験用>:(OI)(CI)M" "<数える側>:(OI)(CI)F" /T`
+  - macOS：両方のユーザーについて `chmod -R +a "user:<名前> allow list,search,readattr,readextattr,readsecurity,read,execute,write,append,add_file,add_subdirectory,delete,delete_child,writeattr,writeextattr,file_inherit,directory_inherit" <フォルダー>`
+- 途中でやめるときは、試験用のログオンでフォルダーの `stop.cmd`（`stop.command`）を開き、登録を取り消す。一度 `2` を開いたフォルダーは使い直さず、新しく用意する。
+- 試験用のログオンは 2 回サインアウトされる。そこで動いているものは、始める前に確かめる。
+- macOS では、ターミナルの窓が閉じるときの確認がログアウトを止めないように、bt を窓から切り離して始める。窓を開いたままの確認は別に行う。
+- 強制終了後の 3 条件は、保持側自身の記録に「ログインの終わりを知った」とあるときだけ合格にする。残りの 6 条件は、OS が終わらせた場合と区別しない。
+
+先に、数える側だけで `count` と `start <フォルダー> --rehearse` を動かし、道具そのものを確かめる（だれもサインアウトしない。合格に数えない）。
 
 ## 4. 記録用紙
 

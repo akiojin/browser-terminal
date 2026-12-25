@@ -284,7 +284,7 @@ async function open(options = {}) {
   // …and it stays said where the hello brings something else to say.
   for (const pane of [false, true]) for (const typed of [false, true]) {
     const t = await open({ pane });
-    const absence = { from: 0, to: 300000, kept: ["one"], ended: [] };
+    const absence = { from: 0, to: typed ? 300000 : 32000, kept: ["one"], ended: [] };
     t.server.hello = (is) => ({ ...is, absence, keeps: true });
     const name = (pane ? "pane, " : "") + (typed ? "typed" : "nothing typed") + " while there was no server";
     t.server.up = false; t.server.cut(); t.server.resumable = null;
@@ -293,7 +293,7 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(9000);
     const seen = t.page.notes[t.page.notes.length - 1] || "";
-    eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /bt was not running for 5 minutes/.test(seen), /keep running/.test(seen)],
+    eq([t.connected(), /^What was typed .* was not sent\./.test(seen), seen.includes("bt was not running for " + (typed ? "5 minutes," : "less than a minute,")), /keep running/.test(seen)],
       ["aaaa0001", typed, !pane, false], name + ": what the notice says in the end");
     t.server.cut(); t.server.resumable = null;
     await t.wait(9000);

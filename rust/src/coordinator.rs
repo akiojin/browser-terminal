@@ -1645,6 +1645,7 @@ pub struct Core {
     /// The guard is not Running. For the handlers, which answer 503
     /// without asking the actor.
     updating: Arc<AtomicBool>,
+    ends: Arc<AtomicBool>,
 }
 
 /// 8 hex characters, the Node server's id format.
@@ -1694,7 +1695,13 @@ impl Core {
             guard: Guard::new(uuid::Uuid::new_v4().simple().to_string()),
             handover_reply: None,
             updating: Arc::new(AtomicBool::new(false)),
+            ends: Arc::default(),
         }
+    }
+
+    /// Whether tabs get shells.
+    fn starts(&self) -> bool {
+        self.backend.starts() && !self.ends.load(Ordering::Acquire)
     }
 
     /// Whether an update handover is under way, readable from any thread.
@@ -2183,6 +2190,9 @@ impl Core {
     /// Start a session's shell: the one of its profile, or — with none, or
     /// with one the config does not have — the shell of `+`.
     fn spawn_shell(&self, id: &str, generation: uuid::Uuid, cwd: &Path, launch: Option<&Launch>) -> std::io::Result<PtyWorker> {
+        if self.ends.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("bt is to end"));
+        }
         let shell = launch.map_or(&self.cfg.shell, |l| &l.profile.shell);
         let spec = SpawnSpec {
             program: shell.program.clone(),
@@ -2238,9 +2248,9 @@ impl Core {
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let starts = self.backend.starts();
+        let mut starts = self.starts();
         let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
-        let should_start = due && starts;
+        let mut should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -2329,7 +2339,9 @@ impl Core {
                     // in the home dir; if that fails too it restores as an
                     // exited entry rather than sinking the whole restore.
                     let mut why = e.to_string();
-                    if start_cwd != home {
+                    // (Asked to end only now: it is as if it had been before.)
+                    let ends = new.restored.is_some() && self.ends.load(Ordering::Acquire);
+                    if start_cwd != home && !ends {
                         generation = uuid::Uuid::new_v4();
                         match self.spawn_shell(&id, generation, &home, shell) {
                             Ok(worker) => {
@@ -2340,7 +2352,9 @@ impl Core {
                         }
                     }
                     if new.restored.is_none() && pty.is_none() { return Err(format!("spawn shell failed: {e}")); }
-                    no_shell = pty.is_none().then_some(why);
+                    no_shell = (pty.is_none() && !ends).then_some(why);
+                    should_start &= !ends;
+                    starts &= !ends;
                 }
             }
         }
@@ -4097,7 +4111,7 @@ impl Core {
                 // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.backend.starts() {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.starts() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -4352,6 +4366,7 @@ impl Core {
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
     updating: Arc<AtomicBool>,
+    ends: Arc<AtomicBool>,
     running: watch::Receiver<Option<Running>>,
 }
 
@@ -4360,7 +4375,7 @@ impl Coordinator {
     pub fn start(cfg: CoreConfig, backend: Arc<dyn PtyBackend>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
-        let updating = core.updating_flag();
+        let (updating, ends) = (core.updating_flag(), core.ends.clone());
         let (tell, running) = watch::channel(core.running());
         tokio::spawn(async move {
             loop {
@@ -4386,7 +4401,7 @@ impl Coordinator {
                 tell.send_if_modified(|was| std::mem::replace(was, now) != now);
             }
         });
-        Coordinator { tx, updating, running }
+        Coordinator { tx, updating, ends, running }
     }
 
     /// The terminals that go on without the server, as their number changes.
@@ -4407,6 +4422,13 @@ impl Coordinator {
     /// Only one that never executed the restore: it has no terminals.
     pub async fn abandon(&self) {
         self.ask(|reply| Command::Abandon { reply }).await;
+    }
+
+    /// bt is to end, and [`Coordinator::shutdown`] follows: no tab gets a
+    /// shell any more, also in a restore that is under way. What is kept is
+    /// still taken up, so that the last save has it (BT-002 FR-49).
+    pub fn ends(&self) {
+        self.ends.store(true, Ordering::Release);
     }
 
     /// An update handover is under way: creations and input are refused.
@@ -4657,6 +4679,8 @@ mod tests {
         kept_in: Mutex<Option<PathBuf>>,
         /// No tab gets a shell.
         starts_none: Mutex<bool>,
+        /// bt is asked to end while a shell is started, which fails.
+        ends_there: Mutex<Option<Arc<AtomicBool>>>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
         /// What an earlier host left; `None`: that cannot be said.
         left: Mutex<Option<Vec<crate::pty::Left>>>,
@@ -4768,6 +4792,10 @@ mod tests {
             self.kept_in.lock().unwrap().iter().map(|_| "a note".to_owned()).collect()
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
+            if let Some(ends) = &*self.ends_there.lock().unwrap() {
+                ends.store(true, Ordering::Release);
+                return Err(std::io::Error::other("bt is to end"));
+            }
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
                 return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "File not found"));
             }
@@ -7171,6 +7199,28 @@ mod tests {
         assert_eq!(next.list().iter().map(|s| (s.id.as_str().to_string(), s.alive)).collect::<Vec<_>>(), [("aaaa1111".into(), true), ("bbbb2222".into(), true)]);
         next.core.input("aaaa1111", b"claude --resume\r".to_vec(), true);
         assert_eq!(next.ops(0, 1), [PtyOp::Write(b"claude --resume\r".to_vec())]);
+    }
+
+    /// BT-002 FR-49: a tab whose shell was not started because bt was asked to
+    /// end just then is as open as before, and nothing is said of it.
+    #[test]
+    fn an_end_while_a_shell_is_started_leaves_the_tab_as_it_was() {
+        let p = Persisted::new();
+        store::save_store(&p.store(), &[stored_record("aaaa1111", "shell-1", b"one\r\n"), stored_record("bbbb2222", "shell-2", b"two\r\n")]).unwrap();
+        for _ in 0..2 {
+            let mut rig = p.rig();
+            *rig.backend.ends_there.lock().unwrap() = Some(rig.core.ends.clone());
+            assert_eq!(rig.core.execute_startup_restore(Some(store::read_store(&p.store()))), 2);
+            let (reply, mut told) = oneshot::channel();
+            rig.core.handle(Command::Save { reply });
+            assert_eq!(told.try_recv(), Ok(Save::Done));
+            assert_eq!(p.saved().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        }
+        let mut next = p.started();
+        assert_eq!(next.list().iter().map(|s| s.alive).collect::<Vec<_>>(), [true, true]);
+        let got = next.attach_to("aaaa1111").drain();
+        assert!(!got.iter().any(|m| matches!(m, Outbound::Binary(b) if String::from_utf8_lossy(b).contains("could not start"))), "{got:?}");
+        assert!(!p.audit_lines().iter().any(|l| l.contains("could not start a shell")));
     }
 
     /// Issue #254, BT-003 FR-92: the tab says that it has no shell, why,

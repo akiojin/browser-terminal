@@ -328,6 +328,8 @@ struct World {
     /// test runs, to another world's product — and that one is not this
     /// world's to end.
     seen: Mutex<Vec<ProcessId>>,
+    /// What every host that was started has said.
+    said: Mutex<Vec<Arc<Mutex<Vec<String>>>>>,
 }
 
 fn free_port() -> u16 {
@@ -409,7 +411,7 @@ impl World {
             ),
         )
         .unwrap();
-        World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default() }
+        World { count: root.join("shell starts.txt"), root, install, config_dir, config, port, token, releases: Releases::start(), seen: Mutex::default(), said: Mutex::default() }
     }
 
     fn env(&self) -> Vec<(String, String)> {
@@ -484,6 +486,7 @@ impl World {
             .spawn()
             .unwrap();
         let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        self.said.lock().unwrap().push(lines.clone());
         for stream in [Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>, Box::new(child.stderr.take().unwrap())] {
             let lines = lines.clone();
             std::thread::spawn(move || {
@@ -530,13 +533,20 @@ impl World {
 
     /// Wait until `version` serves sessions; returns its pid.
     fn wait_serving(&self, version: &str) -> u32 {
-        let mut pid = 0;
-        wait_for(&format!("v{version} to serve sessions"), Duration::from_secs(90), || {
-            let Some((answering, answering_pid)) = self.who() else { return false };
-            pid = answering_pid;
-            answering == version && self.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
-        });
-        pid
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            let who = self.who();
+            if let Some((_, pid)) = who.as_ref().filter(|(answering, _)| answering == version) {
+                if self.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200) {
+                    return *pid;
+                }
+            }
+            if Instant::now() >= deadline {
+                let said: Vec<_> = self.said.lock().unwrap().iter().map(|lines| lines.lock().unwrap().join("\n")).collect();
+                panic!("timed out waiting for v{version} to serve sessions; there is {who:?}\n{}\n{}", said.join("\n--- the next host\n"), self.trial_log());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn wait_nobody_answers(&self) {
@@ -2534,15 +2544,32 @@ candidate: {}",
     );
 }
 
+/// A world whose tabs have a shell that the page's script knows the prompt of:
+/// PowerShell, or a bash with a home of its own. The second value belongs in
+/// the host's environment.
+fn world_for_the_page() -> (World, Vec<(&'static str, String)>) {
+    if cfg!(windows) {
+        return (World::with_shell(None), vec![]);
+    }
+    let world = World::with_shell(Some("/bin/bash".into()));
+    let home = world.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    // (What `writePosixHome` of `conformance/lib.js` writes.)
+    fs::write(home.join(".bash_profile"), "PS1='bt$ '\nunset PROMPT_COMMAND\nunset HISTFILE\n").unwrap();
+    (world, vec![("HOME", home.to_str().unwrap().to_owned())])
+}
+
 /// Issue #81 with the real page (BT-002 FR-32, FR-33): the page says an
 /// update is under way, keeps its tabs, and comes back by itself to the
 /// tab it was on — history, restore line once, a shell that answers.
 #[test]
 #[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
 fn the_page_keeps_its_tabs_across_an_update() {
-    let world = World::with_shell(None);
+    let (world, home) = world_for_the_page();
     // Hold the handover across a full five-second session list poll.
-    let mut host = world.start_host(&[("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")]);
+    let mut env = vec![("BT_DEBUG_UPDATE_PAUSE_SAVED", "1")];
+    env.extend(home.iter().map(|(name, value)| (*name, value.as_str())));
+    let mut host = world.start_host(&env);
     world.wait_serving(OLD);
     world.releases.publish("0.5.1", Wrong::Nothing);
     page_across_an_update(&world, &[]);
@@ -2557,14 +2584,161 @@ fn the_page_keeps_its_tabs_across_an_update() {
 #[test]
 #[ignore = "drives a browser through rust/conformance (npm ci there first); CI runs it after the conformance harness"]
 fn the_page_keeps_its_tabs_when_the_update_fails() {
-    let world = World::with_shell(None);
-    let host = world.start_host(&[("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")]);
+    let (world, home) = world_for_the_page();
+    let mut env = vec![("BT_DEBUG_UPDATE_DIE_AT", "candidate:ready")];
+    env.extend(home.iter().map(|(name, value)| (*name, value.as_str())));
+    let host = world.start_host(&env);
     world.wait_serving(OLD);
     world.releases.publish("0.5.1", Wrong::Nothing);
     page_across_an_update(&world, &["failed"]);
     assert!(host.output().contains("update: service resumed as v0.5.0"), "{}", host.output());
     assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD));
     assert_eq!(world.selection(), (Slot::A, None));
+}
+
+/// When Quit comes (BT-002 FR-49), and who is asked.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Quit {
+    /// The old version, which does not hear whom it has started.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Starting,
+    /// The old version, while the next one is being tried.
+    Trying,
+    /// The old version, which has handed over already.
+    HandedOver,
+    /// The next version, which is alone and not committed.
+    Alone,
+    /// The next version, committed, and before it has the tabs.
+    Committed,
+}
+
+/// Wherever it comes: bt ends, everything it had ends with it, and the tabs
+/// are there at the next start.
+fn quits_during_an_update(when: Quit, extra: &[(&str, &str)]) {
+    let world = World::new();
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let gate_name = gate.to_str().unwrap();
+    let mut env = vec![("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_GATE", gate_name)];
+    let (point, waits) = match when {
+        Quit::Starting => (Some(("BT_DEBUG_UPDATE_DIE_AT", "mediator:after-start")), "on trial"),
+        Quit::Trying => (None, "on trial"),
+        Quit::HandedOver => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit")), "waiting at predecessor:after-permit"),
+        Quit::Alone => (Some(("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-commit")), "waiting at candidate:before-commit"),
+        Quit::Committed => (Some(("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", gate_name)), "waiting after commit"),
+    };
+    env.extend(point);
+    env.extend(extra);
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let old = world.who().unwrap().1;
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
+    let asked = match when {
+        Quit::Starting | Quit::Trying | Quit::HandedOver => old,
+        Quit::Alone | Quit::Committed => world.who().unwrap().1,
+    };
+    assert_eq!(asked == old, matches!(when, Quit::Starting | Quit::Trying | Quit::HandedOver));
+    world.pick(&format!("quit@{asked}"));
+    // (Until it has been read.)
+    std::thread::sleep(Duration::from_millis(500));
+    fs::remove_file(&gate).unwrap();
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let shells = || -> Vec<u32> { fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect() };
+    let said = || format!("{when:?}\n{}\n{}", host.output(), world.trial_log());
+    wait_for("every shell to end", Duration::from_secs(60), || world.who().is_none() && !shells().iter().any(|pid| stub_runs(*pid)));
+    // Why is on record (BT-006 FR-9), by each that was asked or told.
+    let audit = fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
+    let reasons: Vec<_> = audit.lines().filter_map(|line| line.split_once("\tserver stopping: ").map(|(_, why)| why)).collect();
+    let expected: &[&str] = match when {
+        Quit::HandedOver => &["Quit in the tray (during the handover: the next process ends too)", "Quit, or a signal, during the update"],
+        _ => &["Quit in the tray"],
+    };
+    assert_eq!(reasons, expected, "{}", said());
+    // (Also not a moment later.)
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(world.who().is_none(), "{}", said());
+    // None was started only to end.
+    assert_eq!(shells().len(), 2, "{}", said());
+    assert!(!world.config_dir.join("pty-supervisor").exists(), "{}", said());
+    let (slots, version, headline) = match when {
+        Quit::Starting | Quit::Trying => ((Slot::A, None), OLD, "no update applied; service stopped as before"),
+        _ => ((Slot::B, Some(Slot::A)), "0.5.1", "updated to 0.5.1"),
+    };
+    assert_eq!(world.selection(), slots, "{}", said());
+    assert!(world.headline().starts_with(headline), "{}\n{}", world.headline(), said());
+    let _next = world.start_host(extra);
+    world.wait_serving(version);
+    assert_eq!(world.sessions(), before, "{}", said());
+    for ((id, _, _), line) in before.iter().map(|tab| (tab, ["cargo build", "tail -f log"])) {
+        let text = world.transcript(id);
+        assert_eq!(line.iter().filter(|line| text.contains(&format!("got: {line}"))).count(), 1, "{text}");
+    }
+    wait_for("a new shell for each tab", Duration::from_secs(20), || shells().len() == 4);
+    for (id, _, _) in &before {
+        let _ = world.request("DELETE", &format!("/sessions/{id}"), None);
+    }
+    wait_for("the shells to go", Duration::from_secs(20), || !shells().iter().any(|pid| stub_runs(*pid)));
+    // (Where they were kept: also those that kept them.)
+    wait_for("the holders to go", Duration::from_secs(20), || !world.config_dir.join("pty-supervisor").exists());
+}
+
+#[test]
+fn a_quit_while_an_update_is_being_tried_comes_first() {
+    quits_during_an_update(Quit::Trying, &[]);
+}
+/// The one that starts the next version was hit too, and could not say whom it
+/// had started: nobody brings bt back.
+#[cfg(unix)]
+#[test]
+fn a_quit_while_the_next_version_is_started_is_not_undone() {
+    quits_during_an_update(Quit::Starting, &[]);
+}
+#[test]
+fn a_quit_after_the_handover_is_for_the_next_version() {
+    quits_during_an_update(Quit::HandedOver, &[]);
+}
+#[test]
+fn a_quit_before_the_commit_ends_nothing_half() {
+    quits_during_an_update(Quit::Alone, &[]);
+    quits_during_an_update(Quit::Committed, &[]);
+}
+
+
+/// Quit as soon as the next version serves, and before it has written that
+/// down: the update is on record as what it was, and not as one whose service
+/// failed (BT-002 FR-36, FR-49).
+#[test]
+fn a_quit_right_after_an_update_leaves_it_on_record() {
+    let world = World::new();
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let env = [
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-record"),
+    ];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let waits = "waiting at candidate:before-record";
+    wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
+    world.pick(&format!("quit@{}", world.who().unwrap().1));
+    // (Until it stops, which goes on record before it does.)
+    let audit = world.config_dir.join("audit.log");
+    wait_for("the end", Duration::from_secs(20), || fs::read_to_string(&audit).unwrap().contains("server stopping: Quit in the tray"));
+    std::thread::sleep(Duration::from_secs(1));
+    fs::remove_file(&gate).unwrap();
+    wait_for("bt to end", Duration::from_secs(30), || world.who().is_none());
+    world.wait_headline("updated to 0.5.1");
+    // (The process goes a moment after its port.)
+    std::thread::sleep(Duration::from_secs(2));
+    let _next = world.start_host(&[]);
+    world.wait_serving("0.5.1");
+    assert_eq!((world.headline().as_str(), world.sessions()), ("updated to 0.5.1", before), "{}", world.trial_log());
 }
 
 /// A holder record appears after the selection changed, before restore.
