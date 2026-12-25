@@ -2,7 +2,7 @@
 //! FR-30). Looking changes nothing and takes no lock. Nothing is concluded
 //! from silence: a seat is ended only by its holder, and only what a holder
 //! says, or what the system says of a process, counts as known.
-use super::{super::shutdown, query::More, *};
+use super::{super::host::{said, NOT_SEEN}, super::shutdown, query::More, *};
 
 /// All the holders together. One that is slow must not hide the others.
 const LOOK: Duration = Duration::from_secs(5);
@@ -147,15 +147,25 @@ fn question(dir: &Path, intent: &Intent, holder: ProcessId, deadline: Instant) -
         return match link {
             Ok(_) => State::Silent("its process cannot be identified".into()),
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
-            Err(_) => State::Lost,
+            Err(_) => gone(dir, intent),
         };
     }
     match query::ask(&intent.area, dir, intent, holder, deadline) {
         Ok((raw, more)) => State::Held { raw, more },
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => State::Elsewhere,
-        Err(_) if !holder.is_running() => State::Lost,
+        Err(_) if !holder.is_running() => gone(dir, intent),
         Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => State::Silent("no answer in time".into()),
         Err(e) => State::Silent(e.to_string()),
+    }
+}
+
+/// Of a holder that is not there any more: one that ended for a quit has said
+/// so (BT-005 FR-21).
+fn gone(dir: &Path, intent: &Intent) -> State {
+    let said = load::<Status>(&dir.join(FINISHED));
+    match said.is_ok_and(|said| said.exited && said.birth == intent.birth) {
+        true => State::Released,
+        false => State::Lost,
     }
 }
 
@@ -216,7 +226,7 @@ pub struct Ended {
 /// save here: what no host had taken is given up.
 ///
 /// The caller owns the area.
-pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
+pub fn quit(writer: &Writer, found: &[Found], persist: bool, tell: &mut dyn FnMut(String)) -> io::Result<Quit> {
     let host = Controller::new(writer)?;
     let area = host.area;
     let mut targets = Vec::new();
@@ -225,13 +235,14 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
         match target(one) {
             // Nobody is there to act on a request. If nothing of it runs any
             // more that can be seen from here, as the next host would.
-            Some(target) if one.state == State::Lost => match host.clear(&target.seat, target.birth) {
-                Ok(()) => {
-                    let _ = shutdown::gone(area, target.birth, "nothing of it runs any more");
-                    forget(area, target.birth);
+            Some(target) if one.state == State::Lost => {
+                // (On record first, for an earlier quit that was about it.)
+                let gone = look_after(&host, &target).and_then(|()| host.over(&target, true));
+                match gone {
+                    Ok(_) => forget(area, target.birth),
+                    Err(_) => unreachable.push(target.seat),
                 }
-                Err(_) => unreachable.push(target.seat),
-            },
+            }
             Some(target) => targets.push(target),
             None => unreachable.push(one.name.clone()),
         }
@@ -241,7 +252,7 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     let asked = accepted.as_deref().unwrap_or_default();
     for request in asked {
         // On an error the holders go on when this process has ended.
-        let _ = shutdown::saved(area, request, shutdown::Save::NotKept);
+        let _ = shutdown::saved(area, request, shutdown::Save::NotKept, &Default::default());
     }
     let open = Mutex::new(Vec::new());
     // One that hangs must not keep the others.
@@ -262,18 +273,17 @@ pub fn quit(writer: &Writer, found: &[Found]) -> io::Result<Quit> {
     let mut open = open.into_inner().unwrap();
     if !open.is_empty() && !asked.is_empty() {
         // A holder can still say it for itself.
-        let (standing, _) = shutdown::wait(area, asked, shutdown::RECLAIM_WAIT);
-        let left: Vec<_> = standing.iter().flat_map(|s| s.open()).collect();
-        open.retain(|target| left.contains(target));
+        let _ = shutdown::wait(area, asked, shutdown::RECLAIM_WAIT);
     }
-    let held = !settle(&host);
+    let settled = settle(&host, persist, tell);
+    open.retain(|target| !cleared(area, target).unwrap_or(false));
     let mut open: Vec<_> = open.into_iter().map(|target| target.seat).collect();
     open.append(&mut unreachable);
     open.sort();
     Ok(Quit {
         open,
         recorded: accepted.map(drop),
-        held,
+        held: !settled,
     })
 }
 
@@ -291,28 +301,61 @@ pub fn asked(area: &Path) -> Vec<String> {
     targets.map(|target| target.birth.to_string()).collect()
 }
 
-/// The recovery record of a start of which nothing is left.
+/// The recovery record of a start of which nothing is left, and the states of
+/// its terminal (they hold what its screen showed).
 fn forget(area: &Path, birth: Uuid) {
     let records = area.join(super::super::STATE).join(super::super::RECORDS);
     let _ = fs::remove_file(records.join(format!("{birth}.json")));
+    super::super::terminal::file::forget(&records, birth.into_bytes(), None);
     let _ = fs::remove_dir(records);
 }
 
 /// Clear the requests of which every seat is confirmed, also those that an
 /// earlier writer did not get to clear. `false`: one is left, or it cannot
-/// be told.
-fn settle(host: &Controller) -> bool {
+/// be told. `tell`: what the person is to know of one, before it is cleared:
+/// the next host does not hear of it any more (BT-005 FR-21).
+fn settle(host: &Controller, persist: bool, tell: &mut dyn FnMut(String)) -> bool {
     let area = host.area;
-    for request in shutdown::requests(area).unwrap_or_default().readable {
+    let requests = shutdown::requests(area).unwrap_or_default().readable;
+    // What a server's quit has saved is not lost for a later one.
+    let saved: Vec<_> = requests
+        .iter()
+        .map(|request| shutdown::standing(area, request))
+        .filter(|standing| standing.saved == shutdown::Word::Is(shutdown::Save::Done))
+        .flat_map(|standing| standing.covered)
+        .collect();
+    let mut told = Vec::new();
+    for request in requests {
         for target in shutdown::standing(area, &request).open() {
-            // Cut off between the two, or before the last of its files was
-            // gone: a seat's place is cleared away only after its end was
-            // confirmed.
-            let birth = target.birth.to_string();
-            let _ = placement::resume(&host.install, area, &target.seat, Some(&birth));
-            if cleared(area, &target).unwrap_or(false) {
-                let _ = shutdown::gone(area, target.birth, "its place had been cleared away");
-                forget(area, target.birth);
+            // Its holder ended it and could not say so there, or whoever
+            // cleared its place away was cut off.
+            let _ = look_after(host, &target);
+        }
+        // The places go first: without the request a tab whose place is there
+        // would count as one that ended.
+        let mut standing = shutdown::standing(area, &request);
+        let open = standing.open();
+        let mut left = !open.is_empty();
+        for target in request.targets.iter().filter(|target| !open.contains(target)) {
+            match host.over(target, true) {
+                Ok(_) => forget(area, target.birth),
+                Err(_) => left = true,
+            }
+        }
+        if left {
+            continue;
+        }
+        for (target, seat) in &mut standing.seats {
+            if let shutdown::Seat::Reclaimed(reclaim) = seat {
+                if saved.contains(&target.birth.to_string()) {
+                    reclaim.unsaved_bytes = 0;
+                }
+            }
+        }
+        for note in said(&standing, persist) {
+            if !told.contains(&note) {
+                tell(note.clone());
+                told.push(note);
             }
         }
         let _ = shutdown::clear(area, &request);
@@ -321,6 +364,21 @@ fn settle(host: &Controller) -> bool {
     placement::forget_visitors(&area.join(super::super::STATE).join(shutdown::DIR));
     let _ = shutdown::sweep(area);
     !unsettled(area)
+}
+
+/// See for ourselves that a seat is over whose holder does not run, and put
+/// it on record before what is left of it goes: nobody could see it later.
+/// (No quit has to be about it.)
+fn look_after(host: &Controller, target: &shutdown::Target) -> io::Result<()> {
+    if target.holder.is_running() {
+        return Err(io::Error::other("its holder runs"));
+    }
+    let evidence = match host.is_over(target)? {
+        held::Over::Said => NOT_SEEN,
+        held::Over::Seen => shutdown::LOST,
+    };
+    let _ = shutdown::gone(host.area, target.birth, evidence);
+    Ok(())
 }
 
 /// Nothing is left of the seat: no folder, no release that has begun, and
@@ -332,7 +390,8 @@ fn cleared(area: &Path, target: &shutdown::Target) -> io::Result<bool> {
 }
 
 /// A server that ended while it cleared a seat away can have left the
-/// recovery record. Where no seat is left at all it is about nothing.
+/// recovery record or a terminal state. Where no seat is left at all they are
+/// about nothing.
 fn forget_all(area: &Path) -> io::Result<()> {
     let state = area.join(super::super::STATE);
     let records = state.join(super::super::RECORDS);
@@ -346,7 +405,8 @@ fn forget_all(area: &Path) -> io::Result<()> {
     for entry in fs::read_dir(&records)? {
         let entry = entry?;
         let name = entry.file_name();
-        let birth = name.to_str().and_then(|name| name.split_once(".json"));
+        // (Both kinds begin with the start they belong to.)
+        let birth = name.to_str().and_then(|name| name.split_once('.'));
         if birth.is_some_and(|(birth, _)| Uuid::parse_str(birth).is_ok()) && entry.file_type()?.is_file() {
             fs::remove_file(entry.path())?;
         }
@@ -355,8 +415,8 @@ fn forget_all(area: &Path) -> io::Result<()> {
 }
 
 /// The same where there is no seat any more. The caller owns the area.
-pub fn settle_requests(writer: &Writer) -> io::Result<bool> {
-    Ok(settle(&Controller::new(writer)?))
+pub fn settle_requests(writer: &Writer, persist: bool, tell: &mut dyn FnMut(String)) -> io::Result<bool> {
+    Ok(settle(&Controller::new(writer)?, persist, tell))
 }
 
 fn target(one: &Found) -> Option<shutdown::Target> {

@@ -31,7 +31,7 @@ use crate::image::{Image, Images};
 use crate::title::TitleTracker;
 use crate::supervisor::output::CLOSED;
 use crate::pty::{Profile, PtyBackend, PtyEvent, PtyOp, PtyWorker, ShellCommand, SpawnSpec};
-use crate::supervisor::replay::{Loss, Point};
+use crate::supervisor::{replay::{Loss, Point}, shutdown::Save};
 use crate::restore::{
     cap_persist_scrollback, no_shell_suffix, past_expired, reopen_suffix, restore_suffix, sanitize_user_name, RestorePlan, StoredPast,
     StoredSession, PAST_RETENTION_DAYS, PERSIST_SCROLLBACK_BYTES,
@@ -53,11 +53,12 @@ mod profile_actions;
 mod restart;
 mod recovery;
 mod created;
+pub(crate) mod follow;
 mod kept;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// Appended to the stream when the shell exits.
 pub const EXIT_NOTE: &[u8] = b"\r\n\x1b[33m[process exited]\x1b[0m\r\n";
@@ -89,8 +90,9 @@ pub const TAB_MARKS_MSG: &str = r#"{"type":"tab_marks"}"#;
 /// The handover did not happen after all: service is back.
 pub const RESUMED_MSG: &str = r#"{"type":"resumed"}"#;
 /// To the pages of a tab whose hello said that its shell outlives the server:
-/// the tab gets another one now, because somebody asked for that. They go back
-/// to it by themselves, though it is not the one they know (BT-009 FR-50).
+/// the tab gets another one, now or (after a quit) with the next server. They
+/// go back to it by themselves, though it is not the one they know (BT-009
+/// FR-50).
 pub const RENEWED_MSG: &str = r#"{"type":"renewed"}"#;
 
 /// The environment variable a session's shell is started with: the
@@ -129,6 +131,8 @@ pub struct StoreTarget {
     /// PTYs to let go with the next save that is written: the disk
     /// thread's.
     over: Arc<Mutex<Vec<split::Link>>>,
+    /// Whether the last save put all of it on disk.
+    whole: Arc<AtomicBool>,
     /// What could not be written of the tabs whose PTY a holder keeps.
     unwritten: Arc<Mutex<split::Unwritten>>,
     /// How many bytes had to be given up, by the tabs' ids: to be said.
@@ -154,7 +158,7 @@ impl StoreTarget {
         let resync = Arc::new(AtomicU64::new(0));
         let valve = Arc::new(split::Valve::default());
         let writer = Arc::new(Mutex::new(split::Writer::new(&path, None, resync.clone()).with_valve(valve.clone(), free)));
-        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default() }
+        StoreTarget { path, disk, pending: Arc::new(Mutex::new(None)), next_write: Arc::new(AtomicU64::new(0)), writer, resync, valve, over: Arc::default(), unwritten: Arc::default(), lost: Arc::default(), whole: Arc::default() }
     }
 
     /// What the index is to say about `sessions.json` (format 1) from now
@@ -178,14 +182,19 @@ impl StoreTarget {
         over.append(&mut snapshot.over);
         // (An older snapshot: a place of theirs has nobody any more.)
         snapshot.kept.retain(|kept| !kept.link.0.released());
-        let (links, mut places): (Vec<_>, Vec<_>) = std::mem::take(&mut snapshot.kept).into_iter().map(|k| (k.link.0, k.place)).unzip();
+        let (mut links, mut places, mut states) = (Vec::new(), Vec::new(), Vec::new());
+        for kept in std::mem::take(&mut snapshot.kept) {
+            links.push(kept.link.0);
+            places.push(kept.place);
+            states.push(kept.terminal);
+        }
         let retained = links.iter().chain(over.iter().map(|over| &over.0)).map(|link| link.id().to_owned()).collect();
         let mut unwritten = self.unwritten.lock().unwrap();
         let from = Instant::now();
         let ((saved, settled, index, left_out), write_ms) = stages::timed(|| {
             let mut writer = self.writer.lock().unwrap();
             unwritten.join(&mut writer, snapshot, &mut places);
-            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places) };
+            let (saved, settled) = if links.is_empty() && snapshot.held.is_empty() { (writer.save(snapshot), Default::default()) } else { Self::write_kept(&self.path, &mut writer, snapshot, &links, &places, states) };
             let left_out = writer.left_out(snapshot, &retained);
             (saved, settled, writer.indexed(), left_out)
         });
@@ -204,6 +213,7 @@ impl StoreTarget {
             Ok(saved) => saved,
             Err(e) => {
                 crate::log_warn!("session persistence: save failed: {e}");
+                self.whole.store(false, Ordering::Release);
                 return Wrote { all: false, index, left_out };
             }
         };
@@ -231,6 +241,7 @@ impl StoreTarget {
                 ],
             );
         }
+        self.whole.store(index && left_out.is_empty(), Ordering::Release);
         Wrote { all: true, index, left_out }
     }
 
@@ -238,7 +249,7 @@ impl StoreTarget {
     /// and only what is on disk with its place is given up by the holder
     /// (BT-003 FR-87).
     /// Answers too which tabs have their receipt.
-    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained]) -> (std::io::Result<split::Saved>, HashSet<String>) {
+    fn write_kept(path: &Path, writer: &mut split::Writer, snapshot: &Snapshot, links: &[Arc<dyn crate::pty::Retained>], places: &[split::recovery::Retained], states: Vec<Option<follow::Recorded>>) -> (std::io::Result<split::Saved>, HashSet<String>) {
         // (One data directory has one place for them.)
         let records = links.first().map(|link| link.records()).unwrap_or_default();
         if let Err(e) = (!links.is_empty()).then(|| split::recovery::create_records(&records)).transpose() {
@@ -247,6 +258,8 @@ impl StoreTarget {
             crate::log_warn!("session persistence: no place for the recovery records: {e}");
             return (writer.save(snapshot), Default::default());
         }
+        // (Each is there before the record that it belongs to.)
+        follow::write(&records, places, states, snapshot.last);
         let kept = writer.save_retained(snapshot, path, &records, places);
         let mut settled = HashSet::new();
         for ((link, place), done) in links.iter().zip(places).zip(kept.seats) {
@@ -256,6 +269,7 @@ impl StoreTarget {
                     if (receipt.raw, receipt.out) != (0, 0) {
                         link.saved(receipt.raw, receipt.out);
                     }
+                    follow::written(&records, place);
                     settled.insert(place.seat.id.clone());
                 }
                 Err(e) => crate::log_warn!("session persistence: the place of {} was not saved: {e}", place.seat.id),
@@ -273,6 +287,7 @@ impl StoreTarget {
                 if snapshot.take_over(&earlier) > 0 {
                     self.resync.fetch_add(1, Ordering::AcqRel);
                 }
+                follow::take_over(&mut snapshot, earlier);
                 *pending = Some((number, snapshot));
                 return; // a write is already queued: it will take this one
             }
@@ -309,6 +324,7 @@ impl StoreTarget {
             if snapshot.take_over(&earlier) > 0 {
                 self.resync.fetch_add(1, Ordering::AcqRel);
             }
+            follow::take_over(&mut snapshot, earlier);
         }
         let target = self.clone();
         let before = self.resync.load(Ordering::Acquire);
@@ -370,6 +386,8 @@ pub enum ExecOutcome {
     Sent { session: String, seq: u64 },
     /// An update handover is under way: no input is taken (BT-004 FR-9).
     Updating,
+    /// The state of its terminal is not certain: why (BT-009 FR-52).
+    Held(&'static str),
 }
 
 /// A tab as a handover to another version sees it.
@@ -429,6 +447,10 @@ pub struct SessionInfo {
     /// (BT-003 FR-86).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<String>,
+    /// Why nothing may be typed into it: the state of its terminal is not
+    /// certain (BT-009 FR-52).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_held: Option<&'static str>,
     /// Only in the answer to who opened the tab: `false`, it is not in the
     /// store yet (BT-003 FR-91).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -587,7 +609,8 @@ struct Hello<'a> {
     /// on from here (and back, into the replay): it names what a program asked
     /// its terminal by the count at its end — the same in every page — and
     /// says that with the answer (BT-009 FR-53).
-    escapes: u64,
+    /// `null`: so much came since that it is not known.
+    escapes: Option<i64>,
     /// The tab's shell was started just now: what asked is taken to be
     /// waiting still, whatever was printed since.
     starting: bool,
@@ -608,6 +631,14 @@ struct Hello<'a> {
     /// there, and the hello is what it was before there were any.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     experiments: &'a [&'static str],
+    /// The history comes in pieces, with what happened to the terminal in
+    /// between, and then the state of the terminal (BT-009 FR-51): the size
+    /// (columns, rows) that the first piece was printed at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    terminal: Option<(u16, u16)>,
+    /// Nothing may be typed into it: why (BT-009 FR-52).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    input_held: Option<&'static str>,
     /// Sessions that are opened now go on while bt restarts (BT-005 FR-19).
     /// Not there: they end with it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -731,6 +762,11 @@ impl Waiting {
     pub fn take(mut self) -> Vec<u8> {
         std::mem::take(&mut self.data)
     }
+
+    /// The bytes; they wait until the rest of it is dropped.
+    fn opened(mut self) -> (Vec<u8>, Waiting) {
+        (std::mem::take(&mut self.data), self)
+    }
 }
 
 impl Drop for Waiting {
@@ -822,6 +858,18 @@ pub enum Command {
     /// what was lost in front of it.
     KeptOutput { id: String, generation: uuid::Uuid, data: Waiting, end: Box<Point>, loss: Option<Loss> },
     PtyExited { id: String, generation: uuid::Uuid },
+    /// The state of a tab's terminal, for these pages of it. `None`: a reset
+    /// was asked for, and was not possible at that place.
+    TerminalNow { session: String, clients: Vec<u64>, turn: u64, now: Option<Box<follow::Now>> },
+    /// It came too late for the save that wanted it.
+    TerminalLate { session: String },
+    /// What its holder still has did not come in time.
+    TerminalBehind { session: String },
+    /// The program made it known again.
+    TerminalKnown { session: String },
+    /// What the page has made of the state it was sent (BT-009 FR-52).
+    TerminalAnswer { session: String, client: u64, case: u64, state: follow::Theirs },
+    TerminalReset { session: String, client: u64, key: Option<String> },
     Opened { id: String, saved: bool },
     PtyNotStarted { id: String, generation: uuid::Uuid, why: String },
     /// [`PtyEvent::NotKept`].
@@ -846,9 +894,28 @@ pub enum Command {
     /// The old host is about to give up its port: every attached page is
     /// told that this is an update, and its connection is closed.
     UpdateDisconnect { reply: oneshot::Sender<()> },
+    /// Nobody is served any more, and the terminals go on. Answers whether
+    /// the restore was executed; `None`: an update is being applied, and
+    /// nothing has changed.
+    StopServing { reply: oneshot::Sender<Option<bool>> },
+    /// After that: with the config as it is now.
+    ServeAgain { cfg: Box<CoreConfig>, reply: oneshot::Sender<()> },
+    /// The actor ends, and touches no terminal.
+    Abandon { reply: oneshot::Sender<()> },
+    /// Whatever arrived before it is in this save.
+    Save { reply: oneshot::Sender<Save> },
     /// The tabs, as a handover knows them.
     UpdateTabs { reply: oneshot::Sender<Vec<HandedTab>> },
     Shutdown { reply: oneshot::Sender<()> },
+}
+
+/// How many terminals go on without the server, and end with Quit (BT-005
+/// FR-19, FR-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Running {
+    Tabs(usize),
+    /// Nobody has looked: the restore is not executed.
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -884,6 +951,8 @@ struct Session {
     pty: Option<PtyWorker>,
     /// Its PTY is kept by a holder.
     kept: Option<KeptSeat>,
+    /// Its terminal, followed for the next host (BT-009 FR-51).
+    terminal: Option<follow::Terminal>,
     /// What was typed before it is known whether its holder has started the
     /// shell. `None`: it was more than is held for the case that it has not.
     early: Option<Vec<u8>>,
@@ -1026,6 +1095,15 @@ struct Again {
     /// What the pages answer meanwhile: which question, and what.
     said: Vec<(i64, Vec<u8>)>,
 }
+impl Again {
+    /// The holder says how far it had passed the output on to this host, whose
+    /// own count of that is `out`: with that the place of the host before, which
+    /// did not know it, is known in the holder's count.
+    fn meets(&mut self, loss: &Loss, out: u64) {
+        let more = self.until.out.saturating_sub(out);
+        self.until.at.get_or_insert(loss.from + more);
+    }
+}
 
 /// How many answered questions a tab remembers.
 const ANSWERED_KEPT: usize = 1024;
@@ -1093,14 +1171,16 @@ impl Session {
             again.lost_to = begins + escapes_in(CLOSED) as i64;
         }
         let Some(again) = self.again.take_if(|again| raw >= again.until.raw) else { return };
-        // How much of `data` is behind that. (One that has the output from a
-        // record counts from there: right as long as nothing is lost.)
+        // How much of `data` is behind that. (Of two hosts that have the output
+        // from a record neither knows more than what was passed on: the same
+        // as long as nothing is lost, and see [`Again::meets`].)
         let (at, until) = at.zip(again.until.at).unwrap_or((out.unwrap_or(0), again.until.out));
         let new = at.saturating_sub(until);
         let new = data.len().min(new as usize);
         self.answered_until(&again.until, self.escapes as i64 - escapes_in(&data[data.len() - new..]) as i64);
         self.asked_before = self.asked_before.max(again.lost_to);
-        // (Too late: whoever waits still does, for the next host.)
+        // (Too late, or nothing may be typed: whoever waits still does.)
+        let open = open && self.input_held().is_none();
         for (asked, answer) in again.said.into_iter().filter(|_| open) {
             if self.first_to_answer(asked) {
                 self.write(answer);
@@ -1133,6 +1213,9 @@ impl Session {
         }
         self.sizes.push((at, (cols, rows)));
         self.scrollback.mark_size(cols, rows);
+        if let Some(terminal) = &self.terminal {
+            terminal.sized(cols, rows);
+        }
     }
 
     /// Its shell was started. (What the tab holds up to now is not this
@@ -1177,12 +1260,12 @@ impl Session {
 
     /// The end of its output in the save that is being made, if a holder
     /// keeps it.
-    fn kept_save(&self) -> Option<split::KeptSave> {
+    fn kept_save(&mut self, events: &mpsc::UnboundedSender<Command>) -> Option<split::KeptSave> {
         let kept = self.kept.as_ref()?;
         let (_, point) = kept.place.as_ref()?;
         let start = kept.starts_at((self.scrollback.base() + self.scrollback.len()) as u64);
         let who = kept.link.0.identity();
-        Some(split::KeptSave {
+        let mut save = split::KeptSave {
             link: kept.link.clone(),
             place: split::recovery::Retained {
                 seat: split::recovery::Seat {
@@ -1200,7 +1283,10 @@ impl Session {
                 started: kept.started,
                 lost_to: None,
             },
-        })
+            terminal: None,
+        };
+        save.terminal = self.recorded(&save.place, events);
+        Some(save)
     }
 
     /// A line of bt's own in the tab.
@@ -1309,6 +1395,7 @@ impl Session {
             created_at: self.created_at.clone(),
             alive: self.alive,
             held: self.held.clone(),
+            input_held: self.input_held(),
             saved: None,
             cwd: self.cwd.clone(),
             unseen: self.unseen,
@@ -1331,7 +1418,8 @@ impl Session {
         if let Outbound::Binary(data) = msg {
             self.escapes += escapes_in(data);
         }
-        self.clients.retain(|(_, tx)| tx.send(msg.clone()));
+        let terminal = &mut self.terminal;
+        self.clients.retain(|(id, tx)| terminal.as_mut().is_some_and(|t| t.keeps(*id, msg)) || tx.send(msg.clone()));
     }
 }
 
@@ -1504,6 +1592,8 @@ pub struct Core {
     /// saved: a save before the restore would replace the stored sessions
     /// with whatever exists so far (BT-003 FR-20).
     restore_executed: bool,
+    /// Between [`Command::StopServing`] and [`Command::ServeAgain`].
+    stopped: bool,
     /// PTYs that a holder keeps, of tabs that are gone: the next save takes
     /// them along.
     over: Vec<split::Link>,
@@ -1577,6 +1667,7 @@ impl Core {
             next_client: 0,
             id_source: Box::new(random_session_id),
             restore_executed: false,
+            stopped: false,
             over: Vec::new(),
             ended: Vec::new(),
             away: Vec::new(),
@@ -1650,6 +1741,11 @@ impl Core {
             let _ = reply.send(HandoverStep::AlreadyUnderWay);
             return;
         }
+        // (There is nobody who could hand over.)
+        if self.stopped {
+            let _ = reply.send(HandoverStep::AlreadyUnderWay);
+            return;
+        }
         // Without a ticket nothing is compared (BT-004 FR-22).
         let proceed = match token {
             Some(token) => self.guard.proceed(token),
@@ -1689,7 +1785,11 @@ impl Core {
             return self.final_saved(false);
         }
         self.expire_past(chrono::Utc::now());
-        let snapshot = self.snapshot();
+        // (Also what the save before has asked for: that one may give up on it.)
+        for terminal in self.sessions.iter_mut().filter_map(|s| s.terminal.as_mut()) {
+            terminal.record_anew();
+        }
+        let snapshot = Snapshot { last: true, ..self.snapshot() };
         self.hand_over_answered();
         let events = self.events.clone();
         if let Some(target) = &self.cfg.store {
@@ -1832,6 +1932,7 @@ impl Core {
                     session.restored_pending_seal = true;
                     session.broadcast(&Outbound::Binary(suffix));
                     session.pass_on(early, cap);
+                    session.follow_program();
                 }
                 Err(e) => {
                     if session.binding.managed_id().is_some() {
@@ -1855,6 +1956,7 @@ impl Core {
                         session.note(EARLY_LOST, cap);
                     }
                     let line = format!("update: could not start a shell again for {} ({}): {e}", session.name, session.id);
+                    self.no_program(&id);
                     crate::log_warn!("{line}");
                     self.audit("server", "server", &line);
                 }
@@ -1963,7 +2065,8 @@ impl Core {
             }
         }
         let open: Vec<OpenSave> = self.sessions.iter_mut().map(Session::save).collect();
-        let kept = self.sessions.iter().filter_map(Session::kept_save).collect();
+        let events = &self.events;
+        let kept = self.sessions.iter_mut().filter_map(|s| s.kept_save(events)).collect();
         let over = std::mem::take(&mut self.over);
         // (Output that waited for a save longer than memory can hold.)
         let mut lost: Vec<(String, u64)> = self.sessions.iter_mut().filter_map(|s| Some((s.name.clone(), s.scrollback.take_lost())).filter(|(_, lost)| *lost > 0)).collect();
@@ -1981,7 +2084,7 @@ impl Core {
         }
         self.tidy_groups();
         let held = self.sessions.iter().filter(|s| s.held.is_some()).map(|s| s.id.clone()).collect();
-        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, held, over }
+        Snapshot { groups: self.groups.clone(), open, past: self.past.clone(), kept, held, over, last: false }
     }
 
     /// Ask for a save within [`PERSIST_DELAY`] (`schedulePersist`): output
@@ -2122,14 +2225,16 @@ impl Core {
     /// Create a session (`createSession` in `src/server.js`). Returns its
     /// index, or the spawn error for a non-restored session.
     fn create_session(&mut self, mut new: NewSession) -> Result<usize, String> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(UPDATING_REFUSAL.to_string());
         }
         if new.restored.is_none() && new.profile.is_some() { self.reload_catalog(); }
         let launch = new.profile.as_ref().and_then(|p| self.resolve_profile(p));
         let interrupted = new.binding.as_ref().is_some_and(restart::requires_resume);
         let kept = new.kept.take().map(|now| if interrupted { now.interrupted() } else { now });
-        let should_start = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let starts = self.backend.starts();
+        let due = kept.is_none() && !interrupted && new.restored.as_ref().is_none_or(|r| r.was_alive);
+        let should_start = due && starts;
         let missing = launch.is_none() && matches!(new.profile, Some(Choice::Managed(_)));
         let mut profile_gone = None;
         if let Some(wanted) = new.profile.as_ref().filter(|_| launch.is_none()) {
@@ -2265,6 +2370,7 @@ impl Core {
             alive: pty.is_some(),
             pty: None,
             kept: None,
+            terminal: None,
             early: Some(Vec::new()),
             kept_said: false,
             held: None,
@@ -2278,6 +2384,8 @@ impl Core {
             images: Images::numbered_apart(),
             profile: profile.map(|p| p.name.clone()).or_else(|| match &new.profile {
                 Some(Choice::Managed(id)) => self.catalog.as_ref()?.deleted_name(id).map(str::to_owned),
+                // (Whoever starts its shell looks for it, and says so.)
+                Some(Choice::Config(name) | Choice::Named(name)) if !starts => Some(name.clone()),
                 _ => None,
             }),
             pinned: false,
@@ -2302,7 +2410,7 @@ impl Core {
             restored_replay: false,
             transcript: Transcript::default(),
             last_active: None,
-            stopped_by_product: no_shell.is_some(),
+            stopped_by_product: no_shell.is_some() || due && !starts,
             cwd_tracked: false,
             saved_to: None,
             disk_from: 0,
@@ -2330,7 +2438,7 @@ impl Core {
             let mut sb = restored.scrollback;
             let stored = sb.len();
             let suffix = match &no_shell {
-                _ if session.binding.profile_pending => Vec::new(),
+                _ if session.binding.profile_pending || !starts => Vec::new(),
                 Some(why) => no_shell_suffix(&sb, restored.marker, why, self.cfg.store.is_some()),
                 None => (restored.marker)(&sb),
             };
@@ -2362,6 +2470,9 @@ impl Core {
             // The agent API reads the restored history as entry 1.
             let transcript_limit = self.cfg.scrollback_cap.saturating_mul(4);
             stages::startup_timed("restore_transcript", || session.transcript.seed(&session.scrollback, transcript_limit));
+        }
+        if session.terminal.is_none() {
+            session.follow_program();
         }
         let made = session.id.clone();
         crate::log_debug!("session {made}: {}, {}", if fresh { "new" } else { "restored" }, if session.alive { "its shell started" } else { "no shell" });
@@ -2404,7 +2515,7 @@ impl Core {
     /// `POST /api/exec`: type `command` and Enter into the session.
     fn exec(&mut self, id: &str, expected_session: &str, expected_name: &str, command: &str, key: Option<&str>) -> ExecOutcome {
         let Some(session) = self.sessions.iter().find(|s| s.id == id) else { return ExecOutcome::NoSuchSession };
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return ExecOutcome::Updating;
         }
         // Check and enqueue in one actor turn. A rename cannot interleave
@@ -2414,6 +2525,7 @@ impl Core {
         }
         if session.pty.is_none() || !session.alive { return ExecOutcome::Exited };
         if !self.allow_input(session, key, "api") { return ExecOutcome::Locked; }
+        if let Some(why) = session.input_held() { return ExecOutcome::Held(why); }
         self.audit(&session.name, "api", command);
         let outcome = ExecOutcome::Sent { session: session.id.clone(), seq: session.transcript.seq() };
         if let Some(session) = self.session_mut(id) {
@@ -2447,6 +2559,14 @@ impl Core {
             return;
         }
         let allowed = |s: &Session| self.allow_input(s, input.keys.get(&s.id).map(String::as_str), "ws");
+        let held = |s: &Session| s.input_held().is_some();
+        if !source.takes_input_of(client) || targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).any(held) {
+            // (What a page says on its own is nothing to tell about.)
+            if !input.auto {
+                let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"terminal_state"}"#.into()));
+            }
+            return;
+        }
         if !allowed(source) || !targets.clone().filter_map(|other| self.sessions.iter().find(|s| s.id == *other)).all(allowed) {
             let _ = tx.send(Outbound::Text(r#"{"type":"input-rejected","code":"locked"}"#.into()));
             return;
@@ -2464,7 +2584,7 @@ impl Core {
             }
         }
         // (While input is refused, no question is used up.)
-        if self.guard.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
+        if self.accepts_work() && input.asked.is_some_and(|asked| !self.session_mut(id).is_some_and(|s| s.first_to_answer(asked))) {
             return; // (Another page was first, or nobody waits for it.)
         }
         let Some(source) = self.sessions.iter().find(|s| s.id == id) else { return };
@@ -2484,7 +2604,7 @@ impl Core {
     /// pasted it, or pressed a button for it); not so for what the page
     /// says on its own.
     fn input(&mut self, id: &str, data: Vec<u8>, typed: bool) {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return; // Quiescing: input is refused (BT-004 FR-9)
         }
         let Some(session) = self.session_mut(id) else { return };
@@ -2588,7 +2708,12 @@ impl Core {
             let _ = client.send(Outbound::Text(json(&ErrorMsg { kind: "error", code, message })));
             let _ = client.send(Outbound::Close);
         };
-        if !self.guard.accepts_work() && matches!(target, AttachTarget::New { .. }) {
+        if self.stopped {
+            // Let in just before the end of the serving. The page tries again.
+            let _ = client.send(Outbound::Close);
+            return None;
+        }
+        if !self.accepts_work() && matches!(target, AttachTarget::New { .. }) {
             // Not a failure of the session: the page tries again when the
             // update is through.
             error("updating", UPDATING_REFUSAL);
@@ -2618,17 +2743,43 @@ impl Core {
         let index = self.for_page(target, &client)?;
         self.next_client += 1;
         let client_id = self.next_client;
-        let machine = self.cfg.machine.clone();
         // The hello carries the directory the shell is in now.
         if self.refresh_cwd(index) {
             self.schedule_persist();
         }
+        if !self.attach_terminal(index, client_id) {
+            self.greet(index, &client, None);
+        }
+        // The tab is shown: its marks go (BT-003 FR-68), and the pages
+        // that list it are told. (This page lists the tabs as it attaches.)
         let session = &mut self.sessions[index];
+        session.shown = true;
+        let marked = std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell);
+        let attached = Attached { session: session.id.clone(), name: session.name.clone(), client: client_id };
+        if marked {
+            self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
+        }
+        crate::log_debug!("session {}: client {client_id} attached", attached.session);
+        self.sessions[index].clients.push((client_id, client));
+        Some(attached)
+    }
 
+    /// The first a page is sent of a tab. `state`: where the state of its
+    /// terminal belongs, which follows, and what is known of the history up
+    /// to there.
+    fn greet(&mut self, index: usize, client: &ClientTx, state: Option<(u64, &follow::About)>) {
+        let machine = self.cfg.machine.clone();
+        let session = &mut self.sessions[index];
         // What the page is sent of the history: what is kept, cut by the
         // replay's rule (BT-003 FR-41), with the screen a marker kept
         // (FR-42).
-        let ((replay_from, replay), cut_ms) = stages::timed(|| session.scrollback.replay_from(self.cfg.scrollback_cap));
+        let ((replay_from, replay), cut_ms) = stages::timed(|| match state {
+            None => session.scrollback.replay_from(self.cfg.scrollback_cap),
+            Some((at, _)) => session.history_to(at, self.cfg.scrollback_cap),
+        });
+        let steps = state.map(|(_, about)| follow::steps(about, replay_from as u64));
+        // (What came since the state follows it: a page counts that itself.)
+        let escapes = state.map_or(Some(session.escapes as i64), |(at, _)| session.escapes_at(at));
         // What the store holds in front of it. (With no store: nothing.)
         let history_from = if self.cfg.store.is_some() { session.disk_from.min(replay_from) } else { replay_from };
         let history_stopped = self.history_stopped;
@@ -2648,12 +2799,13 @@ impl Core {
             replay_from,
             history_from,
             history_stopped,
-            escapes: session.escapes,
+            escapes,
             starting: session.shell_started.is_some_and(|at| at.elapsed() < SHELL_STARTING),
             // (With frames left out, a page would give what was asked in front
-            // of them, and answered, the name of something else.)
+            // of them, and answered, the name of something else. In front of a
+            // state none are left out.)
             // (While output comes again, the server sorts out what is said.)
-            answer_after: if session.again.is_some() { i64::from(i32::MIN) } else { session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).map_or(session.asked_before, |after| {
+            answer_after: if session.again.is_some() { i64::from(i32::MIN) } else { session.scrollback.after_frames_left_out(self.cfg.scrollback_cap).filter(|_| state.is_none()).map_or(session.asked_before, |after| {
                 session.asked_before.max(session.escapes as i64 - escapes_in(after) as i64)
             }) },
             cast: true,
@@ -2661,12 +2813,18 @@ impl Core {
             run: run_mark(session.generation),
             kept: session.outlives(),
             experiments: &self.experiments,
+            terminal: steps.as_ref().map(|(first, _)| *first),
+            input_held: session.input_held(),
             keeps: self.backend.keeps(),
             absence: self.absence.as_ref().filter(|absence| absence.is_news()),
         })));
         // Replay scrollback so a reattached tab restores its screen: as
         // one binary message.
-        if !replay.is_empty() {
+        if let Some((_, steps)) = steps {
+            // (The steps say where a program began below another.)
+            session.restored_pending_seal = false;
+            follow::replay(client, replay_from as u64, &replay, &steps);
+        } else if !replay.is_empty() {
             if let Some(cut_ms) = cut_ms {
                 stages::line(
                     "bt-replay",
@@ -2684,17 +2842,6 @@ impl Core {
         if lost > 0 {
             let _ = client.send_on_attach(Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
         }
-        // The tab is shown: its marks go (BT-003 FR-68), and the pages
-        // that list it are told. (This page lists the tabs as it attaches.)
-        session.shown = true;
-        let marked = std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell);
-        let attached = Attached { session: session.id.clone(), name: session.name.clone(), client: client_id };
-        if marked {
-            self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
-        }
-        crate::log_debug!("session {}: client {client_id} attached", attached.session);
-        self.sessions[index].clients.push((client_id, client));
-        Some(attached)
     }
 
     /// A client's connection broke and its place is kept (`viewing`
@@ -2714,9 +2861,10 @@ impl Core {
         if std::mem::take(&mut session.unseen) | std::mem::take(&mut session.bell) {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
+        self.terminal_page_back(id, client);
     }
 
-    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>, kept: Option<(Point, Option<Loss>)>) {
+    fn pty_output(&mut self, id: &str, generation: uuid::Uuid, data: Vec<u8>, kept: Option<(Point, Option<Loss>, Waiting)>) {
         // Ignore console teardown (including OSC 7) once we have committed to stopping.
         if self.restart.as_ref().is_some_and(|r| r.stopping(generation)) { return; }
         let cap = self.cfg.scrollback_cap;
@@ -2736,16 +2884,21 @@ impl Core {
         // The images are lifted out first (BT-003 FR-80): the history, the
         // pages and the plain text get the short reference, not the data.
         // (A holder has done so already.)
-        let mut lost = 0;
-        let came = kept.as_ref().map(|(end, loss)| (end.raw, loss.is_some()));
+        let came = kept.as_ref().map(|(end, loss, _)| (end.raw, loss.is_some()));
+        let (mut lost, mut follows, mut to) = (0, None, 0);
         let data = match kept {
             None => session.images.lift(&data),
-            Some((end, loss)) => {
+            Some((end, loss, waiting)) => {
+                follows = Some(waiting);
+                to = end.raw;
                 let from = (session.scrollback.base() + session.scrollback.len()) as u64;
                 if let Some(kept) = &mut session.kept {
                     // (Its holder may have taken its time over the start.)
                     if kept.place.as_ref().is_some_and(|(_, before)| before.out == 0) && session.shell_started.is_some() {
                         session.shell_started = Some(Instant::now());
+                    }
+                    if let (Some(loss), Some(again), Some((_, before))) = (&loss, &mut session.again, &kept.place) {
+                        again.meets(loss, before.out);
                     }
                     // (Of a program that had not started yet nothing was known.)
                     let begins = kept.at.or((kept.started && kept.place.is_none()).then_some(0));
@@ -2766,12 +2919,19 @@ impl Core {
             session.broadcast(&Outbound::Text(format!(r#"{{"type":"history_lost","bytes":{lost}}}"#)));
             let name = session.name.clone();
             self.audit(&name, "server", &format!("history: {lost} bytes of output are lost (more than could be kept while nobody took them)"));
+            self.terminal_lost(id);
         }
-        let open = self.guard.accepts_work();
-        let Some(session) = self.session_mut(id) else { return };
+        let open = self.accepts_work();
         if data.is_empty() {
+            if let Some((raw, lost)) = came {
+                if let Some(session) = self.session_mut(id) {
+                    session.came_again(raw, &data, lost, open);
+                }
+            }
+            self.terminal_comes_to(id, to);
             return; // (all of it is an image that has not ended yet)
         }
+        let Some(session) = self.session_mut(id) else { return };
         if let Some(cwd) = session.osc7.feed(&data) {
             session.cwd_tracked = true;
             if cwd != session.cwd {
@@ -2786,7 +2946,11 @@ impl Core {
         }
         // What is kept of it (BT-003 FR-37), found from the new bytes:
         // the history is not read again (Issue #124).
+        let at = session.end();
         session.scrollback.push(&data, cap);
+        if let (Some(terminal), Some(waiting)) = (&session.terminal, follows) {
+            terminal.output(at, data.clone(), waiting);
+        }
         // Keep at most ~4x scrollback of plain text.
         session.transcript.feed(&data, cap.saturating_mul(4));
         session.touch();
@@ -2808,6 +2972,7 @@ impl Core {
         if news {
             self.broadcast_all(&Outbound::Text(TAB_MARKS_MSG.to_string()));
         }
+        self.terminal_comes_to(id, to);
         self.schedule_persist();
     }
 
@@ -2856,6 +3021,7 @@ impl Core {
         }
         self.guard.process_exited();
         self.release(kept);
+        self.terminal_ends(index);
         let session = &mut self.sessions[index];
         session.scrollback.append(EXIT_NOTE);
         session.broadcast(&Outbound::Binary(EXIT_NOTE.to_vec()));
@@ -2880,6 +3046,7 @@ impl Core {
         session.note(&note, cap);
         let kept = session.kept.take();
         self.release(kept);
+        self.no_program(id);
         self.guard.process_exited();
         self.audit(id, "server", &format!("the shell could not be started: {why}"));
         self.persist_now();
@@ -2906,6 +3073,8 @@ impl Core {
         if session.binding.managed_id().is_some() && launch.is_none() {
             return self.pty_not_started(id, "its profile has changed");
         }
+        // (A page that waits for the terminal's state waits for nothing.)
+        self.terminal_ends(index);
         let mut generation = uuid::Uuid::new_v4();
         let mut there = true;
         let worker = self.spawn_shell(id, generation, &cwd, launch.as_ref()).or_else(|_| {
@@ -2933,6 +3102,7 @@ impl Core {
                 session.started(worker);
                 session.kept_said = said && session.outlives();
                 session.pass_on(early, cap);
+                session.follow_program();
                 self.release(kept);
                 self.persist_now();
             }
@@ -2981,7 +3151,7 @@ impl Core {
     fn act_with_children(
         &mut self, id: &str, key: Option<&str>, action: Action, has_child: &dyn Fn(u32) -> bool,
     ) -> Result<Outcome, Denied> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(Denied::Updating);
         }
         let live = self.sessions.iter().position(|s| s.id == id);
@@ -3091,7 +3261,7 @@ impl Core {
 
     /// Remove a session, close its clients and kill its shell.
     fn destroy(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false; // the set that was confirmed stays as it is
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -3100,6 +3270,7 @@ impl Core {
         self.persist_now();
         // A tab left open on a destroyed session would sit silent forever;
         // closing lets the client's recovery path take over.
+        session.terminal = None; // (nobody waits for it any more)
         session.broadcast(&Outbound::Close);
         if let Some(pty) = session.pty.take() {
             pty.kill();
@@ -3131,7 +3302,7 @@ impl Core {
     /// attached clients, and keep the session — name, cwd, timestamps and
     /// the scrollback tail — as a past session. Saved at once.
     fn close(&mut self, id: &str) -> bool {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return false;
         }
         let Some(index) = self.sessions.iter().position(|s| s.id == id) else { return false };
@@ -3206,6 +3377,7 @@ impl Core {
         };
         // The page is told why its socket closes, so it moves to another
         // tab instead of trying to get this session back.
+        session.terminal = None; // (also one that waits for it)
         session.broadcast(&Outbound::Text(json(&ClosedMsg { kind: "closed", reason })));
         session.broadcast(&Outbound::Close);
         if by == ClosedBy::Exit {
@@ -3312,7 +3484,7 @@ impl Core {
     /// events of the shell that was killed at close may still be on their
     /// way, addressed to the old id, and must find no session.
     fn reopen(&mut self, id: &str) -> Result<SessionInfo, ReopenError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(ReopenError::Updating);
         }
         let position = self.past.iter().position(|p| p.id == id).ok_or(ReopenError::NoSuchSession)?;
@@ -3406,30 +3578,47 @@ impl Core {
     /// thread finish before the process exits.
     fn shutdown(&mut self) {
         let left = self.backend.has_left();
-        if !left && self.guard.state() == GuardState::Saved && self.sessions.iter().any(Session::goes_on) {
-            // Not handed over after all, and nothing goes on without a host:
-            // an ordinary stop.
-            self.guard.resume();
-        }
         self.opened_end();
         #[cfg(all(feature = "supervisor-lab", debug_assertions, any(windows, target_os = "macos")))]
         if let Some(target) = &self.cfg.store {
             crate::supervisor::save_probe::begin(&target.disk);
         }
+        // The end of every program is asked for before that save, and does not
+        // depend on it (BT-005 FR-21). Neither does it depend on what the tabs
+        // look like in the middle of an update that was not handed over.
+        let quitting = !left && self.backend.quit();
+        if quitting && self.guard.state() != GuardState::Running {
+            // The pages wait for no next version, and what ended on its own
+            // meanwhile is over.
+            self.guard.resume();
+            self.ended_meanwhile();
+            self.broadcast_all(&Outbound::Text(RESUMED_MSG.to_string()));
+        }
+        let handing_over = self.guard.state() == GuardState::Saved;
         self.persist_now();
+        if quitting {
+            crate::update::build::die_at("quit:saving");
+        }
         self.persist_due = None;
         let mut shells = Vec::new();
         // The end of a handover: the sessions are saved as open tabs and
         // the next version restores them. The pages are told that this is
         // an update, right before the close (BT-002 FR-32).
-        let handing_over = self.guard.state() == GuardState::Saved;
         for mut session in std::mem::take(&mut self.sessions) {
+            // (Saved: a page that waits hears why at once.)
+            let knows = session.kept_said | session.is_waited_for();
+            session.terminal = None;
             if handing_over {
                 session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
             } else {
                 // Attached clients see why the session ended, then the close.
                 session.broadcast(&Outbound::Binary(SERVER_STOPPED_NOTE.to_vec()));
-                self.audit(&session.name, "server", "session closed: server stopped");
+                if quitting && knows {
+                    session.broadcast(&Outbound::Text(RENEWED_MSG.into()));
+                }
+                if self.backend.starts() {
+                    self.audit(&session.name, "server", "session closed: server stopped");
+                }
             }
             session.broadcast(&Outbound::Close);
             if let Some(pty) = session.pty.take().filter(|_| !(left && session.goes_on())) {
@@ -3442,6 +3631,9 @@ impl Core {
         if let Some(target) = self.cfg.store.as_ref().filter(|_| shells.iter().any(|pty| pty.retained().is_some())) {
             target.disk.flush();
         }
+        if quitting {
+            self.backend.quit_saved(self.final_save_outcome());
+        }
         // Every shell has been told to go; now wait until each IS gone.
         // The process exits right after this, and where a kill is a
         // request with a forced end after a grace period (POSIX) nothing
@@ -3450,7 +3642,67 @@ impl Core {
         for pty in &shells {
             pty.end();
         }
-        self.backend.settle();
+        for note in self.backend.settle() {
+            crate::log_warn!("{note}");
+            self.audit("server", "server", &note);
+        }
+    }
+
+    /// `None`: they end with the server.
+    fn running(&self) -> Option<Running> {
+        if !self.backend.keeps_on() {
+            return None;
+        }
+        // (Of one that is held it is not known that it has ended.
+        // One between two shells gets its new one.)
+        let runs = self.sessions.iter().filter(|s| s.alive || s.held.is_some() || s.restarting);
+        Some(if self.restore_executed { Running::Tabs(runs.count()) } else { Running::Unknown })
+    }
+
+    /// Whether anybody is served who could ask for something. (A request that
+    /// was let in before the end of the serving can come after it.)
+    fn accepts_work(&self) -> bool {
+        self.guard.accepts_work() && !self.stopped
+    }
+
+    /// The tabs stay as they are, and what their programs say is taken and
+    /// saved as before (BT-005 FR-19). Only the pages go.
+    fn stop_serving(&mut self) -> Option<bool> {
+        if !self.guard.accepts_work() {
+            return None;
+        }
+        // (A page that waits for its new tab gets to know which one it is, or
+        // it would ask for another one later.)
+        self.opened_end();
+        self.stopped = true;
+        for session in &mut self.sessions {
+            // (Also to one that waits for the terminal's state.)
+            for (_, page) in session.clients.drain(..) {
+                let _ = page.send(Outbound::Close);
+            }
+            session.away.clear();
+        }
+        self.audit("server", "server", "server stopped: its terminals go on");
+        self.persist_now();
+        Some(self.restore_executed)
+    }
+
+    fn serve_again(&mut self, cfg: CoreConfig) {
+        // (Whether the sessions are saved, and where, is settled when they
+        // are taken up.)
+        self.cfg = CoreConfig { store: self.cfg.store.take(), ..cfg };
+        self.stopped = false;
+        self.reload_catalog();
+        self.audit("server", "server", "server started again: its terminals went on");
+    }
+
+    /// What became of the save that was just made. Waits for it.
+    fn final_save_outcome(&self) -> Save {
+        let Some(target) = self.cfg.store.as_ref().filter(|_| self.restore_executed && !self.saves_blocked) else {
+            return Save::NotKept;
+        };
+        target.disk.flush();
+        if target.whole.load(Ordering::Acquire) { Save::Done } else { Save::Failed }
     }
 
     fn list(&mut self) -> Vec<SessionInfo> {
@@ -3496,7 +3748,7 @@ impl Core {
     /// remembers it as the one looked at last. Saved at once; no page
     /// is told (what a page shows does not change by it).
     fn activate(&mut self, id: &str) -> Result<(), MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let mut layout = self.layout();
@@ -3513,7 +3765,7 @@ impl Core {
     /// once, and every attached page is told (BT-003 FR-61), when it
     /// changed anything.
     fn change_row<T>(&mut self, change: impl FnOnce(&mut Layout) -> Result<T, tabs::Refused>) -> Result<T, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             // (The final save of a handover is what the next version
             // reads — BT-004 FR-11: a row changed now would be lost.)
             return Err(MoveError::Updating);
@@ -3579,7 +3831,7 @@ impl Core {
     /// touched. Saved at once, and every attached page is told (once),
     /// when anything changed. The answer is the tab as it is then.
     fn mark_tab(&mut self, id: &str, pinned: Option<bool>, color: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         if !self.sessions.iter().any(|s| s.id == id) {
@@ -3622,7 +3874,7 @@ impl Core {
     // An omitted field stays as it was. A supplied null or blank clears it.
     fn edit_labels(&mut self, id: &str, name: Option<Option<String>>, subtitle: Option<Option<String>>) -> Result<SessionInfo, MoveError> {
         // The successor restores the final snapshot. A later edit would be lost.
-        if !self.guard.accepts_work() {
+        if !self.accepts_work() {
             return Err(MoveError::Updating);
         }
         let index = self.sessions.iter().position(|s| s.id == id).ok_or(MoveError::NoSuchTab)?;
@@ -3839,7 +4091,7 @@ impl Core {
                 // exited until the next start (BT-003 FR-92). Say so: the
                 // audit log is where a partial restore is diagnosed from.
                 let session = &self.sessions[index];
-                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() {
+                if alive && !session.alive && !session.binding.profile_pending && session.held.is_none() && self.backend.starts() {
                     let line = format!(
                         "session persistence: could not start a shell for {} ({}); restored as exited",
                         session.name, session.id
@@ -3879,26 +4131,33 @@ impl Core {
                     s.clients.retain(|(id, _)| *id != client);
                     s.away.retain(|id| *id != client);
                 }
+                self.terminal_left(&session, client);
             }
             Command::Viewing { session, client, viewing } => self.viewing(&session, client, viewing),
             Command::WsInput { session, client, input } => self.ws_input(&session, client, input),
             Command::Resize { session, cols, rows } => {
                 if cols > 0 && rows > 0 {
+                    let mut changed = false;
                     if let Some(s) = self.session_mut(&session) {
                         // (A session without a shell has no console to
                         // draw for: its history was drawn at the size
                         // it had.)
                         if let Some(pty) = s.pty.as_ref() {
                             pty.send(PtyOp::Resize(cols, rows));
+                            changed = s.size != (cols, rows) && s.terminal.is_some();
                             s.sized(cols, rows);
                         }
+                    }
+                    if changed {
+                        // (The next host has to know what it is printed at.)
+                        self.schedule_persist();
                     }
                 }
             }
             Command::PageList { reply } => {
                 // Decide in the same actor turn as the snapshot. Resume may
                 // already have run when the HTTP task reads this reply.
-                let _ = reply.send(self.guard.accepts_work().then(|| self.list()));
+                let _ = reply.send(self.accepts_work().then(|| self.list()));
             }
             Command::SessionCounts { reply } => {
                 let _ = reply.send((self.sessions.len(), self.sessions.iter().filter(|s| s.alive).count()));
@@ -4004,8 +4263,19 @@ impl Core {
                 self.pty_output(&id, generation, data.take(), None);
             }
             Command::KeptOutput { id, generation, data, end, loss } => {
-                self.pty_output(&id, generation, data.take(), Some((*end, loss)));
+                let (data, waiting) = data.opened();
+                self.pty_output(&id, generation, data, Some((*end, loss, waiting)));
             }
+            Command::TerminalNow { session, clients, turn, now } => self.terminal_now(&session, clients, turn, now.map(|now| *now)),
+            Command::TerminalLate { session } => {
+                if self.session_mut(&session).is_some_and(|s| s.terminal.is_some()) {
+                    self.schedule_persist();
+                }
+            }
+            Command::TerminalBehind { session } => self.terminal_comes_to(&session, u64::MAX),
+            Command::TerminalKnown { session } => self.terminal_known(&session),
+            Command::TerminalAnswer { session, client, case, state } => self.terminal_answer(&session, client, case, state),
+            Command::TerminalReset { session, client, key } => self.terminal_reset(&session, client, key),
             Command::PtyExited { id, generation } => {
                 if self.sessions.iter().any(|s| s.id == id && s.generation == generation) && !self.restart_exited(&id) {
                     self.pty_exited(&id);
@@ -4037,11 +4307,29 @@ impl Core {
             }
             Command::UpdateDisconnect { reply } => {
                 for session in &mut self.sessions {
-                    session.broadcast(&Outbound::Text(UPDATING_MSG.to_string()));
-                    session.broadcast(&Outbound::Close);
-                    session.clients.clear();
+                    // (A page that waits for the terminal hears it too. What
+                    // follows the output stays: the update may still fail.)
+                    for (_, page) in session.clients.drain(..) {
+                        page.send(Outbound::Text(UPDATING_MSG.to_string()));
+                        page.send(Outbound::Close);
+                    }
                 }
                 let _ = reply.send(());
+            }
+            Command::StopServing { reply } => {
+                let _ = reply.send(self.stop_serving());
+            }
+            Command::ServeAgain { cfg, reply } => {
+                self.serve_again(*cfg);
+                let _ = reply.send(());
+            }
+            Command::Abandon { reply } => {
+                let _ = reply.send(());
+                return false;
+            }
+            Command::Save { reply } => {
+                self.persist_now();
+                let _ = reply.send(self.final_save_outcome());
             }
             Command::Shutdown { reply } => {
                 self.shutdown();
@@ -4058,6 +4346,7 @@ impl Core {
 pub struct Coordinator {
     tx: mpsc::UnboundedSender<Command>,
     updating: Arc<AtomicBool>,
+    running: watch::Receiver<Option<Running>>,
 }
 
 impl Coordinator {
@@ -4066,6 +4355,7 @@ impl Coordinator {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut core = Core::new(cfg, backend, tx.clone());
         let updating = core.updating_flag();
+        let (tell, running) = watch::channel(core.running());
         tokio::spawn(async move {
             loop {
                 // Commands, and the delayed save when one is pending.
@@ -4086,9 +4376,31 @@ impl Coordinator {
                 if !core.handle(cmd) {
                     break;
                 }
+                let now = core.running();
+                tell.send_if_modified(|was| std::mem::replace(was, now) != now);
             }
         });
-        Coordinator { tx, updating }
+        Coordinator { tx, updating, running }
+    }
+
+    /// The terminals that go on without the server, as their number changes.
+    /// `None`, and that for good: they end with it.
+    pub fn running(&self) -> watch::Receiver<Option<Running>> {
+        self.running.clone()
+    }
+
+    /// See [`Command::StopServing`]. Only where the terminals can go on.
+    pub async fn stop_serving(&self) -> Option<bool> {
+        self.ask(|reply| Command::StopServing { reply }).await.flatten()
+    }
+
+    pub async fn serve_again(&self, cfg: CoreConfig) {
+        self.ask(|reply| Command::ServeAgain { cfg: Box::new(cfg), reply }).await;
+    }
+
+    /// Only one that never executed the restore: it has no terminals.
+    pub async fn abandon(&self) {
+        self.ask(|reply| Command::Abandon { reply }).await;
     }
 
     /// An update handover is under way: creations and input are refused.
@@ -4160,6 +4472,14 @@ impl Coordinator {
 
     pub fn ws_input(&self, attached: &Attached, input: WsInput) {
         self.send(Command::WsInput { session: attached.session.clone(), client: attached.client, input });
+    }
+
+    /// See [`Command::TerminalAnswer`].
+    pub fn terminal_answer(&self, attached: &Attached, case: u64, state: String) {
+        self.send(Command::TerminalAnswer { session: attached.session.clone(), client: attached.client, case, state: follow::theirs(&state) });
+    }
+    pub fn terminal_reset(&self, attached: &Attached, key: Option<String>) {
+        self.send(Command::TerminalReset { session: attached.session.clone(), client: attached.client, key });
     }
 
     pub fn resize(&self, session: String, cols: u16, rows: u16) {
@@ -4289,6 +4609,11 @@ impl Coordinator {
         self.ask(|reply| Command::Whole { session, reply }).await.flatten()
     }
 
+    /// Save now, and wait for what becomes of it.
+    pub async fn save(&self) -> Option<Save> {
+        self.ask(|reply| Command::Save { reply }).await
+    }
+
     /// Destroy every session and stop the actor.
     pub async fn shutdown(&self) {
         self.ask(|reply| Command::Shutdown { reply }).await;
@@ -4324,12 +4649,16 @@ mod tests {
         os_cwd_reads: Arc<Mutex<usize>>,
         /// The data directory, when holders keep the PTYs.
         kept_in: Mutex<Option<PathBuf>>,
+        /// No tab gets a shell.
+        starts_none: Mutex<bool>,
         holders: Mutex<Vec<Arc<kept_tests::Holder>>>,
         /// What an earlier host left; `None`: that cannot be said.
         left: Mutex<Option<Vec<crate::pty::Left>>>,
         /// The births that were tried: a holder takes none a second time.
         births: Mutex<Vec<uuid::Uuid>>,
         saving_paused: Mutex<bool>,
+        /// How the end of the server was told, in order.
+        ending: Mutex<Vec<String>>,
         /// See [`PtyBackend::has_left`].
         gone: AtomicBool,
     }
@@ -4407,9 +4736,30 @@ mod tests {
             let ops = self.spawns.lock().unwrap().last().unwrap().ops.clone();
             Ok(Box::new(FakePty(ops, self.os_cwd.clone(), self.os_cwd_reads.clone(), Some(holder))))
         }
+        fn starts(&self) -> bool {
+            !*self.starts_none.lock().unwrap()
+        }
         fn pause_saving(&self) {
             assert!(self.spawns.lock().unwrap().is_empty());
             *self.saving_paused.lock().unwrap() = true;
+        }
+        fn keeps(&self) -> bool {
+            self.kept_in.lock().unwrap().is_some()
+        }
+        fn keeps_on(&self) -> bool {
+            self.keeps()
+        }
+        fn quit(&self) -> bool {
+            let ops = self.spawns.lock().unwrap().iter().map(|s| s.ops.lock().unwrap().len()).sum::<usize>();
+            self.ending.lock().unwrap().push(format!("quit after {ops}"));
+            self.kept_in.lock().unwrap().is_some()
+        }
+        fn quit_saved(&self, how: Save) {
+            self.ending.lock().unwrap().push(format!("{how:?}"));
+        }
+        fn settle(&self) -> Vec<String> {
+            self.ending.lock().unwrap().push("settle".to_owned());
+            self.kept_in.lock().unwrap().iter().map(|_| "a note".to_owned()).collect()
         }
         fn spawn(&self, spec: &SpawnSpec, sink: EventSink) -> std::io::Result<Box<dyn Pty>> {
             if *self.fail_all.lock().unwrap() || self.bad_cwds.lock().unwrap().contains(&spec.cwd) {
@@ -4443,6 +4793,11 @@ mod tests {
 
     mod restart_tests { include!("coordinator/restart_tests.rs"); }
     mod kept_tests { include!("coordinator/kept_tests.rs"); }
+    mod follow_tests {
+        include!("coordinator/follow_tests.rs");
+        mod model { use super::*; include!("coordinator/follow_model.rs"); }
+        mod answered { use super::*; include!("coordinator/answered_tests.rs"); }
+    }
 
     fn rig_with_cap(cap: usize) -> Rig {
         rig_with(cap, None, None)

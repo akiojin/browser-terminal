@@ -3,6 +3,7 @@
 use super::*;
 use crate::pty::{Answered, Away, Identity, Left, LeftNow, Retained};
 use crate::split::recovery::{self, Refused};
+use crate::supervisor::terminal::{file::Terminal as Recorded, Reason};
 
 /// How long a handover may take before the time without a bt is worth a word.
 const HANDED_OVER: Duration = Duration::from_secs(60);
@@ -48,11 +49,27 @@ pub(super) struct GoOn {
     start: u64,
     /// (`None`: at its end.)
     end: Option<u64>,
+    /// What was recorded of its terminal at that place (BT-009 FR-51).
+    terminal: Result<Recorded, Reason>,
+    /// How far (`raw`) a page of the host before may have seen its output,
+    /// and answered what it asks.
+    seen: u64,
     /// The store, its record and the holder do not name the same lock
     /// (BT-010 FR-18).
     lock_unsure: bool,
     /// What the host before noted, if it handed the PTY over.
     answered: Option<Answered>,
+}
+
+impl GoOn {
+    /// This host does not go on with it: what the one before noted is for the
+    /// next one.
+    fn gives_back(self) -> Arc<dyn Retained> {
+        if self.answered.is_some() {
+            self.link.answered(self.answered);
+        }
+        self.link
+    }
 }
 
 impl KeptNow {
@@ -70,8 +87,8 @@ impl KeptNow {
         match self {
             Self::GoOn(on) => Self::Hold {
                 why: "a restart of its shell was interrupted".into(),
-                link: Some(on.link),
                 lock_unsure: on.lock_unsure,
+                link: Some(on.gives_back()),
             },
             hold => hold,
         }
@@ -178,11 +195,14 @@ impl KeptNow {
         if !found.launch_agrees {
             return Err("it is not certain which profile it runs with".into());
         }
+        let seen = link.reaches();
         Ok(GoOn {
             link: link.clone(),
+            seen: seen.map_err(|e| format!("its terminal does not answer ({e})"))?,
             from: found.point(proof).map_err(|e| e.to_string())?,
             start: found.seat.history_start,
             end: Some(found.history_end),
+            terminal: follow::read(&link.records(), owner.birth, found.raw, found.out),
             lock_unsure: !asked && !found.lock_agrees,
             answered: None,
         })
@@ -195,9 +215,12 @@ impl KeptNow {
         }
         Ok(GoOn {
             link: link.clone(),
+            seen: link.reaches().map_err(no)?,
             from: link.origin().map_err(no)?,
             start: 0,
             end: None,
+            // (Nobody can say at which sizes it was printed.)
+            terminal: Err(Reason::NoRecord),
             lock_unsure: false,
             answered: None,
         })
@@ -402,7 +425,7 @@ impl Core {
             }
             None => (Vec::new(), 0, 0, false),
         };
-        let mut held = None;
+        let (mut held, mut recorded) = (None, None);
         let mut answered = None;
         match now {
             KeptNow::Hold {
@@ -428,6 +451,7 @@ impl Core {
                         // What follows was saved without its record, and
                         // comes from the holder again.
                         bytes.truncate(n);
+                        recorded = Some((on.terminal, on.start, (on.from.raw < on.seen).then_some(on.seen)));
                         session.generation = generation;
                         session.pty = Some(PtyWorker::start(pty));
                         session.alive = true;
@@ -443,10 +467,8 @@ impl Core {
                         }
                     }
                     Err(why) => {
-                        if on.answered.is_some() {
-                            on.link.answered(on.answered);
-                        }
-                        held = Some((why, Some(on.link), on.lock_unsure));
+                        let lock_unsure = on.lock_unsure;
+                        held = Some((why, Some(on.gives_back()), lock_unsure));
                     }
                 }
             }
@@ -464,18 +486,43 @@ impl Core {
                 self.doubt_lock(session);
             }
         }
-        if let Some((until, raw)) = answered {
-            session.was_answered(until, raw);
-        }
         let cap = self.cfg.scrollback_cap;
         if let Some(cwd) = session.osc7.feed(&bytes) {
             session.cwd = cwd;
             session.cwd_tracked = true;
         }
         session.title = session.titles.feed(&bytes).unwrap_or_default();
+        if let Some((terminal, start, behind)) = recorded {
+            let end = (base + bytes.len()) as u64;
+            // What was printed before this program began says nothing of its
+            // title; what it set may be further back than what is kept here.
+            session.title = match &terminal {
+                Ok(terminal) => terminal.about.title.clone(),
+                Err(_) => {
+                    let own = (start as usize).saturating_sub(base).min(bytes.len());
+                    let title = TitleTracker::default().feed(&bytes[own..]);
+                    title.unwrap_or_default()
+                }
+            };
+            let recent = &bytes[bytes.len().saturating_sub(follow::RECENT)..];
+            let tail = |at: u64| Some(bytes.get((at as usize).checked_sub(base)?..)?.to_vec());
+            let mut terminal = follow::Terminal::resumed(terminal, session.size, end, recent, tail);
+            let (cols, rows) = terminal.size();
+            session.size = (cols, rows);
+            session.sizes = vec![(end, (cols, rows))];
+            terminal.watch(&session.id, &self.events);
+            terminal.behind = behind;
+            session.terminal = Some(terminal);
+        }
         session.commands.feed(&bytes);
         session.bells.feed(&bytes);
         session.scrollback = History::continued(&bytes, base, cap);
+        // (What is asked by a sequence that is still open is asked when the
+        // rest of it comes: that is new, and nobody has answered it.)
+        session.asked_before = session.escapes as i64 - escapes_in(session.scrollback.open_sequence()) as i64;
+        if let Some((until, raw)) = answered {
+            session.was_answered(until, raw);
+        }
         session.disk_from = disk_from;
         if saved {
             let end = base + bytes.len();
@@ -483,6 +530,12 @@ impl Core {
             session.scrollback.mark_saved(end);
         }
         session.scrollback.keep_unsaved(self.cfg.store.is_some());
+        if let Some(why) = session.input_held() {
+            self.say(&format!(
+                "nothing can be typed into {} ({}) yet: the state of its terminal is not certain ({why})",
+                session.name, session.id
+            ));
+        }
         session
             .transcript
             .seed(&session.scrollback, cap.saturating_mul(4));

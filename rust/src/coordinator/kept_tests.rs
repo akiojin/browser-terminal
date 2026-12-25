@@ -9,18 +9,22 @@ use crate::update::process::ProcessId;
 pub(super) struct Holder {
     area: PathBuf,
     id: String,
-    birth: uuid::Uuid,
-    output: Mutex<Output>,
+    pub(super) birth: uuid::Uuid,
+    pub(super) output: Mutex<Output>,
     told: Mutex<Vec<String>>,
     /// What it is told of a save does not arrive.
     deaf: std::sync::atomic::AtomicBool,
     awaited: Mutex<Vec<Tell>>,
     gone: Mutex<bool>,
     lock: Mutex<Option<Option<Lock>>>,
+    /// Nobody can go on with it.
+    pub(super) refuses: std::sync::atomic::AtomicBool,
     /// Its program is not there yet.
-    starting: std::sync::atomic::AtomicBool,
-    away: Mutex<Option<crate::pty::Away>>,
-    answered: Mutex<Option<Answered>>,
+    pub(super) starting: std::sync::atomic::AtomicBool,
+    pub(super) away: Mutex<Option<crate::pty::Away>>,
+    /// The note beside its seat, and what the host now says for the next one.
+    pub(super) note: Mutex<Option<Answered>>,
+    pub(super) says: Mutex<Option<Option<Answered>>>,
 }
 type Tell = Box<dyn FnOnce(bool) + Send>;
 impl Holder {
@@ -36,9 +40,11 @@ impl Holder {
             awaited: Mutex::default(),
             gone: Mutex::default(),
             lock: Mutex::default(),
+            refuses: Default::default(),
             starting: Default::default(),
             away: Mutex::default(),
-            answered: Mutex::default(),
+            note: Mutex::default(),
+            says: Mutex::default(),
         }
     }
     pub(super) fn told(&self, what: &str) {
@@ -48,7 +54,8 @@ impl Holder {
         self.id == id
     }
     pub(super) fn follow(&self, from: Point) -> std::io::Result<()> {
-        let there = self.output.lock().unwrap().attach(Some(from));
+        let there = !self.refuses.load(Ordering::Relaxed)
+            && self.output.lock().unwrap().attach(Some(from));
         there
             .then_some(())
             .ok_or_else(|| std::io::Error::other("no such place"))
@@ -57,7 +64,7 @@ impl Holder {
     pub(super) fn stays(&self, id: &str) -> bool {
         self.id == id && !*self.gone.lock().unwrap()
     }
-    fn goes(&self, rig: &mut Rig) {
+    pub(super) fn goes(&self, rig: &mut Rig) {
         *self.gone.lock().unwrap() = true;
         self.answers(rig, true);
     }
@@ -126,13 +133,16 @@ impl Retained for Holder {
         Ok(self.lock.lock().unwrap().clone())
     }
     fn answered(&self, answered: Option<Answered>) {
-        *self.answered.lock().unwrap() = answered;
+        *self.says.lock().unwrap() = Some(answered);
     }
     fn was_answered(&self) -> std::io::Result<Option<Answered>> {
-        Ok(self.answered.lock().unwrap().take())
+        Ok(self.note.lock().unwrap().take())
     }
     fn origin(&self) -> std::io::Result<Point> {
         Ok(self.output.lock().unwrap().origin().clone())
+    }
+    fn reaches(&self) -> std::io::Result<u64> {
+        Ok(self.output.lock().unwrap().reaches())
     }
     fn witness(&self, raw: u64, out: u64) -> std::io::Result<Option<[u8; 32]>> {
         Ok(self.output.lock().unwrap().witness(raw, out))
@@ -146,14 +156,40 @@ impl Retained for Holder {
 }
 
 /// A start whose PTYs are kept.
-fn started(p: &Persisted) -> Rig {
+pub(super) fn started(p: &Persisted) -> Rig {
     let rig = p.started();
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     rig
 }
 /// The host is killed, and another one starts: it finds the holders, or
 /// whatever `left` says of them.
-fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+pub(super) fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    taken_up(p, killed, left, true)
+}
+/// `starts`: its tabs get shells.
+fn taken_up(
+    p: &Persisted,
+    killed: Rig,
+    left: impl Fn(Arc<Holder>) -> LeftNow,
+    starts: bool,
+) -> Rig {
+    let mut rig = begun(p, killed, left, starts);
+    let found = rig.backend.holders.lock().unwrap().len();
+    for n in 0..found {
+        comes(&mut rig, n);
+    }
+    rig
+}
+/// The same, and nothing has come from the holders yet.
+pub(super) fn begins(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> Rig {
+    begun(p, killed, left, true)
+}
+fn begun(
+    p: &Persisted,
+    killed: Rig,
+    left: impl Fn(Arc<Holder>) -> LeftNow,
+    starts: bool,
+) -> Rig {
     p.disk.flush();
     let holders = std::mem::take(&mut *killed.backend.holders.lock().unwrap());
     drop(killed);
@@ -182,15 +218,12 @@ fn after(p: &Persisted, killed: Rig, left: impl Fn(Arc<Holder>) -> LeftNow) -> R
     *rig.backend.left.lock().unwrap() = Some(left.collect());
     *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
     *rig.backend.holders.lock().unwrap() = holders;
+    *rig.backend.starts_none.lock().unwrap() = !starts;
     let reading = store::read_store(&p.store());
     rig.core.execute_startup_restore(Some(reading));
-    let found = rig.backend.holders.lock().unwrap().len();
-    for n in 0..found {
-        comes(&mut rig, n);
-    }
     rig
 }
-fn here(holder: Arc<Holder>) -> LeftNow {
+pub(super) fn here(holder: Arc<Holder>) -> LeftNow {
     LeftNow::Here(holder)
 }
 /// Shells that were started for a tab, and not found.
@@ -201,25 +234,43 @@ fn new_shells(rig: &Rig) -> usize {
         .filter(|s| s.spec.program == "shell.exe")
         .count()
 }
+/// A page opens the tab, and has got what there is.
+pub(super) fn opens(rig: &mut Rig, id: &str) -> Client {
+    let page = rig.attach_to(id);
+    served(rig, id);
+    page
+}
+pub(super) fn served(rig: &mut Rig, id: &str) {
+    let until = Instant::now() + Duration::from_secs(20);
+    loop {
+        rig.pump();
+        let terminal = &rig.core.session_mut(id).unwrap().terminal;
+        if terminal.as_ref().is_none_or(follow::Terminal::is_served) {
+            return;
+        }
+        assert!(Instant::now() < until, "no state came");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 /// What a page that opens the tab is shown.
 fn shown(rig: &mut Rig, id: &str) -> Vec<u8> {
-    let sent = rig.attach_to(id).drain();
+    let sent = opens(rig, id).drain();
     let bytes = sent.iter().filter_map(|m| match m {
         Outbound::Binary(b) => Some(b.clone()),
         _ => None,
     });
     bytes.collect::<Vec<_>>().concat()
 }
-fn holder(rig: &Rig, n: usize) -> Arc<Holder> {
+pub(super) fn holder(rig: &Rig, n: usize) -> Arc<Holder> {
     rig.backend.holders.lock().unwrap()[n].clone()
 }
 /// What the program of spawn `n` writes, by way of its holder.
-fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
+pub(super) fn writes(rig: &mut Rig, n: usize, bytes: &[u8]) {
     holder(rig, n).output.lock().unwrap().push(bytes);
     comes(rig, n);
 }
 /// What the holder has for its host.
-fn comes(rig: &mut Rig, n: usize) {
+pub(super) fn comes(rig: &mut Rig, n: usize) {
     let holder = holder(rig, n);
     loop {
         let next = holder.output.lock().unwrap().next(usize::MAX);
@@ -227,7 +278,7 @@ fn comes(rig: &mut Rig, n: usize) {
         rig.emit(n, PtyEvent::Kept(Box::new(chunk)));
     }
 }
-fn save(rig: &mut Rig, p: &Persisted) {
+pub(super) fn save(rig: &mut Rig, p: &Persisted) {
     rig.core.persist_now();
     p.disk.flush();
 }
@@ -373,7 +424,8 @@ fn what_a_holder_could_not_keep_is_said() {
     let lost = text_json(&said[0]);
     assert_eq!(lost["type"], "history_lost");
     assert!(lost["bytes"].as_u64().unwrap() > 800, "{lost}");
-    assert!(matches!(&said[1], Outbound::Binary(b) if b.ends_with(b"xxxx")));
+    assert_eq!(text_json(&said[1])["why"], "output-gap");
+    assert!(matches!(&said[2], Outbound::Binary(b) if b.ends_with(b"xxxx")));
     assert!(p
         .audit_lines()
         .iter()
@@ -582,7 +634,7 @@ fn a_page_knows_the_shell_of_a_kept_tab_again() {
 
     drop(rig.backend.holders.lock().unwrap().remove(0)); // (its folder went with it)
     let mut rig = after(&p, rig, here);
-    let again = told(&mut rig.attach_to(&id), "session");
+    let again = told(&mut opens(&mut rig, &id), "session");
     assert_eq!((&again["run"], &again["kept"]), (&next["run"], &next["kept"]));
 
     let mut rig = after(&p, rig, |_| LeftNow::Unsure("its holder does not answer".into()));
@@ -760,6 +812,7 @@ fn a_shell_that_ends_during_the_final_save_is_not_released_with_it() {
         new.push(".tmp");
         let new = PathBuf::from(new);
         if fails {
+            p.disk.flush(); // (its file has that name for a moment)
             std::fs::create_dir_all(new.join("taken")).unwrap();
         }
         let release = p.hold_writes();
@@ -1068,6 +1121,68 @@ fn a_restarted_shell_comes_when_the_one_before_is_gone() {
     );
 }
 
+/// BT-005 FR-21: every program's end is asked for before the final save, and
+/// before any shell is told anything; what became of the save comes before the
+/// wait. Its failure is not hidden.
+#[test]
+fn the_end_of_the_server_says_what_became_of_the_final_save() {
+    let end = |kept: bool, store: bool, broken: bool| {
+        let p = Persisted::new();
+        let mut rig = if store { p.started() } else { rig() };
+        *rig.backend.kept_in.lock().unwrap() = kept.then(|| p.dir.clone());
+        let mut page = rig.attach_new();
+        p.disk.flush();
+        if kept {
+            writes(&mut rig, 0, b"last words");
+        }
+        if broken {
+            // The place of the index's new file is taken.
+            let new = p.index().with_extension("json.tmp");
+            std::fs::create_dir_all(new.join("taken")).unwrap();
+        }
+        let before = rig.backend.spawns.lock().unwrap()[0].ops.lock().unwrap().len();
+        let (reply, _done) = oneshot::channel();
+        rig.core.handle(Command::Shutdown { reply });
+        let ending = rig.backend.ending.lock().unwrap().clone();
+        assert_eq!(ending[0], format!("quit after {before}"));
+        // A page that knows the tab as a kept one goes back to it all the same
+        // when the next server has started it again.
+        let said = page.drain();
+        assert_eq!(said.contains(&Outbound::Text(RENEWED_MSG.into())), kept, "{said:?}");
+        assert_eq!(said.last(), Some(&Outbound::Close));
+        if store {
+            // What went wrong is on record.
+            let noted = p.audit_lines().iter().any(|l| l.contains("a note"));
+            assert_eq!(noted, kept);
+        }
+        ending[1..].to_vec()
+    };
+    assert_eq!(end(true, true, false), ["Done", "settle"]);
+    assert_eq!(end(true, true, true), ["Failed", "settle"]);
+    assert_eq!(end(true, false, false), ["NotKept", "settle"]);
+    // A server whose shells are its own has nobody to tell.
+    assert_eq!(end(false, true, false), ["settle"]);
+}
+
+/// The end of an update keeps the terminals: nothing is asked of them.
+#[test]
+fn a_handover_asks_for_the_end_of_nothing() {
+    let p = Persisted::new();
+    let mut rig = p.started();
+    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
+    let mut page = rig.attach_new();
+    let ticket = rig.core.ticket();
+    let _answer = proceed(&mut rig, &ticket);
+    deliver_final_save(&mut rig, &p);
+    assert!(rig.core.guard.state() == GuardState::Saved);
+    rig.backend.leave().unwrap();
+    let (reply, _done) = oneshot::channel();
+    rig.core.handle(Command::Shutdown { reply });
+    // (The next version has the same shell.)
+    assert!(!page.drain().contains(&Outbound::Text(RENEWED_MSG.into())));
+    assert!(!rig.backend.ending.lock().unwrap().iter().any(|t| t.starts_with("quit")));
+}
+
 /// The third audit of #381: the place can be inside a string that is longer
 /// than 1 MiB. Its end is none for this host either.
 #[test]
@@ -1193,7 +1308,7 @@ fn the_time_without_a_bt_is_told_once() {
             .filter(|l| l.contains("was not there"))
             .collect();
         assert_eq!(lines.len(), usize::from(told), "{lines:?}");
-        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let mut client = opens(&mut rig, &ids[0]);
         let shown = client.drain();
         let hello = shown.iter().find_map(|o| match o {
             Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
@@ -1234,7 +1349,7 @@ fn a_tab_that_lost_its_holder_is_told_as_ended() {
         false => here(seat),
     });
     let told = |rig: &mut Rig| {
-        let mut client = rig.attach(AttachTarget::Existing(ids[0].clone()));
+        let mut client = opens(rig, &ids[0]);
         let shown = client.drain();
         let hello = shown.iter().find_map(|o| match o {
             Outbound::Text(t) if t.contains(r#""type":"session""#) => serde_json::from_str::<Json>(t).ok(),
@@ -1653,11 +1768,137 @@ fn what_was_lost_while_no_page_was_there_is_said_later() {
     *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
     writes(&mut rig, 0, &[b'x'; 1000]);
     let said = |rig: &mut Rig| {
-        let sent = rig.attach_to(&id).drain();
+        let sent = opens(rig, &id).drain();
         let lost = |m: &Outbound| matches!(m, Outbound::Text(t) if t.contains("history_lost"));
         sent.iter().filter(|m| lost(m)).count()
     };
     assert_eq!((said(&mut rig), said(&mut rig)), (1, 0));
+}
+
+/// BT-005 FR-19: the pages go, and nothing of the tabs does. What their
+/// programs say meanwhile is taken and saved; with the next start the same
+/// tab goes on, without a marker.
+#[test]
+fn a_stopped_server_keeps_its_terminals_and_what_they_say() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut page = rig.attach_new();
+    let id = page.session();
+    page.drain();
+    writes(&mut rig, 0, b"before ");
+    page.drain();
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    let told = rig.ops(0, 0).len();
+
+    assert_eq!(rig.core.stop_serving(), Some(true));
+    assert_eq!(page.drain(), [Outbound::Close]);
+    writes(&mut rig, 0, b"meanwhile");
+    assert_eq!(page.drain(), []);
+    save(&mut rig, &p);
+    assert_eq!(p.saved()[0].scrollback, b"before meanwhile");
+    assert!(holder(&rig, 0).heard().contains(&"saved 16 16".to_owned()), "{:?}", holder(&rig, 0).heard());
+    // One that was let in just before.
+    let mut late = rig.attach_to(&id);
+    assert!(late.attached.is_none());
+    assert_eq!(late.drain(), [Outbound::Close]);
+
+    // The config was changed meanwhile. Where it is saved stays.
+    let mut cfg = rig.core.cfg.clone();
+    cfg.store = None;
+    cfg.machine = "another name".into();
+    rig.core.serve_again(cfg);
+    assert_eq!(rig.core.cfg.machine, "another name");
+    assert!(rig.core.cfg.store.is_some());
+    assert_eq!(shown(&mut rig, &id), b"before meanwhile");
+    assert_eq!(rig.ops(0, 0).len(), told, "the shell was told something");
+    assert_eq!(rig.backend.spawns.lock().unwrap().len(), 1);
+    assert!(rig.backend.ending.lock().unwrap().is_empty());
+}
+
+/// The stop comes while a new tab is being saved: the page knows its tab.
+#[test]
+fn a_tab_that_is_being_opened_at_the_stop_is_known_to_its_page() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let held = p.hold_writes();
+    let (client, mut sent) = client_channel();
+    let (reply, mut answer) = oneshot::channel();
+    let target = AttachTarget::New { name: None, profile: None, cwd_of: None, group: None };
+    rig.core.handle(Command::Attach { target, client, reply });
+    assert!(answer.try_recv().is_err());
+    assert_eq!(rig.core.stop_serving(), Some(true));
+    let id = rig.core.sessions[0].id.clone();
+    assert_eq!(answer.try_recv().unwrap().unwrap().session, id);
+    let said: Vec<_> = std::iter::from_fn(|| sent.try_recv()).collect();
+    assert!(matches!(&said[0], Outbound::Text(hello) if hello.contains(&id)), "{said:?}");
+    assert_eq!(said.last(), Some(&Outbound::Close));
+    drop(held);
+}
+
+/// A shell that ends while nobody is served closes its tab as ever, and a
+/// tab that is held may still run: Quit ends that one too.
+#[test]
+fn the_terminals_that_go_on_are_counted() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    rig.attach_new();
+    rig.attach_new();
+    rig.core.stop_serving();
+    assert_eq!(rig.core.running(), Some(Running::Tabs(2)));
+    rig.emit(0, PtyEvent::Exited);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    // Between two shells.
+    let left = rig.core.sessions.last_mut().unwrap();
+    (left.alive, left.restarting) = (false, true);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
+    let left = rig.core.sessions.last_mut().unwrap();
+    (left.alive, left.restarting) = (true, false);
+    save(&mut rig, &p);
+    let rig = after(&p, rig, |_| LeftNow::Unsure("nobody answers".into()));
+    assert!(matches!(rig.core.running(), Some(Running::Tabs(1..))), "{:?}", rig.core.running());
+
+    assert_eq!(p.rig().core.running(), None, "they end with the server");
+}
+
+/// An update and the stop: whichever comes first goes on.
+#[test]
+fn the_server_does_not_stop_in_the_middle_of_an_update() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let mut page = rig.attach_new();
+    page.drain();
+    rig.core.stop_serving();
+    let ask = |rig: &mut Rig| {
+        let (reply, mut answer) = oneshot::channel();
+        rig.core.handle(Command::UpdateProceed { token: None, reply });
+        answer.try_recv()
+    };
+    assert!(matches!(ask(&mut rig), Ok(HandoverStep::AlreadyUnderWay)));
+    assert!(rig.core.guard.accepts_work());
+
+    let cfg = rig.core.cfg.clone();
+    rig.core.serve_again(cfg);
+    let mut page = rig.attach_new();
+    page.drain();
+    assert!(ask(&mut rig).is_err(), "it is under way");
+    assert_eq!(rig.core.stop_serving(), None);
+    assert!(!page.drain().contains(&Outbound::Close));
+}
+
+/// A request that was let in before the stop and is answered after it.
+#[test]
+fn nobody_can_ask_a_stopped_server_for_anything() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let id = rig.attach_new().session();
+    rig.core.stop_serving();
+    let told = rig.ops(0, 0).len();
+    assert!(rig.core.create_session(NewSession::default()).is_err());
+    assert!(matches!(rig.core.exec(&id, &id, "shell-1", "exit", None), ExecOutcome::Updating));
+    assert!(!rig.core.close(&id));
+    rig.core.input(&id, b"exit\r".to_vec(), true);
+    assert_eq!(rig.ops(0, 0).len(), told);
+    assert_eq!(rig.core.running(), Some(Running::Tabs(1)));
 }
 
 /// BT-003 FR-91, AC-79: a new tab, by each of the ways there are.
@@ -1987,31 +2228,41 @@ fn a_new_tab_without_a_holder_is_answered_at_once() {
     assert_eq!(rig.core.save_count, 1);
 }
 
-/// The program goes on after the server was killed. What it asked before the
-/// last save is never answered again; what comes again after it is counted,
-/// and the page is not told that a shell is just starting (BT-009 FR-53).
+/// BT-002 FR-48: before a rollback the kept tabs are taken up and saved. The
+/// others stay in the store as they are, for the version that comes next.
 #[test]
-fn what_a_kept_program_asked_before_the_crash_has_no_shell_that_is_starting() {
+fn where_no_shell_is_started_the_other_tabs_stay_as_they_were() {
     let p = Persisted::new();
     let mut rig = started(&p);
-    let id = rig.attach_new().session();
-    writes(&mut rig, 0, b"$ \x1b[6n");
+    let kept = rig.attach_new().session();
+    let other = rig.attach_new().session();
+    writes(&mut rig, 0, b"one\r\n");
+    writes(&mut rig, 1, b"two\r\n");
     save(&mut rig, &p);
-    writes(&mut rig, 0, b"\x1b[6nover\r\n$ ");
-    let mut rig = after(&p, rig, here);
-    let mut page = rig.attach_to(&id);
-    let hello = text_json(&page.drain()[0]);
-    assert_eq!((&hello["escapes"], &hello["starting"], &hello["answer_after"]), (&1.into(), &false.into(), &0.into()));
-    let answer = |asked, data: &[u8]| WsInput { data: data.to_vec(), auto: true, asked: Some(asked), ..Default::default() };
-    let client = page.attached.as_ref().unwrap().client;
-    rig.core.ws_input(&id, client, answer(0, b"saved"));
-    writes(&mut rig, 0, b"\x1b[6n");
-    rig.core.ws_input(&id, client, answer(2, b"live"));
-    assert_eq!(rig.ops(0, 1), [PtyOp::Write(b"live".to_vec())]);
+    let before = p.saved();
+    holder(&rig, 0).output.lock().unwrap().push(b"late");
+    let left = |h: Arc<Holder>| if h.is(&kept) { here(h) } else { LeftNow::Gone };
+    for _ in 0..2 {
+        rig = taken_up(&p, rig, left, false);
+        assert_eq!(new_shells(&rig), 0);
+        let (reply, mut told) = oneshot::channel();
+        rig.core.handle(Command::Save { reply });
+        assert_eq!(told.try_recv(), Ok(Save::Done));
+    }
+    let saved = p.saved();
+    let of = |all: &[StoredSession], id: &str| all.iter().find(|s| s.id == id).unwrap().clone();
+    assert_eq!(of(&saved, &kept).scrollback, b"one\r\nlate");
+    // (Not even a mark of a restore.)
+    assert_eq!(of(&saved, &other), of(&before, &other));
+    assert!(of(&saved, &other).alive);
+    assert!(!p.audit_lines().iter().any(|l| l.contains("could not start a shell")));
+    // The next start gives it a shell.
+    rig = after(&p, rig, left);
+    assert_eq!(new_shells(&rig), 1);
 }
 
 /// Goes on with an update as far as the final save. Tabs 0 and 1.
-fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
+pub(super) fn updating(p: &Persisted, rig: &mut Rig) -> oneshot::Receiver<HandoverStep> {
     let ticket = rig.core.ticket();
     assert!(ticket.needs_confirmation() && ticket.sessions.iter().all(|s| s.kept));
     let said = ticket.confirmation().concat();
@@ -2059,219 +2310,6 @@ fn an_update_leaves_the_kept_shells_to_the_next_version() {
     assert_eq!(rig.core.list_past().sessions[0].id, ids[1]);
 }
 
-/// What a page answers: which question, and what.
-fn answers(rig: &mut Rig, id: &str, page: &Client, asked: i64, data: &[u8]) {
-    let client = page.attached.as_ref().unwrap().client;
-    let input = WsInput {
-        data: data.to_vec(),
-        auto: true,
-        asked: Some(asked),
-        ..Default::default()
-    };
-    rig.core.ws_input(id, client, input);
-}
-/// The host has let everything go for the next one.
-fn let_go(rig: &Rig) {
-    rig.backend.leave().unwrap();
-    for holder in rig.backend.holders.lock().unwrap().iter() {
-        *holder.away.lock().unwrap() = Some(crate::pty::Away {
-            since: std::time::SystemTime::now(),
-            let_go: true,
-            over: false,
-        });
-    }
-}
-
-/// BT-009 FR-53 (Issue #417): who still waits for an answer when an update
-/// comes gets it from the next version. Who had it does not get another one.
-#[test]
-fn a_question_that_is_open_as_an_update_comes_is_answered_after_it() {
-    for (killed, saving) in [(false, true), (false, false), (true, true)] {
-        let p = Persisted::new();
-        let mut rig = started(&p);
-        if !saving {
-            rig.core.cfg.store = None;
-        }
-        let mut page = rig.attach_new();
-        let id = page.session();
-        rig.attach_new();
-        page.drain();
-        writes(&mut rig, 0, b"\x1b[32m$ \x1b[6n");
-        answers(&mut rig, &id, &page, 2, b"first");
-        writes(&mut rig, 0, b"x\x1b[c\x1b[6n");
-        answers(&mut rig, &id, &page, 4, b"second");
-        assert_eq!(rig.ops(0, 2).len(), 2);
-        let _answer = updating(&p, &mut rig);
-        // It is too late for this one, and nobody has read the other.
-        answers(&mut rig, &id, &page, 3, b"refused");
-        holder(&rig, 0).output.lock().unwrap().push(b"\x1b[5n");
-        let_go(&rig);
-        if killed {
-            // (Of a host that was lost it is not known what it did after that.)
-            let holder = holder(&rig, 0);
-            holder.away.lock().unwrap().as_mut().unwrap().let_go = false;
-        }
-        let mut rig = after(&p, rig, here);
-        let mut page = rig.attach_to(&id);
-        let hello = text_json(&page.drain()[0]);
-        // Without a store all of it came once more, and was counted again.
-        let end = if saving { 0 } else { 4 };
-        assert_eq!(hello["escapes"], end + 1, "{killed} {saving}");
-        for asked in -2..=1 {
-            let what = format!("{asked}");
-            answers(&mut rig, &id, &page, end + asked, what.as_bytes());
-            answers(&mut rig, &id, &page, end + asked, b"twice");
-        }
-        let open: &[&[u8]] = if killed { &[b"1"] } else { &[b"-1", b"1"] };
-        let open: Vec<_> = open.iter().map(|o| PtyOp::Write(o.to_vec())).collect();
-        assert_eq!(rig.ops(0, open.len()), open, "{killed} {saving}");
-        if !killed {
-            assert!(hello["answer_after"].as_i64().unwrap() < end - 1);
-        }
-    }
-}
-
-/// The same with saving off and more output than a holder keeps: what is lost of
-/// it does not hold the answers up, and nothing in front of it is answered.
-#[test]
-fn a_question_is_answered_after_an_update_that_lost_output() {
-    // (Where the last place of the host before is: in front of what is new,
-    // or in the middle of what is lost.)
-    for new in [0, 300] {
-        let p = Persisted::new();
-        let mut rig = started(&p);
-        rig.core.cfg.store = None;
-        let mut page = rig.attach_new();
-        let id = page.session();
-        rig.attach_new();
-        page.drain();
-        let seat = holder(&rig, 0);
-        let mut small = LIMITS;
-        (small.memory, small.disk, small.part) = (64, 128, 16);
-        *seat.output.lock().unwrap() = Output::new(seat.birth.into_bytes(), 0, small, Keep::Memory);
-        for _ in 0..50 {
-            writes(&mut rig, 0, b"\x1b[32mmuch\x1b[m");
-        }
-        writes(&mut rig, 0, b"\x1b[6n$ \x1b[c");
-        answers(&mut rig, &id, &page, 101, b"first");
-        let _answer = updating(&p, &mut rig);
-        let until = seat.answered.lock().unwrap().clone().unwrap();
-        assert_eq!((until.before, &until.since[..]), (-102, &[-1][..]));
-        if new > 0 {
-            seat.output.lock().unwrap().push(&vec![b'x'; new]);
-        }
-        seat.output.lock().unwrap().push(b"\x1b[5n");
-        let_go(&rig);
-        let mut rig = after(&p, rig, here);
-        assert!(rig.core.session_mut(&id).unwrap().again.is_none(), "{new}");
-        let mut page = rig.attach_to(&id);
-        let hello = text_json(&page.drain()[0]);
-        let end = hello["escapes"].as_i64().unwrap();
-        for asked in (end - 12)..=end {
-            answers(&mut rig, &id, &page, asked, format!("{}", asked - end).as_bytes());
-        }
-        // The one that was open, and the one that nobody had read.
-        let open: &[&str] = if new > 0 { &["0"] } else { &["-1", "0"] };
-        // (A colour that is not lost was never answered either.)
-        let first = -(end - rig.core.session_mut(&id).unwrap().asked_before - 1);
-        let first = first.max(-12);
-        let colours = if new > 0 { 0 } else { (first..-2).count() };
-        let sent = rig.ops(0, colours + open.len());
-        let sent: Vec<_> = sent
-            .iter()
-            .map(|op| match op {
-                PtyOp::Write(data) => std::str::from_utf8(data).unwrap(),
-                _ => "",
-            })
-            .collect();
-        let sent = &sent[colours..];
-        assert_eq!(sent, open, "{new}");
-    }
-}
-
-/// What was said of output that comes again is not passed on while another
-/// update is under way: that one's next host still has the question open.
-#[test]
-fn an_answer_that_waits_goes_to_nobody_once_input_is_refused() {
-    let p = Persisted::new();
-    let mut rig = started(&p);
-    let mut page = rig.attach_new();
-    let id = page.session();
-    rig.attach_new();
-    page.drain();
-    writes(&mut rig, 0, b"\x1b[6n");
-    save(&mut rig, &p);
-    let session = rig.core.session_mut(&id).unwrap();
-    let until = Answered { raw: 8, out: 8, at: Some(8), before: -2, since: vec![] };
-    session.was_answered(until.clone(), 4);
-    // More than are kept: the oldest go, and none counts twice.
-    for asked in 0..=ANSWERED_KEPT as i64 {
-        answers(&mut rig, &id, &page, asked - ANSWERED_KEPT as i64 + 2, b"held");
-        answers(&mut rig, &id, &page, asked - ANSWERED_KEPT as i64 + 2, b"twice");
-    }
-    let said = &rig.core.session_mut(&id).unwrap().again.as_ref().unwrap().said;
-    assert_eq!((said.len(), said.last().unwrap().0), (ANSWERED_KEPT, 2));
-    let _answer = updating(&p, &mut rig);
-    assert_eq!(*holder(&rig, 0).answered.lock().unwrap(), Some(until));
-    writes(&mut rig, 0, b"\x1b[5n");
-    let session = rig.core.session_mut(&id).unwrap();
-    assert!(session.again.is_none() && session.answered.is_empty());
-    assert!(rig.ops(0, 0).is_empty());
-}
-
-/// While output comes once more, a page takes what it reads for new. What it
-/// answers then waits until the server knows which of it is.
-#[test]
-fn what_is_answered_while_output_comes_again_is_sorted_out() {
-    let p = Persisted::new();
-    let mut rig = started(&p);
-    rig.core.cfg.store = None;
-    let mut page = rig.attach_new();
-    let id = page.session();
-    rig.attach_new();
-    page.drain();
-    writes(&mut rig, 0, b"\x1b[6n$ \x1b[c\x1b[5n");
-    answers(&mut rig, &id, &page, 1, b"first");
-    answers(&mut rig, &id, &page, 3, b"third");
-    let _answer = updating(&p, &mut rig);
-    holder(&rig, 0).output.lock().unwrap().push(b"new\x1b[6n");
-    let_go(&rig);
-    let all = holder(&rig, 0).output.lock().unwrap().origin().clone();
-    *rig.backend.kept_in.lock().unwrap() = Some(p.dir.clone());
-    let seat = holder(&rig, 0);
-    let until = seat.answered.lock().unwrap().clone().unwrap();
-    let mut rig = after(&p, rig, here);
-    // As if a part of it had come so far.
-    let session = rig.core.session_mut(&id).unwrap();
-    assert_eq!(
-        (until.raw, until.out, until.at, until.before, &until.since[..]),
-        (13, 13, Some(13), -3, &[-2, 0][..])
-    );
-    (session.escapes, session.asked_before) = (0, 0);
-    session.answered.clear();
-    session.kept.as_mut().unwrap().at = Some(0);
-    session.was_answered(until, 0);
-    let mut page = rig.attach_to(&id);
-    assert!(text_json(&page.drain()[0])["answer_after"].as_i64().unwrap() < -1000);
-    let generation = seat.identity().birth;
-    let comes = |rig: &mut Rig, data: &[u8], out| {
-        let mut end = all.clone();
-        (end.raw, end.out) = (out, out);
-        rig.core.pty_output(&id, generation, data.to_vec(), Some((end, None)));
-    };
-    comes(&mut rig, b"\x1b[6n$ \x1b[c", 9);
-    answers(&mut rig, &id, &page, 1, b"first again");
-    answers(&mut rig, &id, &page, 2, b"second");
-    assert!(rig.ops(0, 0).is_empty(), "nobody knows yet");
-    // (Typed input does not wait.)
-    rig.core.input(&id, b"typed".to_vec(), true);
-    comes(&mut rig, b"\x1b[5nnew\x1b[6n", 20);
-    answers(&mut rig, &id, &page, 3, b"third again");
-    answers(&mut rig, &id, &page, 4, b"live");
-    let said = [&b"typed"[..], b"second", b"live"].map(|b| PtyOp::Write(b.to_vec()));
-    assert_eq!(rig.ops(0, 3), said);
-}
-
 /// The next version does not come: this one goes on as if nothing had been.
 #[test]
 fn an_update_that_did_not_happen_leaves_the_kept_shells_as_they_were() {
@@ -2313,6 +2351,58 @@ fn a_stop_before_the_handover_ends_the_kept_shells() {
     for n in 0..2 {
         assert_eq!(rig.ops(n, 1), [PtyOp::Kill]);
         assert!(holder(&rig, n).heard().iter().any(|t| t == "end"));
+    }
+}
+
+/// One that ended on its own meanwhile is no tab at the next start.
+#[test]
+fn a_stop_before_the_handover_knows_what_ended_meanwhile() {
+    let p = Persisted::new();
+    let mut rig = started(&p);
+    let ids = [rig.attach_new().session(), rig.attach_new().session()];
+    let _answer = updating(&p, &mut rig);
+    rig.emit(0, PtyEvent::Exited);
+    rig.core.shutdown();
+    p.disk.flush();
+    let open: Vec<_> = p.saved().iter().map(|s| s.id.clone()).collect();
+    assert_eq!(open, ids[1..]);
+}
+
+/// The same where the only one is not known to run, whether it was typed into
+/// or not, and where nothing more is heard of it.
+#[test]
+fn a_stop_before_the_handover_ends_what_waits_for_its_shell() {
+    for (typed, heard) in [(true, false), (false, false), (true, true)] {
+        let p = Persisted::new();
+        let mut rig = started(&p);
+        let id = rig.attach_new().session();
+        holder(&rig, 0).starting.store(true, Ordering::Relaxed);
+        if typed {
+            rig.core.input(&id, b"one".to_vec(), true);
+        }
+        let (reply, mut answer) = oneshot::channel();
+        rig.core
+            .handle(Command::UpdateProceed { token: None, reply });
+        p.disk.flush();
+        rig.pump();
+        assert_eq!(answer.try_recv().is_ok(), typed);
+        assert!(rig.core.guard.state() == GuardState::Saved);
+        if heard {
+            rig.emit(0, PtyEvent::NotStarted("it cannot be told".into()));
+        }
+        let mut page = rig.attach_to(&id);
+        page.drain();
+        rig.core.shutdown();
+        let ending = rig.backend.ending.lock().unwrap().clone();
+        assert!(ending[0].starts_with("quit after"), "{ending:?}");
+        let said = format!("{:?}", page.drain());
+        assert!(!said.contains("updating") && said.contains("resumed"), "{said}");
+        p.disk.flush();
+        assert_eq!(p.saved().len(), 1);
+        assert_eq!(p.saved()[0].id, id);
+        if !heard {
+            assert!(rig.ops(0, 1 + usize::from(typed)).contains(&PtyOp::Kill));
+        }
     }
 }
 

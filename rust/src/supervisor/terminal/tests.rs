@@ -1,10 +1,10 @@
 //! The cases `tests/terminal-state.test.js` made from the page's terminal
 //! (how to make them anew: there).
-use super::hold::{Held, Hold, Refusal, Witness, UNSENT_MAX};
+use super::hold::{Held, Hold, Witness};
 use super::*;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{env, fs, path::Path};
+use std::{env, fs};
 
 const E: &str = "\x1b";
 
@@ -286,30 +286,6 @@ fn the_modes_that_are_followed_are_those_the_page_acts_on() {
     assert_eq!((dec, ansi), (modes.dec, modes.ansi));
 }
 
-/// The page's test feeds these to its terminal.
-#[test]
-fn the_redraws() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let all = cases();
-    let redraws: Vec<serde_json::Value> = all
-        .cases
-        .iter()
-        .chain(&all.random)
-        .map(|c| match c.run(usize::MAX).state().unwrap().1.redraw() {
-            Ok(bytes) => STANDARD.encode(bytes).into(),
-            Err(why) => serde_json::json!({ "not": format!("{why:?}") }),
-        })
-        .collect();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/supervisor/terminal/redraws.json");
-    if env::var_os("BT_WRITE_CASES").is_some() {
-        let lines: Vec<String> = redraws.iter().map(|r| r.to_string()).collect();
-        fs::write(&path, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
-    }
-    let written: Vec<serde_json::Value> =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(redraws == written, "make redraws.json anew");
-}
-
 #[test]
 fn what_a_gap_leaves_unknown_only_a_reset_makes_known() {
     let mut f = Follower::new(20, 6);
@@ -510,35 +486,31 @@ fn a_reset_by_the_person_needs_no_credit() {
     assert!(!Follower::new(1000, 1000).restart());
 }
 
-/// The two differences a page may have, and no other.
+/// The one difference a page may have, and no other.
 #[test]
-fn a_witness_leaves_out_two_things() {
-    let state = |s: &str, small: bool| {
+fn a_witness_leaves_out_what_is_the_historys() {
+    let state = |s: &str| {
         let mut f = Follower::new(20, 5);
         f.feed(s.as_bytes());
-        if small {
-            f.resize(8, 3);
-        }
         f.state().unwrap().1
     };
     let pair = |a: &State, b: &State| (a == b, Witness::of(0, a) == Witness::of(0, b));
-    for save in ["\x1b7", "\x1b[?1048h"] {
-        let at = |place: &str| state(&format!("\x1b[{place}H{save}\x1b[1;1Hx"), true);
-        assert_eq!(pair(&at("5;18"), &at("4;19")), (false, true), "outside");
-        assert_eq!(pair(&at("2;3"), &at("2;4")), (false, false), "inside");
-    }
     let long = "x".repeat(20 * 7);
-    let again = state(&format!("{long}\x1b[1;1Hxx\x1b[H"), false);
-    let once = state(&format!("{long}\x1b[H"), false);
-    let not = state("\x1b[2;3Hx", false);
-    assert_eq!(pair(&again, &not), (false, false));
+    let again = state(&format!("{long}\x1b[1;1Hxx\x1b[H"));
+    let once = state(&format!("{long}\x1b[H"));
     let of = |s: &State| serde_json::to_value(s).unwrap();
     assert_eq!(of(&again)["main"][0]["same"], 2);
-    // (The character printed last is another one, too.)
-    let mut same = of(&once);
-    same["main"][0]["same"] = 2.into();
-    let same = State::decode(same.to_string().as_bytes()).unwrap();
+    let with = |field: &dyn Fn(&mut serde_json::Value)| {
+        let mut other = of(&once);
+        field(&mut other);
+        State::decode(other.to_string().as_bytes()).unwrap()
+    };
+    let same = with(&|s| s["main"][0]["same"] = 2.into());
     assert_eq!(pair(&once, &same), (false, true));
+    let not = with(&|s| s["joined"] = false.into());
+    assert_eq!(pair(&once, &not), (false, true));
+    let below = with(&|s| s["main"][1]["same"] = 2.into());
+    assert_eq!(pair(&once, &below), (false, false));
 }
 
 /// Marks for a character far from the cursor: found once.
@@ -639,6 +611,47 @@ fn a_record_that_is_not_one_is_refused() {
 }
 
 #[test]
+fn a_state_file_that_was_damaged_anywhere_is_refused() {
+    let dir = std::env::temp_dir().join(format!("bt-state-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let key = file::Key { birth: [7; 16], raw: 40, out: 38 };
+    let mut f = Follower::new(10, 3);
+    f.feed(b"ab\x1b[31mc");
+    let steps = vec![file::Step { at: 3, what: file::What::Size(10, 3) }];
+    let about = file::About { first: (9, 3), size: (10, 3), steps, title: "name".into() };
+    let mut terminal = file::Terminal { state: Ok(f.state().unwrap()), about };
+    let path = dir.join(format!("{}.40-38.state", uuid::Uuid::from_bytes(key.birth)));
+    for reason in [None, Some(Reason::ImageSize)] {
+        if let Some(reason) = reason {
+            terminal.state = Err(reason);
+        }
+        file::write(&dir, key, &terminal).unwrap();
+        assert_eq!(file::read(&dir, key).as_ref(), Ok(&terminal));
+        let good = std::fs::read(&path).unwrap();
+        for i in 0..good.len() {
+            let mut bad = good.clone();
+            bad[i] ^= 1;
+            std::fs::write(&path, &bad).unwrap();
+            let read = file::read(&dir, key);
+            assert!(read.is_err(), "{i}: {}", String::from_utf8_lossy(&bad));
+        }
+        for cut in [0, 1, good.len() / 2, good.len() - 1] {
+            std::fs::write(&path, &good[..cut]).unwrap();
+            assert_eq!(file::read(&dir, key), Err(Reason::Damaged));
+        }
+    }
+    // Sealed, but not to be used: a page would run out of memory.
+    terminal.about.first = (65535, 65535);
+    file::write(&dir, key, &terminal).unwrap();
+    assert_eq!(file::read(&dir, key), Err(Reason::Damaged));
+    // (What a list shows has no control characters.)
+    (terminal.about.first, terminal.about.title) = ((9, 3), "na\u{1b}me\u{7}".into());
+    file::write(&dir, key, &terminal).unwrap();
+    assert_eq!(file::read(&dir, key).unwrap().about.title, "name");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn a_comparison_names_the_first_difference() {
     let state = |s: &str| {
         let mut f = Follower::new(20, 6);
@@ -709,12 +722,11 @@ fn input_is_held_until_the_state_is_proven() {
     f.feed(b"abc");
     let (at, state) = f.state().unwrap();
     let ours = Witness::of(at, &state);
-    let held = |why| Err(Refusal::Held(why));
     let other = Witness { at: at + 1, ..ours };
 
     // The restore: proven at once, or held.
     let mut h = Hold::new(Reason::OutputGap);
-    assert_eq!(h.input(b"x"), held(Held::Unknown(Reason::OutputGap)));
+    assert_eq!(h.why(), Some(Held::Unknown(Reason::OutputGap)));
     let before = h.case();
     assert!(!h.known(before, ours, other, || true));
     assert_eq!(h.why(), Some(Held::Mismatch));
@@ -725,23 +737,8 @@ fn input_is_held_until_the_state_is_proven() {
     let now = h.case();
     assert!(h.known(now, ours, ours, || true));
     assert!(!h.known(now, ours, ours, || true));
-    assert_eq!(h.input(b"x"), Ok(()));
-    assert_eq!(h.input(b"y"), Ok(()));
-    assert_eq!(h.input(b""), Ok(()));
-    assert_eq!(h.take(|| true), b"xy");
-
-    // What was not sent when the hold came is not sent after it.
-    h.input(b"typed before").unwrap();
-    h.hold(Held::Unknown(Reason::OutputGap));
-    assert!(h.take(|| true).is_empty());
-
-    // Input that the seat does not read is not kept without end.
-    let mut full = Hold::new(Reason::OutputGap);
-    assert!(full.known(full.case(), ours, ours, || true));
-    assert_eq!(full.input(&vec![0; UNSENT_MAX]), Ok(()));
-    assert_eq!(full.input(b"x"), Err(Refusal::Full));
-    full.take(|| true);
-    assert_eq!(full.input(b"x"), Ok(()));
+    assert_eq!(h.why(), None);
+    assert_eq!(Hold::none().why(), None);
 
     // Another reason to hold ends a reset, and so does another seat's.
     let mut other_seat = Hold::new(Reason::OutputGap);
@@ -772,7 +769,7 @@ fn input_is_held_until_the_state_is_proven() {
     assert_eq!(h.why(), Some(Held::RestartNeeded));
     let t = h.reset(|| true).unwrap();
     h.failed(t);
-    assert_eq!(h.input(b"x"), held(Held::RestartNeeded));
+    assert_eq!(h.why(), Some(Held::RestartNeeded));
 
     // The seat is another's, or another one, at any of the three moments.
     assert_eq!(h.reset(|| false), None);
@@ -786,28 +783,22 @@ fn input_is_held_until_the_state_is_proven() {
     );
     let t = h.reset(|| true).unwrap();
     assert!(h.confirm(t, ours, ours, || true));
-    h.input(b"x").unwrap();
-    assert!(h.take(|| false).is_empty());
-    assert_eq!(h.input(b"x"), held(Held::Refused));
     assert_eq!(Held::Unknown(Reason::ImageSize).id(), "image-size");
 }
 
 /// More of the page's random output than is kept here; see the page's test.
 #[test]
 fn more_random_output() {
-    use base64::{engine::general_purpose::STANDARD, Engine};
     let Some(dir) = env::var_os("BT_FUZZ_CASES") else {
         return;
     };
     let (mut good, mut unknown, mut bad, mut resumed) = (0, 0, 0, 0);
-    let mut not = std::collections::BTreeMap::<String, u32>::new();
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        let Some(name) = name.strip_prefix("cases-") else {
+        if !name.starts_with("cases-") {
             continue;
-        };
-        let mut redraws = String::new();
+        }
         for l in fs::read_to_string(&path).unwrap().lines() {
             let c: Case = serde_json::from_str(l).unwrap();
             let piece = if c.seed.is_multiple_of(2) {
@@ -821,10 +812,6 @@ fn more_random_output() {
                     good += 1;
                     assert_eq!(State::decode(&state.encode().unwrap()), Ok(state.clone()));
                     resumed += u32::from(c.resumes_like(&state));
-                    match state.redraw() {
-                        Ok(b) => redraws += &format!("[{},\"{}\"]\n", c.seed, STANDARD.encode(b)),
-                        Err(e) => *not.entry(format!("{e:?}")).or_default() += 1,
-                    }
                 }
                 Err(e) => {
                     bad += 1;
@@ -834,9 +821,8 @@ fn more_random_output() {
                 }
             }
         }
-        fs::write(path.with_file_name(format!("redraws-{name}")), redraws).unwrap();
     }
-    println!("{good} the same, {unknown} unknown, {bad} different; {resumed} resumed half-way; not redrawn: {not:?}");
+    println!("{good} the same, {unknown} unknown, {bad} different; {resumed} resumed half-way");
     assert_eq!(bad, 0);
 }
 
@@ -932,4 +918,16 @@ fn speed_and_size() {
         let (worst, took) = size(&f);
         println!("{cols}x{rows}: {empty} bytes empty, {text} plain text, {worst} a colour for every cell ({took:?})");
     }
+}
+
+/// Many resets at the end of what is read again cost no more than they do on
+/// the smallest screen: the next one makes the terminal known.
+#[test]
+fn what_follows_much_that_is_read_again_can_still_become_known() {
+    let recent = b"\x1bc".repeat(32 * 1024);
+    let end = recent.len() as u64;
+    let mut f = Follower::unknown_after(500, 170, &recent, end, Reason::OutputGap);
+    assert_eq!(f.state().unwrap_err().reason, Reason::OutputGap);
+    f.feed(b"\x1bc");
+    assert!(f.state().is_ok(), "{:?}", f.state().unwrap_err().reason);
 }

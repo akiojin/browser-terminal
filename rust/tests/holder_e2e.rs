@@ -310,6 +310,7 @@ fn a_silent_peer_blocks_the_trial_until_its_deadline() {
         shell: me,
         birth: birth.to_string(),
         bytes: 0,
+        ready: None,
         exited: false,
     };
     let intent = json!({
@@ -960,17 +961,103 @@ mod operator {
         let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
         signal(first.holder.pid, libc::SIGCONT);
         assert!(shown.contains("NOT confirmed to have ended: a1000001") && shown.contains("Run `supervisor quit` again"), "{shown}");
-        let (all, code) = supervisor(&area, &["stop", SEAT]);
-        assert!(code == 1 && all.contains("is not settled"), "{all}");
-        // Its program ends by itself: that does not settle it.
-        signal(first.shell.pid, libc::SIGKILL);
+        // It finds the request, and ends what it has.
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while !supervisor(&area, &["list"]).0.contains("ended; its last output") {
+        while !supervisor(&area, &["list"]).0.contains("ended; the server still has to remove its record") {
             assert!(std::time::Instant::now() < deadline);
         }
-        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
-        assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed to"), "{shown}");
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
         assert!(!first.holder.is_running() && !area.0.join("pty-supervisor").exists());
+    }
+
+    #[cfg(unix)]
+    fn gone(holder: &browser_terminal::update::process::ProcessId) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while holder.is_running() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The holder ended all, and could not say so in the request: its own
+    /// folder says it. And what a server's quit could not save is told here,
+    /// since the next server hears nothing of a quit that is settled.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_whose_holder_could_not_answer_there_is_settled_by_the_next() {
+        let (area, first) = kept(None);
+        // SAFETY: a process that this test started, and that still runs.
+        let signal = |signal| assert_eq!(unsafe { libc::kill(first.holder.pid as i32, signal) }, 0);
+        signal(libc::SIGSTOP);
+        typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(libc::SIGCONT);
+        gone(&first.holder);
+        let quit = fs::read_dir(area.0.join("pty-supervisor/quit")).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(quit.join(&first.birth)).unwrap();
+        fs::remove_file(quit.join("saved")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now") && all.contains("cut off before the tabs were saved"), "{all}");
+        assert!(audit(&area).contains("cut off before the tabs were saved"));
+        assert!(!area.0.join("pty-supervisor").exists());
+    }
+
+    /// One whose place cannot be cleared away keeps nothing of the others,
+    /// and the quit is not called settled for it.
+    #[cfg(unix)]
+    #[test]
+    fn what_stays_of_one_seat_keeps_no_other() {
+        let area = saved(&[(SEAT, None), ("b2000002", None)]);
+        let [one, other] = [SEAT, "b2000002"].map(|seat| area.call(seat, "start", "").holder);
+        // SAFETY: processes that this test started, and that still run.
+        let signal = |of: &browser_terminal::update::process::ProcessId, what| assert_eq!(unsafe { libc::kill(of.pid as i32, what) }, 0);
+        let place = area.0.join("pty-supervisor").join(SEAT);
+        let _ = fs::remove_file(place.join("lock"));
+        fs::create_dir(place.join("lock")).unwrap();
+        signal(&one, libc::SIGSTOP);
+        signal(&other, libc::SIGSTOP);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("NOT confirmed to have ended: a1000001, b2000002;"), "{shown}");
+        signal(&one, libc::SIGCONT);
+        gone(&one);
+        // The other one is all that is left to end.
+        let shown = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // (Not before it is asked again: it would end by itself.)
+                let deadline = std::time::Instant::now() + Duration::from_secs(40);
+                while fs::read_dir(area.0.join("pty-supervisor/quit")).unwrap().count() < 2 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                signal(&other, libc::SIGCONT);
+            });
+            typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT")
+        });
+        assert!(shown.contains("ended: 1") && !shown.contains("NOT confirmed") && shown.contains("A quit is not settled"), "{shown}");
+        assert!(place.exists() && !area.0.join("pty-supervisor/b2000002").exists());
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 1 && all.contains("A quit is not settled"), "{all}");
+        fs::remove_dir(place.join("lock")).unwrap();
+        let (all, code) = supervisor(&area, &["quit"]);
+        assert!(code == 0 && all.contains("confirmed now"), "{all}");
+        assert!(!area.0.join("pty-supervisor").exists());
+    }
+
+    /// The holder was lost before it could end it: that its last output may
+    /// be missing is told once, by whoever settles that quit.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_lost_holder_had_is_told_when_its_quit_is_settled() {
+        let (area, first) = kept(None);
+        // SAFETY: a process that this test started, and that still runs.
+        let signal = |what| assert_eq!(unsafe { libc::kill(first.holder.pid as i32, what) }, 0);
+        signal(libc::SIGSTOP);
+        typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        signal(libc::SIGKILL);
+        gone(&first.holder);
+        let shown = typed(&area, &["quit"], "Type QUIT to confirm:", "QUIT");
+        assert!(shown.contains("ended: 1") && shown.contains("was lost; its last output may be missing"), "{shown}");
+        assert_eq!(audit(&area).matches("its last output may be missing").count(), 1);
+        assert!(!area.0.join("pty-supervisor").exists());
     }
 
     /// A file of a seat could not be removed when all had ended: the next

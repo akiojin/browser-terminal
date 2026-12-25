@@ -27,6 +27,7 @@ const HELPERS = cut("/* === UI-HELPERS-BEGIN === */", "/* === UI-HELPERS-END ===
 const PAGE = cut("let reconnectTimer = null;", "// Typing into several tabs at once (BT-009 FR-39)") +
   cut("function sendInput(data, typed, auto, asked) {", "function sendResize(cols, rows) {") +
   cut("function leaveClosedTab(sock) {", "function landAfterClose() {") +
+  cut("function expectReplay(hello) {", "// `pieces`: see replayPieces") +
   cut('ime.addEventListener("input", () => {', "// --- the clipboard ----") +
   cut("function inputOwner() {", "function operationHeaders(id) {") +
   cut("function switchToSession(id, chosen = true) {", "function openNewSession(profile, cwdOf, group) {") +
@@ -92,6 +93,7 @@ async function open(options = {}) {
         this.onmessage && this.onmessage({ data: '{"type":"stream","from":0}' });
         if (!tab) { this.say({ type: "error", code: "no_such_session", message: "no such session" }); this.end(); return; }
         this.tab = tab.id;
+        if (server.reads) return; // (the state of its terminal is still being made out: no hello yet)
         const hello = server.hello ? server.hello(tab) : tab;
         this.say({ type: "session", id: tab.id, name: tab.name, alive: hello.alive, run: hello.run, assignment: hello.assignment, kept: hello.kept, held: hello.held, absence: hello.absence, keeps: hello.keeps, replay_bytes: 0 });
       } });
@@ -123,7 +125,7 @@ async function open(options = {}) {
     ime: { value: "", focus: noop, on: {}, addEventListener(type, f) { this.on[type] = f; } }, composing: false, preeditText: "",
     sideId: null, groupsOff: true, groupList: [], groupRecent: [], groupsKnown: false, activePending: null, serverHasTray: false, currentAlive: false,
     castIds: new Set(), castSupported: false, sayTyped: false, boxSel: null, olderAsked: false, errorAlertArmed: false,
-    closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
+    closeFailureText: null, lastErrorText: "", awaitingReplay: false, replayPieces: null, replayRestored: false, olderAfterAttach: null, helloHistory: { from: 0, oldest: 0 },
     closedTabPending: null, sessionListShown: 0, sessionListSeq: 0, sessionListHeard: 0, LAST_SESSION_KEY: "last",
     status: "", setStatus(text) { page.status = text; },
     loadFail(error, note) { if (!page.load || page.load.state !== "failed") page.load = { state: "failed", error: "", note: "" }; if (!page.load.error) page.load.error = error; if (note !== undefined) page.load.note = note; },
@@ -149,7 +151,7 @@ async function open(options = {}) {
     readOnlySession: () => false, inputReadOnly: () => false, ownsLock: () => false, tabAfterClose: () => null, liveGroups: () => [], showedNone: 0,
   };
   for (const name of ["loadBegin", "loadStep", "paintLoading", "requestRender", "loadProfiles", "noteActive", "rememberView", "setCwd", "updateTitle", "applyErrorBar",
-    "resetOutputQueue", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
+    "resetOutputQueue", "noteTerminalHold", "takeTerminalStep", "takeTerminalState", "keepScreen", "cancelOlder", "noteHistoryHello", "noteExperiments", "sendResize", "forgetScreens", "updateControlStates", "sideChosen", "groupOf", "closeSide", "landAfterClose", "paintHistoryBar", "renderTabs", "enqueueAction", "takeOutput",
     "noteUpdateNotice", "pasteAnswered", "boxClear", "paintCast", "noteHistoryRetention", "noteHistoryLost"]) page[name] = noop;
   const helpers = new Function(HELPERS + "\nreturn { pickRecoverySession, reconnectDelayMs, seatSame, seatVerdict, seatHeld, seatNotice, SEAT_KEPT, sessionHeld, heldNote };")();
   Object.assign(page, helpers);
@@ -164,7 +166,7 @@ async function open(options = {}) {
     set(target, name, value) { target[name] = value; return true; },
   });
   const api = new Function("scope", "with (scope) { " + PAGE +
-    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }," +
+    "\nreturn { connect, retryNow, sendInput, switchToSession, refreshSessions, seatSet, seatTake, seatKeep, seatSay, get attachGen() { return attachGen; }, get pasteHeld() { return pasteHeld; }, set pasteHeld(held) { pasteHeld = held; }, set closing(id) { seatClosing = id; }," +
     " get seat() { return seat; }, get state() { return seatState; }, get why() { return seatWhy; }, get back() { return seatBack; }, get slow() { return seatSlow; }, get updating() { return serverUpdating(); } }; }")(scope);
   // The page polls the list every five seconds, seen or not.
   timers.set(nextTimer++, { at: now + 5000, every: 5000, run: () => { api.refreshSessions(); } });
@@ -313,6 +315,19 @@ async function open(options = {}) {
     await t.wait(2000);
     const seen = t.page.notes[t.page.notes.length - 1] || "";
     eq([t.connected(), /^What was typed .* was not sent\./.test(seen), /does not answer/.test(seen)], ["aaaa0001", true, !pane], (pane ? "pane: " : "") + "on hold after the break: what was not sent stays said");
+  }
+  {
+    // A quit: the tab is there again with the next server, and its shell is another.
+    const t = await open();
+    const tab = t.server.tabs[0];
+    tab.kept = true; t.server.cut(); t.server.resumable = null;
+    await t.wait(1000);
+    t.sockets.find((s) => s.tab === "aaaa0001" && s.readyState === 1).say({ type: "renewed" });
+    t.server.up = false; t.server.cut(); t.server.resumable = null;
+    await t.wait(60000);
+    tab.run = "run-a2"; t.server.up = true;
+    await t.wait(6000);
+    eq([t.connected(), t.server.inputs], ["aaaa0001", []], "a kept tab after a quit: gone back to when the next server has started it");
   }
   {
     // A composition that the break came into, confirmed after the return.
@@ -730,6 +745,29 @@ async function open(options = {}) {
     t.server.up = true;
     await t.wait(6000);
     eq(t.connected(), "aaaa0001", "kept, the same start after 200 s: back by itself");
+  }
+  for (const told of [false, true]) {
+    // The user closes it here, on the way back or just after it.
+    const t = await open();
+    t.server.cut(); t.server.resumable = null;
+    t.server.reads = !told;
+    await t.wait(700);
+    eq([!!t.page.ws, t.api.back], [true, told], "on the way back" + (told ? ", and there" : ""));
+    t.api.closing = "aaaa0001";
+    t.server.close("aaaa0001", "tab");
+    await t.wait(10);
+    eq([t.api.state === "ended", !!t.page.closedTabPending], [false, true], "closed from this window: the neighbour takes over");
+  }
+  {
+    // Closed elsewhere while this page waits for its hello.
+    const t = await open();
+    t.server.cut(); t.server.resumable = null;
+    t.server.reads = true;
+    await t.wait(700);
+    eq([!!t.page.ws, t.api.state], [true, "lost"], "connected, and not told of the tab yet");
+    t.server.close("aaaa0001", "tab");
+    await t.wait(20000);
+    eq([t.page.sessionId, t.api.state, t.page.load.error], ["aaaa0001", "ended", "This session has ended."], "closed before its hello came: said, and no other tab in its place");
   }
 
   {

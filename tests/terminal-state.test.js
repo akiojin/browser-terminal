@@ -7,7 +7,6 @@
 //     (in rust/) BT_WRITE_CASES=1 cargo test --lib supervisor::terminal
 //   node tests/terminal-state.test.js --fuzz SEED COUNT DIR   more of them, for
 //     (in rust/) BT_FUZZ_CASES=DIR cargo test --release --lib supervisor::terminal
-//   node tests/terminal-state.test.js --fuzz-redraws DIR      and what that wrote
 //
 // When this fails because the page's terminal has learned something: teach it
 // to the Rust side, add it to the state (another version), then --write.
@@ -35,78 +34,15 @@ const PAGE = ("scrollback scrollbackLimit termFg termBg bells syncClosed lastCel
 // Where a sequence stands. The state is taken where none is begun.
 const PARSER = "state escBuf csiPrefix csiInter oscBuf oscKind oscMax oscOver".split(" ");
 
-const most = (n) => Math.min(n, 0xffffffff);
-function sgr(s) {
-  const out = [];
-  ["bold", "dim", "italic", "underline", "blink", "reverse", "conceal", "strike"].forEach((k, i) => { if (s[k]) out.push([1, 2, 3, 4, 5, 7, 8, 9][i]); });
-  for (const [code, c] of [[38, s.fg], [48, s.bg]]) {
-    if (typeof c === "number") out.push(code, 5, most(c));
-    else if (c !== null) out.push(code, 2, ...c.slice(4, -1).split(",").map((n) => most(Number(n))));
-  }
-  return out.join(";");
-}
-function line(row, goesOnFrom) {
-  let used = row.length;
-  while (used > 0) {
-    const c = row[used - 1];
-    if (c.t !== " " || c.w !== 1 || c.l || sgr(c.s) !== "") break;
-    used--;
-  }
-  const text = [];
-  let before = null;
-  for (let x = 0; x < used; x++) {
-    const c = row[x];
-    if (c.w === 0) {
-      // The second half of a wide character is drawn as the first.
-      assert(x > 0 && row[x - 1].w === 2 && c.t === "" && sgr(c.s) === sgr(row[x - 1].s) && c.l === row[x - 1].l, "half a character");
-      continue;
-    }
-    const like = [sgr(c.s), c.l || ""];
-    if (!before || before[0] !== like[0] || before[1] !== like[1]) text.push(like[1] ? ["", ...like] : like[0] ? ["", like[0]] : [""]);
-    text[text.length - 1][0] += c.t;
-    before = like;
-  }
-  const out = {};
-  if (text.length) out.text = text;
-  if (row.wrapped) out.wrapped = row.wrapped;
-  if (row.wrapped && row.wrapPad) out.pad = row.wrapPad;
-  if (row.prompt) out.prompt = row.prompt;
-  if (goesOnFrom && row.same) out.same = row.same;
-  if (row.images && row.images.length) out.images = row.images.map((im) => [im.id, im.x, im.c, im.r]);
-  return out;
-}
-const lines = (rows, joined) => rows.map((row, y) => line(row, y > 0 ? rows[y - 1].wrapped : joined));
 function dump(t) {
   assert.strictEqual(t.state, "ground");
-  const main = t.altActive ? t.altGrid : t.grid;
-  const cursor = (s, pending) => ({
-    x: s.x, y: s.y, pending, style: sgr(s.style),
-    charsets: [s.g0 === "0", s.g1 === "0", s.gl === 1], origin: !!s.origin,
+  for (const row of [...t.grid, ...(t.altGrid || []), ...(t.grid.resizeTail || [])]) row.forEach((c, x) => {
+    // The second half of a wide character is drawn as the first.
+    if (c.w === 0) assert(x > 0 && row[x - 1].w === 2 && c.t === "" && sgr(c.s) === sgr(row[x - 1].s) && c.l === row[x - 1].l, "half a character");
   });
-  const above = t.scrollback[t.scrollback.length - 1];
-  const joined = !!(above && above.wrapped);
-  const stops = t.tabStops && t.tabStops.some((on, x) => on !== (x % 8 === 0)) ? t.tabStops.map((on, x) => (on ? x : -1)).filter((x) => x >= 0) : null;
-  let last = null;
-  if (t.lastChar !== null) {
-    last = { ch: t.lastChar, at: null };
-    [main, t.altActive ? t.grid : [], main.resizeTail || []].forEach((rows, which) => rows.forEach((row, y) => {
-      const x = row.indexOf(t.lastCell);
-      if (x >= 0) last.at = [which, y, x];
-    }));
-  }
-  return {
-    version: 1, cols: t.cols, rows: t.rows,
-    main: lines(main, joined), tail: lines(main.resizeTail || [], main[main.length - 1].wrapped),
-    alt: t.altActive ? lines(t.grid, false) : null, joined,
-    cursor: cursor(t.saveCursor(), t.wrapPending), link: t.link,
-    saved: t.saved && cursor(t.saved, false), alt_saved: t.altSaved && cursor(t.altSaved, t.altSaved.wrapPending),
-    region: [t.scrollTop, t.scrollBottom], insert: t.insertMode, wrap: t.wrapMode, tabs: stops,
-    app_cursor: t.appCursor, keypad: t.appKeypad, visible: t.cursorVisible,
-    shape: { block: 1, underline: 3, bar: 5 }[t.cursorShape] + (t.cursorBlink ? 0 : 1),
-    focus: t.focusReport, mouse: [...t.mouseModes].sort((a, b) => a - b), paste: t.bracketedPaste, sync: t.syncUpdate,
-    keep: t.keepScreen, last, keys: { kitty: false, flags: 0, depth: 0, modify_other_keys: 0 },
-  };
+  return t.stateNow();
 }
+const sgr = (s) => JSON.stringify([s.fg, s.bg, ...["bold", "dim", "italic", "underline", "blink", "reverse", "conceal", "strike"].map((k) => !!s[k])]);
 const digest = (state) => createHash("sha256").update(JSON.stringify(state)).digest("hex");
 
 // --- running a case ---------------------------------------------------------
@@ -392,34 +328,153 @@ function probe(text) {
   return changed;
 }
 
-// What redraw() in Rust gave for a case, on a new screen and on a used one.
-function checkRedraw(c, state, bytes) {
-  const want = JSON.parse(JSON.stringify(state));
-  // Output can end that the history goes on in the screen, not begin it; and
-  // it can save the cursor no further out than at the edge.
-  const joined = want.joined, same = want.main[0].same;
-  for (const s of [want.saved, want.alt_saved]) if (s) { s.x = Math.min(s.x, state.cols - 1); s.y = Math.min(s.y, state.rows - 1); }
-  const text = Buffer.from(bytes, "base64");
-  const dirty = "old text ".repeat(40) + E + "[2;2H" + E + "[?1h" + E + "[?1048h" + E + "[?1049h" + E + "[?1003h" + E + "[4h" + E + "(0" + E + "[3g" + E + "]8;;https://old.example/\x07" + E + "[1;2r" + E + "[?6hzzz";
-  const long = "0123456789".repeat(Math.ceil(state.cols * (state.rows + 2) / 10)), keep = E + "[?1049h" + E + "[2;2Hkept" + E + "]7373;bt;keep-screen\x07";
-  for (const before of state.last ? ["", dirty, long, long + E + "[1;1H01", dirty + keep, long + keep] : [""]) {
-    const t = new TermCore(state.cols, state.rows), said = [];
-    t.feed(before);
-    const history = t.scrollback.slice(), bells = t.bells, goesOn = !!(history.length && history[history.length - 1].wrapped);
-    t.onResponse = t.onClipboard = t.onImageRefused = (s) => said.push(s);
-    t.feed(new TextDecoder("utf-8").decode(text));
-    const got = dump(t);
-    want.joined = joined && goesOn;
-    if (want.joined && same) want.main[0].same = same; else delete want.main[0].same;
-    if (before && !state.saved) got.saved = null; // (only a reset forgets it; the replay saved none then)
-    assert.deepStrictEqual(got, want, "redrawn" + (before ? " over another screen" : ""));
-    assert.deepStrictEqual([said, t.bells], [[], bells], "a redraw asks for nothing");
-    assert(t.scrollback.length === history.length && history.every((row, i) => row === t.scrollback[i]), "a redraw leaves the history as it is");
+// A page that is given the state has that terminal, whatever it showed, and
+// goes on as the one it is of (`t`). Its history stays as it is.
+const DIRTY = "old text ".repeat(40) + E + "[2;2H" + E + "[?1h" + E + "[?1048h" + E + "[?1049h" + E + "[?1003h" + E + "[4h" + E + "(0" + E + "[3g" + E + "]8;;https://old.example/\x07" + E + "[1;2r" + E + "[?6hzzz" + E + "]0;open";
+const LONG = "0123456789".repeat(40), NEXT = ["\u0301" + E + "[2bあb\t" + E + "8c" + E + "[?1048ld", E + "[5;5H" + E + "[?1049l" + "wide wide wide 漢字 " + E + "8x\r\n\n\n" + E + "[K"];
+function checkTaken(t, cell) {
+  const state = JSON.parse(JSON.stringify(dump(t)));
+  const pages = [["", 0], [DIRTY, 0], [LONG, 0], [LONG + E + "[1;1H01", 5], [LONG + E + "[?1049h" + E + "[2;2Hkept" + E + "]7373;bt;keep-screen\x07", 3]].map(([before, more]) => {
+    const page = new TermCore(state.cols + more, state.rows + more), said = [];
+    page.feed(before);
+    const text = page.scrollbackText().replace(/\n/g, ""), bells = page.bells;
+    page.onResponse = page.onClipboard = page.onImageRefused = (s) => said.push(s);
+    page.takeState(state);
+    assert.deepStrictEqual([said, page.bells], [[], bells], "it asks for nothing");
+    assert.strictEqual(page.scrollbackText().replace(/\n/g, ""), text, "the history stays");
+    return page;
+  });
+  // (Whether the history goes on in the screen, where there is none.)
+  const same = (what) => pages.forEach((page, i) => {
+    const got = JSON.parse(JSON.stringify(dump(page))), want = JSON.parse(JSON.stringify(dump(t)));
+    if (!page.scrollback.length || what === "resized") for (const s of [got, want]) { s.joined = false; for (const r of [s.main[0], s.tail[0]]) if (r) delete r.same; }
+    assert.deepStrictEqual(got, want, what + ", over page " + i);
+  });
+  same("taken");
+  for (const page of [t, ...pages]) page.onCellSize = () => cell || CELLS[0];
+  for (const text of NEXT) { for (const page of [t, ...pages]) page.feed(text); same("gone on"); }
+  for (const page of [t, ...pages]) page.resize(state.cols + 3, Math.max(1, state.rows - 1));
+  same("resized");
+}
+
+// What the server sends a page that opens a tab which went on without it
+// (rust/src/coordinator/follow_tests.rs), read by the page's own code.
+function checkAttach(slice) {
+  const code = html.slice(html.indexOf("const REPLAY_SLICE = 32768;"), html.indexOf("function kickOutFlush() {")).replace("32768;", slice + ";");
+  assert(code.includes("function takeTerminalState"));
+  const sent = [], frames = [], answers = [];
+  const page = new Function("TermCore", "sent", "frames", "answers", `
+    let term, viewOffset = 0, awaitingReplay = false, replayPieces = null, replayRestored = false, replayEscapes = NaN, replayStarting = false, replayAnswerAfter = 0, olderAfterAttach = null, screenSession = "a", sessionId = "a";
+    const sendInput = (text, typed, auto, asked) => { answers.push([text, asked]); sent.push([{ type: "input" }, term]); };
+    const newScreen = (cols, rows) => {
+      const screen = new TermCore(cols, rows);
+      screen.onResponse = (s) => screen.past ? screen.past.push({ s, printed: screen.printed, asked: screen.escapes }) : sendInput(s, false, true, screen.escapes);
+      return screen;
+    }, nothing = () => {}, load = null, outChunks = [];
+    const loadStep = nothing, loadDone = nothing, paintLoading = nothing, renderNow = nothing, requestRender = nothing, afterTermFeed = nothing, kickOutFlush = nothing, carryOlder = nothing;
+    const WebSocket = { OPEN: 1 }, ws = { readyState: 1, send: (text) => sent.push([JSON.parse(text), term]) }, inputSocket = ws;
+    const requestAnimationFrame = (fn) => { frames.push(fn); return 0; }, cancelAnimationFrame = nothing, setTimeout = nothing, clearTimeout = nothing;
+    // (The queue: what comes while the replay is read waits.)
+    const queue = [], enqueueOutput = (text) => queue.push(() => term.feed(text)), enqueueAction = (fn) => queue.push(fn);
+    const resizeTerm = (cols, rows) => term.resize(cols, rows);
+    ${code}
+    term = newScreen(33, 6);
+    return {
+      message(m) { typeof m === "string" ? takeOutput(m) : ({ session: expectReplay, terminal_step: takeTerminalStep, terminal_state: takeTerminalState })[m.type](m); },
+      flush() { while (frames.length) frames.shift()(); while (queue.length) queue.shift()(); return term; },
+    };`)(TermCore, sent, frames, answers);
+  const messages = JSON.parse(fs.readFileSync(path.join(root, "rust", "src", "coordinator", "attach.json"), "utf8"));
+  const asked = messages.find((m) => m.type === "terminal_state");
+  const answer = (of) => {
+    assert.strictEqual(sent.length, 1);
+    const [[got, before]] = sent.splice(0);
+    assert.deepStrictEqual([got.type, got.case], ["terminal_state", of.case]);
+    assert.deepStrictEqual(got.state, of.state);
+    return before;
+  };
+  // (Through the steps it comes to the same terminal.)
+  const steps = messages.slice(0, messages.indexOf(asked));
+  for (const m of steps) page.message(m);
+  page.message({ ...asked, state: { version: 0 } });
+  page.flush();
+  assert.deepStrictEqual(sent.splice(0)[0][0].state, asked.state);
+  for (const m of messages) page.message(m);
+  const term = page.flush();
+  answer(asked);
+  assert.deepStrictEqual([term.cols, term.rows], [33, 6]);
+  assert.strictEqual(term.state, "csi", "what follows the state is read after it");
+  assert(term.scrollbackText().includes("これは折り返す"));
+  // In place: the program reset its terminal, or the person did.
+  const { t } = run({ size: [25, 7], steps: ["back" + E + "[?1h" + E + "[3;4H"] });
+  page.message("1mshown ");
+  page.message({ type: "terminal_state", case: 7, state: JSON.parse(JSON.stringify(t.stateNow())) });
+  page.message("on");
+  const after = page.flush();
+  assert.strictEqual(after, term);
+  answer({ case: 7, state: JSON.parse(JSON.stringify(t.stateNow())) });
+  assert.deepStrictEqual([after.cols, after.rows, after.screenText()], [33, 6, "back\n\n   on\n\n\n"]);
+  assert.deepStrictEqual(answers, []);
+  // What was asked is named as the server counts it (BT-009 FR-53). The state
+  // comes before a sequence that is open, and that is read once more.
+  const state = JSON.parse(JSON.stringify(t.stateNow())), names = () => answers.splice(0).map((a) => a[1]);
+  page.message(E + "[6n" + E + "[");
+  page.message({ type: "terminal_state", case: 8, escapes: 40, state });
+  page.message(E + "[6n");
+  page.flush();
+  assert.deepStrictEqual(names(), [NaN, 41]);
+  sent.splice(0);
+  // An attach: the answers follow what says that the page shows the state.
+  const attach = (hello, answer_after = 0) => {
+    page.message({ type: "session", terminal: [25, 7], replay_bytes: 1, answer_after, ...hello });
+    page.message("a" + E + "[6nb" + E + "[6n" + E + "[c");
+    page.message({ type: "terminal_state", case: 9, escapes: hello.escapes, state });
+    page.message(E + "[5n");
+    page.flush();
+    assert.strictEqual(sent.splice(0)[0][0].type, "terminal_state");
+    return names();
+  };
+  assert.deepStrictEqual(attach({ escapes: 9 }), [8, 9, 10]);
+  assert.deepStrictEqual(attach({ escapes: 9 }, 8), [9, 10]);
+  assert.deepStrictEqual(attach({ escapes: 9, starting: true }), [7, 8, 9, 10]);
+  assert.deepStrictEqual(attach({ escapes: -1 }), [0]);
+  assert.deepStrictEqual(attach({ escapes: null }), [NaN], "it does not know, and says so");
+  // The state comes before a sequence that is open: the rest of it is new.
+  for (const [cut, rest, count] of [[E + "[6", "n", 1], [E + "]11;?" + E, "\\", 2]]) {
+    page.message({ type: "session", terminal: [25, 7], replay_bytes: 1, escapes: -count, answer_after: -count });
+    page.message("a" + E + "[5n");
+    page.message({ type: "terminal_state", case: 9, escapes: -count, state });
+    page.message(cut);
+    page.flush();
+    assert.deepStrictEqual(names(), []);
+    page.message(rest);
+    page.flush();
+    assert.deepStrictEqual(names(), [0]);
   }
 }
 
+// The same by the page's own reading of its socket: the server sends the state
+// where the output breaks off inside a character, and goes on before it.
+function checkCharacters() {
+  const from = html.indexOf("  sock.onmessage = (ev) => {"), to = html.indexOf("\n  };\n", from);
+  assert(from > 0 && to > from);
+  const page = new Function("TermCore", `
+    const term = new TermCore(20, 4), sock = {}, scheduleStreamAck = () => {}, numbered = true;
+    let decoder = new TextDecoder("utf-8"), streamDecoder = decoder, streamSeq = 0;
+    const takeOutput = (text) => term.feed(text), takeTerminalState = (sent) => term.takeState(sent.state);
+    ${html.slice(from, to)}
+    };
+    return { term, gets: (data) => sock.onmessage({ data }), kept: () => streamDecoder === decoder };`)(TermCore);
+  page.gets(Uint8Array.from([0x6e, 0x65, 0xe3, 0x81]).buffer);
+  const { t } = run({ size: [20, 4], steps: ["ne"] });
+  page.gets(JSON.stringify({ type: "terminal_state", case: 1, state: t.stateNow() }));
+  page.gets(Uint8Array.from([0xe3, 0x81]).buffer);
+  page.gets(Uint8Array.from([0x82]).buffer);
+  assert.strictEqual(page.term.screenText().trimEnd(), "neあ");
+  assert(page.kept(), "a connection after this one goes on with it");
+}
+
 // --- main -------------------------------------------------------------------
-function check(file, redraws) {
+function check(file) {
   let failures = 0, n = 0;
   const test = (name, fn) => {
     n++;
@@ -439,11 +494,11 @@ function check(file, redraws) {
   for (const c of file.cases.filter((c) => c.split)) test(c.name + ", cut anywhere", () => {
     for (let cut = 0; cut <= bytesOf(c.steps[0]).length; cut++) assert.deepStrictEqual(dump(run(c, cut).t), c.state);
   });
-  const all = [...file.cases, ...file.random];
-  test("a redraw for every case", () => assert.strictEqual(redraws.length, all.length));
-  all.forEach((c, i) => {
-    if (typeof redraws[i] === "string") test((c.name || "random " + (i + 1 - file.cases.length)) + ", redrawn", () => checkRedraw(c, dump(run(c).t), redraws[i]));
+  file.cases.concat(file.random).forEach((c, i) => {
+    test((c.name || "random " + (i + 1 - file.cases.length)) + ", taken by a page", () => checkTaken(run(c).t));
   });
+  test("a state inside a character", checkCharacters);
+  for (const slice of [32768, 1, 7]) test("an attach as the server sends it, " + slice + " at once", () => checkAttach(slice));
   console.log(`${n - failures} of ${n} passed`);
   return failures;
 }
@@ -451,25 +506,21 @@ function check(file, redraws) {
 const [how, a, b, dir] = process.argv.slice(2);
 if (how === "--fuzz") {
   const out = [];
+  let bad = 0;
   for (let i = 0; i < Number(b); i++) {
     const seed = Number(a) + i, doubt = seed % 4 === 0;
     const c = randomCase(seed, doubt);
     if (doubt) c.digests = CELLS.map((cell) => digest(dump(run({ ...c, cell }).t)));
     else { const { t, safe } = run(c); c.safe = safe; c.digest = digest(dump(t)); }
+    try { checkTaken(run({ ...c, cell: CELLS[0] }).t); } catch (e) { if (bad++ < 5) console.log("seed " + seed + ": " + String(e.message).slice(0, 1500)); }
     c.seed = seed;
     out.push(JSON.stringify(c));
   }
   fs.writeFileSync(path.join(dir, "cases-" + a + ".jsonl"), out.join("\n"));
-} else if (how === "--fuzz-redraws") {
-  let good = 0, bad = 0;
-  for (const f of fs.readdirSync(a).filter((f) => f.startsWith("redraws-"))) for (const l of fs.readFileSync(path.join(a, f), "utf8").split("\n").filter(Boolean)) {
-    const [seed, bytes] = JSON.parse(l), c = randomCase(seed, seed % 4 === 0);
-    try { checkRedraw(c, dump(run({ ...c, cell: CELLS[0] }).t), bytes); good++; } catch (e) { if (bad++ < 5) console.log("seed " + seed + ": " + String(e.message).slice(0, 1500)); }
-  }
-  console.log(`${good} redrawn, ${bad} not`);
-  process.exit(bad ? 1 : 0);
+  console.log(`${out.length} cases, ${bad} not taken as they are`);
+  process.exitCode = bad ? 1 : 0;
 } else if (how === "--write") {
   fs.writeFileSync(at("cases.json"), JSON.stringify(make(), null, 1).replace(/\n {3,}/g, " ").replace(/\n {2}([\]}])/g, " $1") + "\n");
 } else {
-  process.exit(check(JSON.parse(fs.readFileSync(at("cases.json"), "utf8")), JSON.parse(fs.readFileSync(at("redraws.json"), "utf8"))) ? 1 : 0);
+  process.exit(check(JSON.parse(fs.readFileSync(at("cases.json"), "utf8"))) ? 1 : 0);
 }

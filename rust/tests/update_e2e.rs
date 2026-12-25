@@ -272,9 +272,16 @@ impl Page {
     #[allow(dead_code)]
     fn say(&self, what: &Value) {
         let text = what.to_string();
-        assert!(text.len() < 126);
+        let mut frame = vec![0x81];
+        match u16::try_from(text.len()).unwrap() {
+            short @ ..126 => frame.push(0x80 | short as u8),
+            long => {
+                frame.push(0x80 | 126);
+                frame.extend(long.to_be_bytes());
+            }
+        }
         // (A client masks what it sends: with zeros, here.)
-        let mut frame = vec![0x81, 0x80 | text.len() as u8, 0, 0, 0, 0];
+        frame.extend([0; 4]);
         frame.extend_from_slice(text.as_bytes());
         (&self.out).write_all(&frame).unwrap();
     }

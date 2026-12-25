@@ -10,9 +10,6 @@
 use super::{Reason, State};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Input that waits for the seat. More than this is refused, not kept.
-pub const UNSENT_MAX: usize = 8 * 1024 * 1024;
-
 /// Why input is not taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Held {
@@ -41,14 +38,6 @@ impl Held {
     }
 }
 
-/// Input that was not taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    Held(Held),
-    /// The seat does not read: [`UNSENT_MAX`] is waiting already.
-    Full,
-}
-
 /// One reset. It is good for one confirmation, and for none after another
 /// reset or another reason to hold.
 #[derive(Debug, PartialEq, Eq)]
@@ -63,7 +52,7 @@ fn number() -> u64 {
 }
 
 /// What a confirmation rests on: where, and the digest of the state there,
-/// but for the two differences that are allowed (see `State::on_page`).
+/// but for what is the history's (see `State::on_page`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Witness {
     pub at: u64,
@@ -81,17 +70,21 @@ impl Witness {
 #[derive(Debug)]
 pub struct Hold {
     why: Option<Held>,
-    /// Input that was taken and not sent yet, from the page and the HTTP API.
-    unsent: Vec<u8>,
     case: u64,
 }
 
 impl Hold {
+    /// The terminal is known from its first byte on.
+    pub fn none() -> Self {
+        Self {
+            why: None,
+            case: number(),
+        }
+    }
     /// A seat that nothing is known of yet takes no input.
     pub fn new(why: Reason) -> Self {
         Self {
             why: Some(Held::Unknown(why)),
-            unsent: Vec::new(),
             case: number(),
         }
     }
@@ -103,31 +96,10 @@ impl Hold {
         Case(self.case)
     }
 
-    /// Hold. Input that is not sent yet is dropped, never sent later.
+    /// Hold. What is typed from now on is refused, not kept for later.
     pub fn hold(&mut self, why: Held) {
         self.why = Some(why);
-        self.unsent.clear();
         self.case = number();
-    }
-
-    /// Input for the seat, from a WebSocket or the HTTP API alike.
-    pub fn input(&mut self, bytes: &[u8]) -> Result<(), Refusal> {
-        match self.why {
-            Some(why) => Err(Refusal::Held(why)),
-            None if bytes.len() > UNSENT_MAX - self.unsent.len() => Err(Refusal::Full),
-            None => {
-                self.unsent.extend_from_slice(bytes);
-                Ok(())
-            }
-        }
-    }
-    /// What may be written to the seat now. `allowed` checks the target (the
-    /// seat's birth, lock and profile) at this moment.
-    pub fn take(&mut self, allowed: impl FnOnce() -> bool) -> Vec<u8> {
-        if self.why.is_none() && !allowed() {
-            self.hold(Held::Refused);
-        }
-        std::mem::take(&mut self.unsent)
     }
 
     /// The restore, or the program's own reset, made the state known: both
@@ -139,7 +111,7 @@ impl Hold {
         theirs: Witness,
         allowed: impl FnOnce() -> bool,
     ) -> bool {
-        if case.0 != self.case || !matches!(self.why, Some(Held::Unknown(_) | Held::Mismatch)) {
+        if case.0 != self.case || !matches!(self.why, Some(Held::Unknown(_) | Held::Mismatch | Held::RestartNeeded)) {
             return false;
         }
         self.settle(ours, theirs, allowed, Held::Mismatch)

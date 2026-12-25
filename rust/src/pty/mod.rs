@@ -18,6 +18,7 @@ use crate::image::Image;
 use crate::session_lock::Lock;
 use crate::supervisor::output::Chunk;
 use crate::supervisor::replay::Point;
+use crate::supervisor::shutdown::Save;
 use crate::update::process::ProcessId;
 
 #[cfg(windows)]
@@ -188,6 +189,8 @@ pub trait Retained: Send + Sync {
     fn was_answered(&self) -> io::Result<Option<Answered>>;
     /// Where its output began. Blocks.
     fn origin(&self) -> io::Result<Point>;
+    /// How far (`raw`) its output goes by now. Blocks.
+    fn reaches(&self) -> io::Result<u64>;
     /// The proof of a place that a recovery record names. `None`: the output
     /// cannot be gone on with from there. Blocks.
     fn witness(&self, raw: u64, out: u64) -> io::Result<Option<[u8; 32]>>;
@@ -229,6 +232,18 @@ pub type EndHandle = Arc<dyn Fn() + Send + Sync>;
 /// belong to another user, which nobody but that user can end.
 pub type EndAll = Box<dyn Fn() -> io::Result<Vec<u32>> + Send>;
 
+/// Inside the error of an [`EndAll`]: the processes that still run, where
+/// they are known one by one.
+#[derive(Debug)]
+pub struct StillRuns(pub Vec<u32>);
+impl std::fmt::Display for StillRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let pids: Vec<_> = self.0.iter().map(u32::to_string).collect();
+        write!(f, "still running after it was ended: PID {}", pids.join(", "))
+    }
+}
+impl std::error::Error for StillRuns {}
+
 /// Reads a shell's current working directory from the operating system;
 /// `None` when it cannot be read (the shell is gone, or the lookup failed).
 pub type CwdReader = Arc<dyn Fn() -> Option<PathBuf> + Send + Sync>;
@@ -252,10 +267,33 @@ pub trait PtyBackend: Send + Sync {
         let _ = (id, from, sink);
         Err(io::Error::other("nothing was left"))
     }
+    /// Whether the programs go on without a server: the end of the serving is
+    /// not theirs (BT-005 FR-19).
+    fn keeps_on(&self) -> bool {
+        false
+    }
     /// For a server about to exit that leaves no program behind: returns when
     /// what was released is gone, or cannot be confirmed to be.
-    fn settle(&self) {}
-    /// Whether what is started now goes on when this process ends.
+    /// Returned: what went wrong, for the record.
+    fn settle(&self) -> Vec<String> {
+        vec![]
+    }
+    /// The server ends, and every program with it (BT-005 FR-21): said after
+    /// the last start of a shell and before the final save. `true`: it is to
+    /// be told what became of that save, before [`PtyBackend::settle`].
+    fn quit(&self) -> bool {
+        false
+    }
+    fn quit_saved(&self, how: Save) {
+        let _ = how;
+    }
+    /// Whether tabs get shells here. `false`: what is kept is taken up, and
+    /// every other tab stays as the store has it.
+    fn starts(&self) -> bool {
+        true
+    }
+    /// Whether what is started now goes on when this process ends. (Not of
+    /// what is there: [`PtyBackend::keeps_on`].)
     fn keeps(&self) -> bool {
         false
     }

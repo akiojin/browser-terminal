@@ -131,6 +131,7 @@ pub(super) fn ask(
         action: Action::Query {
             seat: intent.seat.clone(),
         },
+        aside: false,
     };
     let endpoint = intent.endpoint()?;
     let mut link = connect_until(deadline, || {
@@ -213,7 +214,9 @@ fn seats(area: &Path) -> io::Result<Vec<String>> {
     for entry in fs::read_dir(&state)? {
         let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name == super::super::RECORDS || placement::visitor(&name) {
+        // (A quit that is not over holds the restore by itself.)
+        let ours = [super::super::RECORDS, super::super::shutdown::DIR].contains(&name.as_str());
+        if ours || placement::visitor(&name) {
             continue;
         }
         let known = seat_dir(area, &name).is_ok() && entry.file_type()?.is_dir();
@@ -376,6 +379,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // (Nothing was started yet.)
         check_left(&area).unwrap();
+        // What a quit has put beside the seats.
+        fs::create_dir(area.join(STATE).join(super::super::super::shutdown::DIR)).unwrap();
+        check_left(&area).unwrap();
         let intent = |protocol, boot| {
             let intent = Intent {
                 area: area.clone(),
@@ -389,6 +395,7 @@ mod tests {
                 version: build::version().into(),
                 protocol,
                 args: vec![],
+                watch_login: false,
             };
             save(&dir.join("intent"), &intent).unwrap();
         };

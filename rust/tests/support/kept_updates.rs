@@ -527,6 +527,17 @@ fn restart(world: &World) -> (String, i32) {
     (text.concat(), out.status.code().unwrap())
 }
 
+/// A page that shows the terminal's state says the same back.
+#[cfg(unix)]
+fn shows(page: &Page) {
+    let state = || {
+        let texts = page.texts.lock().unwrap();
+        texts.iter().rev().find(|t| t.contains(r#""type":"terminal_state""#)).cloned()
+    };
+    wait_for("the state of the terminal", Duration::from_secs(20), || state().is_some());
+    page.say(&serde_json::from_str(&state().unwrap()).unwrap());
+}
+
 /// Answers every question to the terminal that `page` has been sent, as if it
 /// was a real one that shows nothing after it (BT-009 FR-53): the first ESC of
 /// `CSI 6n` and `CSI 5n` that it has seen is named by the server's count.
@@ -596,12 +607,23 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
         wait_for("the output to be there", Duration::from_secs(20), || {
             world.transcript(&id).contains("q5")
         });
+        if !saves {
+            // Nobody knows what the terminal was like: it is reset (FR-52).
+            let page = world.attach(&id);
+            wait_for("the history", Duration::from_secs(20), || !page.texts.lock().unwrap().is_empty());
+            page.say(&json!({ "type": "terminal_reset" }));
+            shows(&page);
+            wait_for("input to be taken", Duration::from_secs(20), || {
+                page.texts.lock().unwrap().iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
+            });
+        }
         let pages = [world.attach(&id), world.attach(&id)];
         for page in &pages {
             wait_for("the history", Duration::from_secs(20), || {
                 page.bytes.lock().unwrap().ends_with(b"\x1b[5n")
             });
         }
+        pages.iter().for_each(shows);
         pages.iter().for_each(|page| answer_all(page, "new"));
         says("<5 new>");
         wait_for("its end", Duration::from_secs(20), || {

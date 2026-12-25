@@ -98,7 +98,9 @@ pub(super) fn free(dir: &Path, area: &Path, seat: &str) -> io::Result<()> {
         "seat already reserved",
     )
 }
+/// `open`: asked when it is this one's turn, which can take long.
 pub(super) fn launch(
+    open: &impl Fn() -> bool,
     root: &Path,
     dir: &Path,
     area: &Path,
@@ -106,6 +108,7 @@ pub(super) fn launch(
     birth: Uuid,
 ) -> io::Result<()> {
     let _guard = guard(root)?;
+    require(open(), CLOSING)?;
     let (install, slot) = confirmed()?;
     require(install == root, "install changed")?;
     free(dir, area, seat)?;
@@ -140,6 +143,7 @@ pub(super) fn launch(
         version: build::version().into(),
         protocol: PROTOCOL,
         args: vec![RUN.into()],
+        watch_login: super::super::watches_login(),
     };
     save(&dir.join("intent"), &intent)?;
     save(&dir.join("secret"), &Uuid::new_v4().to_string())?;
@@ -175,6 +179,8 @@ pub(super) fn launch(
             .to_owned(),
     };
     let path = dir.join("result");
+    #[cfg(all(feature = "supervisor-lab", debug_assertions))]
+    fixture::slow(area, "slow-launch");
     match spawn::start_successor(&exe, &spec, &dir.join("relay")) {
         Ok(result) => save(&path, &result),
         Err(e) => {
@@ -268,8 +274,26 @@ pub(super) fn release(root: &Path, dir: &Path, intent: &Intent, done: &Status) -
     require(load::<PathBuf>(&lease)? == dir, "wrong reservation")?;
     let path = receipt(&intent.area, &intent.seat);
     require(!path.try_exists()?, "release already pending")?;
+    say_login_end(dir, intent);
     save(&path, &(root, intent, done))?;
     finish_release(root, dir, intent, &path)
+}
+
+/// Nobody reads it after this: the folder goes.
+fn say_login_end(dir: &Path, intent: &Intent) {
+    if let Ok(note) = load::<Note>(&dir.join(LOGIN_END)) {
+        match note {
+            Note::Ended { how, reaped: true } => {
+                crate::log_info!("terminal {}: ended with its login ({how})", intent.seat)
+            }
+            Note::Ended { how, reaped: false } => {
+                crate::log_warn!("terminal {}: its login ended ({how}), its program not in time", intent.seat)
+            }
+            Note::Lost(why) => {
+                crate::log_warn!("terminal {}: the end of its login was not watched to the end: {why}", intent.seat)
+            }
+        }
+    }
 }
 
 /// Of a seat whose holder is gone, or never came, and of which nothing runs:
@@ -282,12 +306,14 @@ pub(super) fn abandon(
     shell: ProcessId,
 ) -> io::Result<()> {
     let _guard = guard(root)?;
+    say_login_end(dir, intent);
     let path = receipt(&intent.area, &intent.seat);
     let done = Status {
         holder,
         shell,
         birth: intent.birth.clone(),
         bytes: 0,
+        ready: None,
         exited: true,
     };
     save(&path, &(root, intent, done))?;
@@ -352,14 +378,16 @@ fn remove_if_empty(dir: &Path) -> io::Result<()> {
 
 /// What a seat's folder holds beside the unsaved output, in the order in which
 /// it goes.
-const FILES: [&str; 10] = [
+const FILES: [&str; 12] = [
     "secret",
     "generation",
     "startup",
     NOT_STARTED,
+    LOGIN_END,
     left::SHELL,
     left::LOCK,
     left::ANSWERED,
+    left::RUNNING,
     "finished",
     "result",
     "intent",
@@ -412,6 +440,7 @@ fn finish_release(root: &Path, dir: &Path, intent: &Intent, path: &Path) -> io::
             remove_released(&entry, fs::remove_file)?;
         }
     }
+    crate::update::build::die_at("clear:half");
     // The holder is gone, and with it whatever these were kept for.
     let output = dir.join(super::files::DIR);
     if output.try_exists()? {
@@ -517,6 +546,7 @@ mod tests {
                 version: build::version().into(),
                 protocol: PROTOCOL,
                 args: vec![RUN.into()],
+                watch_login: false,
             };
             save(&parent.join(&intent.birth), &dir).unwrap();
             (dir, intent)
@@ -540,6 +570,7 @@ mod tests {
             shell: intent.host,
             birth: intent.birth.clone(),
             bytes: 0,
+            ready: None,
             exited: true,
         };
         finish(&first);
@@ -575,9 +606,11 @@ mod tests {
             "secret",
             "generation",
             "startup",
+            LOGIN_END,
             left::SHELL,
             left::LOCK,
             left::ANSWERED,
+            left::RUNNING,
             "finished",
             "result",
             "intent",
@@ -620,6 +653,7 @@ mod tests {
                     version: build::version().into(),
                     protocol: PROTOCOL,
                     args: vec![RUN.into()],
+                    watch_login: false,
                 },
             )
             .unwrap();
@@ -639,11 +673,12 @@ mod tests {
                     shell: dead,
                     birth: birth.clone(),
                     bytes: 123,
+                    ready: None,
                     exited: true,
                 },
             )
             .unwrap();
-            for name in ["secret", "generation", "startup", left::SHELL, left::LOCK, left::ANSWERED] {
+            for name in ["secret", "generation", "startup", LOGIN_END, left::SHELL, left::LOCK, left::ANSWERED, left::RUNNING] {
                 fs::write(dir.join(name), []).unwrap();
             }
             for name in ["relay", "relay.result", "result.tmp.77", "relay.tmp.8"] {

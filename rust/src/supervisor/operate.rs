@@ -43,6 +43,11 @@ fn plain(name: &str) -> String {
     name.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 
+/// The same of a sentence, which may be longer.
+fn plain_line(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn span(time: Duration) -> String {
     let minutes = time.as_secs() / 60;
     match (minutes / 1440, minutes / 60 % 24, minutes % 60) {
@@ -392,28 +397,32 @@ fn quit_all(cfg: &Config, area: &Path) -> Result<Answer, Answer> {
     };
     let found = look()?;
     let within = found.iter().filter(|f| absent::reachable(f)).count();
-    let mut settled = false;
+    let (mut settled, mut notes) = (false, Vec::new());
     if within == 0 && absent::unsettled(area) {
         // An earlier quit was cut off when all had ended.
-        settled = settle(cfg, area, &own(area)?);
+        (settled, notes) = settle(cfg, area, &own(area)?);
         if !settled && found.is_empty() {
-            return Ok((vec![HELD.into()], EXIT_FAILED));
+            notes.push(HELD.into());
+            return Ok((notes, EXIT_FAILED));
         }
     }
     if found.is_empty() {
         let (mut lines, code) = list(cfg, area);
         if settled {
             lines.push("an earlier quit is confirmed now: all that it was about have ended".into());
+            lines.append(&mut notes);
         } else if lines[0] != NONE {
             lines.push("nothing had to be ended".into());
         }
         return Ok((lines, code));
     }
     if found.iter().any(|f| inside(&f.name)) {
-        return Err(failed("this command runs inside one of those sessions. Run it elsewhere; nothing was ended"));
+        notes.push("this command runs inside one of those sessions. Run it elsewhere; nothing was ended".into());
+        return Err((notes, EXIT_FAILED));
     }
     if within == 0 {
         let mut lines = list(cfg, area).0;
+        lines.append(&mut notes);
         lines.push("nothing was ended: none of them can be told to end from here".into());
         return Err((lines, EXIT_FAILED));
     }
@@ -453,14 +462,26 @@ fn to_end(area: &Path, found: Vec<Found>) -> Vec<Found> {
     found.into_iter().filter(|f| !over(f)).collect()
 }
 
-fn settle(cfg: &Config, area: &Path, writer: &Writer) -> bool {
-    let settled = absent::settle_requests(writer).unwrap_or(false);
+/// What was lost by a quit. The next server does not hear of it any more, so
+/// it is on record at once: whoever prints it may have no reader.
+fn known<'a>(cfg: &'a Config, area: &'a Path, notes: &'a mut Vec<String>) -> impl FnMut(String) + 'a {
+    move |note| {
+        let note = format!("quit: {}", plain_line(&note));
+        record(cfg, area, "server", &note);
+        notes.push(note);
+    }
+}
+
+fn settle(cfg: &Config, area: &Path, writer: &Writer) -> (bool, Vec<String>) {
+    let mut notes = Vec::new();
+    let settled = absent::settle_requests(writer, cfg.persist_sessions, &mut known(cfg, area, &mut notes)).unwrap_or(false);
     record(cfg, area, "server", if settled { "supervisor quit: an earlier one is settled" } else { "supervisor quit: an earlier one is not settled" });
-    settled
+    (settled, notes)
 }
 
 fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answer {
-    let quit = match absent::quit(writer, found) {
+    let mut notes = Vec::new();
+    let quit = match absent::quit(writer, found, cfg.persist_sessions, &mut known(cfg, area, &mut notes)) {
         Ok(quit) => quit,
         Err(e) => return failed(format!("nothing was ended: {e}")),
     };
@@ -469,14 +490,22 @@ fn end_all(cfg: &Config, area: &Path, writer: &Writer, found: &[Found]) -> Answe
         lines.push(format!("The request could not be recorded ({e}); they were told to end directly."));
     }
     lines.push(format!("ended: {}", found.len() - quit.open.len()));
+    lines.append(&mut notes);
+    let again = format!("{HELD}. Run `supervisor quit` again");
     if quit.open.is_empty() {
+        if quit.held {
+            // An earlier one, which was about others too.
+            record(cfg, area, "server", "supervisor quit: all have ended, but a quit is not settled");
+            lines.push(again);
+            return (lines, EXIT_FAILED);
+        }
         record(cfg, area, "server", "supervisor quit: all have ended");
         return (lines, 0);
     }
     let left = quit.open.iter().map(|seat| plain(seat)).collect::<Vec<_>>().join(", ");
     record(cfg, area, "server", &format!("supervisor quit: not confirmed: {left}"));
     lines.push(format!("NOT confirmed to have ended: {left}; `supervisor list` shows what is known"));
-    lines.push(if quit.held { format!("{HELD}. Run `supervisor quit` again") } else { "The server looks at each again when it starts".into() });
+    lines.push(if quit.held { again } else { "The server looks at each again when it starts".into() });
     (lines, EXIT_FAILED)
 }
 
@@ -508,7 +537,7 @@ fn quit_unasked(cfg: &Config, area: &Path) -> Answer {
     };
     let found = to_end(area, found);
     if found.is_empty() {
-        if absent::unsettled(area) && !settle(cfg, area, &writer) {
+        if absent::unsettled(area) && !settle(cfg, area, &writer).0 {
             return failed(HELD);
         }
         return (vec!["nothing had to be ended".into()], 0);
