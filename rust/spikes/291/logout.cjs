@@ -12,9 +12,10 @@
 //   node logout.cjs disarm <folder>             the test logon, if it is broken off
 //   node logout.cjs clean <folder>              the logon that counts, at the end
 //   node logout.cjs sleep <folder>              one bt over a sleep; a folder of its own
-//   node logout.cjs block <folder>              the test logon on Windows: a sign-out
+//   node logout.cjs block <folder>              the test logon: a sign-out
 //   node logout.cjs called-off <folder>         that is called off, and what came of
-//                                               it; a folder of its own
+//                                               it (on a Mac `block` goes on
+//                                               to that); a folder of its own
 //
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
@@ -37,6 +38,7 @@ const path = require('path');
 
 const WINDOWS = process.platform === 'win32';
 const MAC = process.platform === 'darwin';
+const OUT = MAC ? 'ログアウト' : 'サインアウト';
 const ROUTES = ['login', 'explorer', 'console'];
 const STATES = ['serving', 'stopped', 'killed'];
 const UPDATING = 'login-updating';
@@ -245,7 +247,7 @@ function arm(folder) {
       fs.writeFileSync(agent(one), `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key>${text(PREFIX + one.name)}<key>ProgramArguments</key><array>${text(entry(one))}${text('--config')}${text(one.config)}</array><key>EnvironmentVariables</key><dict>${set}</dict><key>RunAtLoad</key><true/></dict></plist>\n`);
     }
   }
-  console.log('登録しました。いったんサインアウトして、同じ試験用のユーザーで入り直してください。');
+  console.log(`登録しました。いったん${OUT}して、同じ試験用のユーザーで入り直してください。`);
 }
 
 /// Only what `arm` has put there. First what a login starts; the variables stay
@@ -354,7 +356,7 @@ async function start(folder, rehearse) {
   const mine = os.userInfo().username === made_by;
   if (mine !== rehearse) throw new Error(mine ? 'この手順は、試験用のユーザーで行います。' : 'the rehearsal is for the logon that counts');
   const here = rehearse ? null : login();
-  if (here && read(armed(folder)).login === here) throw new Error('まだサインアウトしていません。いったんサインアウトして、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。');
+  if (here && read(armed(folder)).login === here) throw new Error(`まだ${OUT}していません。いったん${OUT}して、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。`);
   const ready = path.join(folder, 'ready.json');
   if (fs.existsSync(ready) || all.some((one) => one.name !== 'counts' && fs.existsSync(path.join(one.dir, 'prints.json')))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   let used = all.filter((one) => one.name !== 'counts');
@@ -625,8 +627,11 @@ async function sleep(folder) {
 // before one says no: also a bt, or what runs in a tab. Holders are asked last.
 const NAMES = ['before', 'after'];
 const askedFile = (folder, name) => path.join(folder, `${name}.asked`);
-const windowsOnly = (made_by, rehearse) => {
-  if (!WINDOWS) throw new Error('only on Windows');
+//
+// On a Mac it is the terminal that asks, about what still runs in its window:
+// this script, waiting for a key. Only the person knows what it asked.
+const testLogon = (made_by, rehearse) => {
+  if (!WINDOWS && !MAC) throw new Error('only on Windows and macOS');
   if ((os.userInfo().username === made_by) !== rehearse) throw new Error(rehearse ? 'the rehearsal is for the logon that prepared it' : 'この手順は、試験用のユーザーで行います。');
 };
 /// A window that says no, and notes that it was asked. (A program of its own:
@@ -673,11 +678,11 @@ function blocker(folder, name) {
 const calledOff = (folder) => path.join(folder, 'called-off.json');
 async function block(folder, rehearse) {
   const { all, made_by } = setup(folder);
-  windowsOnly(made_by, rehearse);
+  testLogon(made_by, rehearse);
   const one = all.find((one) => one.name === 'explorer-serving');
   if (fs.existsSync(calledOff(folder)) || fs.existsSync(path.join(one.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   // One that is there before bt is, and one that comes after it.
-  const blockers = [blocker(folder, NAMES[0])];
+  const blockers = WINDOWS ? [blocker(folder, NAMES[0])] : [];
   try { await blocks(folder, one, blockers, rehearse); } catch (e) {
     // (They would refuse every sign-out from now on.)
     for (const pid of blockers) try { process.kill(pid); } catch {}
@@ -690,6 +695,18 @@ async function blocks(folder, one, blockers, rehearse) {
   await until('bt', 60, () => host(one));
   const kept = await fill(folder, one);
   const its = snapshot(processes(), one, kept);
+  if (!WINDOWS) {
+    write(calledOff(folder), { its, windows: [] });
+    if (!rehearse) {
+      console.log('\n準備ができました。このウインドウを開いたまま、ログアウトを選んでください。\n「実行中のプロセスを終了しますか？」と出たら「キャンセル」を押し、ここに戻って return キーを押してください。');
+      // (Not a key that was pressed before this was to be read.)
+      const from = Date.now();
+      await new Promise((done) => process.stdin.on('data', () => { if (Date.now() - from > 3000) done(); }));
+      process.stdin.pause();
+    }
+    fs.writeFileSync(askedFile(folder, NAMES[0]), 'the person says so');
+    return after(folder);
+  }
   blockers.push(blocker(folder, NAMES[1]));
   await pause(4000);
   const now = processes();
@@ -701,7 +718,7 @@ async function blocks(folder, one, blockers, rehearse) {
 }
 async function after(folder) {
   const { all, made_by } = setup(folder);
-  windowsOnly(made_by, os.userInfo().username === made_by);
+  testLogon(made_by, os.userInfo().username === made_by);
   const rehearsed = os.userInfo().username === made_by;
   if (fs.existsSync(path.join(folder, 'result.json')) || fs.existsSync(path.join(folder, 'looking'))) throw new Error('もう確かめています。先に開いた窓を見てください');
   const one = all.find((one) => one.name === 'explorer-serving');
@@ -720,6 +737,8 @@ async function after(folder) {
   if (notesOf(one, 'login-end').length || (fs.existsSync(log) && /ended with its login|its login ended|the end of its login was not watched/.test(fs.readFileSync(log, 'utf8')))) wrong.push('保持側が、ログインが終わったと思った、または見張れなくなった');
   if (!left.holder) wrong.push('保持側が 1 つも残っていないので、測れていない');
   if (left.holder < left.shell) wrong.push('保持側だけが消えた');
+  // (A Mac asks only programs with windows, so nothing in a tab may have gone.)
+  if (!WINDOWS && its.some((one) => ['holder', 'shell', 'program'].includes(one.role) && !runs(now, one))) wrong.push('タブの中の物が消えた');
   if (!left.host) begin(folder, one, false);
   let took = {};
   try {
@@ -744,7 +763,7 @@ async function after(folder) {
   await until('bt to end', 60, async () => !(await host(one))).catch((e) => wrong.push(e.message));
   const passed = !wrong.length;
   write(path.join(folder, 'result.json'), { called_off: !rehearsed, rehearse: rehearsed, passed, wrong, asked, asked_before_s: asked.map((name) => Math.round((began - fs.statSync(askedFile(folder, name)).mtimeMs) / 1000)), left, took, system: `${process.platform} ${os.release()}`, at: new Date().toISOString() });
-  console.log(`\nサインアウトの取り消し: ${rehearsed ? '（予行）' : ''}${passed ? '合格' : `不合格（${wrong.join('、')}）`}\n残っていた物: bt ${left.host}、保持側 ${left.holder}/2、シェル ${left.shell}/2、プログラム ${left.program}/4。新しいタブ ${took.open ?? '?'} ms、exit で閉じるまで ${took.exit ?? '?'} ms${rehearsed ? '' : '\nこの文を伝えてから、サインアウトしてください。'}`);
+  console.log(`\n${OUT}の取り消し: ${rehearsed ? '（予行）' : ''}${passed ? '合格' : `不合格（${wrong.join('、')}）`}\n残っていた物: bt ${left.host}、保持側 ${left.holder}/2、シェル ${left.shell}/2、プログラム ${left.program}/4。新しいタブ ${took.open ?? '?'} ms、exit で閉じるまで ${took.exit ?? '?'} ms${rehearsed ? '' : '\nこの文を伝えてから、${OUT}してください。'}`);
   process.exitCode = passed ? 0 : 1;
 }
 
