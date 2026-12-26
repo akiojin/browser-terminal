@@ -16,7 +16,7 @@ use bt_install::{
 };
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -1250,6 +1250,13 @@ fn a_lost_holder_does_not_make_what_it_could_not_end_forgotten() {
 
 /// BT-002 FR-48: back to the version before, with no server running.
 fn rollback(product: &Product, answer: &str) -> (bool, String) {
+    let (done, said, _) = watched_rollback(product, answer, &[]);
+    (done, said)
+}
+
+/// [`rollback`], and when it came how far: what it said, the request to end
+/// the terminals, and the end of the holders of `tabs`.
+fn watched_rollback(product: &Product, answer: &str, tabs: &[Tab]) -> (bool, String, Vec<(Duration, String)>) {
     let install = product.dir.join("install");
     let before = layout::product_path(&install, Slot::B);
     if !before.exists() {
@@ -1268,16 +1275,52 @@ fn rollback(product: &Product, answer: &str) -> (bool, String) {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let from = Instant::now();
+    let when = std::sync::Mutex::new(vec![]);
+    let mark = |what: String| when.lock().unwrap().push((from.elapsed(), what));
     writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
-    let out = child.wait_with_output().unwrap();
-    let said = [out.stdout, out.stderr].concat();
+    let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    let read = |from: Box<dyn Read + Send>| {
+        let (mut from, mut all, mut line) = (BufReader::new(from), vec![], vec![]);
+        while from.read_until(b'\n', &mut line).unwrap() > 0 {
+            mark(String::from_utf8_lossy(&line).trim_end().to_owned());
+            all.append(&mut line);
+        }
+        all
+    };
+    let (status, said) = std::thread::scope(|scope| {
+        let all = [Box::new(out) as Box<dyn Read + Send>, Box::new(err)].map(|from| scope.spawn(|| read(from)));
+        let asked = product.area().join("quit");
+        let (mut recorded, mut there) = (false, tabs.iter().collect::<Vec<_>>());
+        let status = loop {
+            let ended = child.try_wait().unwrap();
+            if !recorded && fs::read_dir(&asked).is_ok_and(|mut quits| quits.next().is_some()) {
+                recorded = true;
+                mark(ASKED_TO_END.into());
+            }
+            there.retain(|tab| {
+                let runs = tab.holder.is_running();
+                if !runs {
+                    mark(format!("the holder of {} is gone", tab.id));
+                }
+                runs
+            });
+            match ended {
+                Some(status) => break status,
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        };
+        mark("it has ended".into());
+        (status, all.map(|one| one.join().unwrap()).concat())
+    });
     let said = String::from_utf8_lossy(&said).into_owned();
     let selected = selection::read(&install).unwrap();
-    assert_eq!(selected.confirmed() == Slot::B, out.status.success(), "{said}");
+    assert_eq!(selected.confirmed() == Slot::B, status.success(), "{said}");
     // (The tests go on with the version that they have.)
     selection::write(&install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
-    (out.status.success(), said)
+    (status.success(), said, when.into_inner().unwrap())
 }
+const ASKED_TO_END: &str = "the terminals are asked to end";
 
 /// Words that come `seconds` from now, whoever is there to hear them.
 fn later(product: &Product, tab: &Tab, seconds: u32, word: &str) {
@@ -1582,9 +1625,14 @@ fn a_rollback_does_not_wait_for_what_no_program_has_ended() {
     product.type_line(&tabs[1].id, busy);
     product.wait("it is not busy", RECLAIM, || product.text(&tabs[1].id).matches("tick").count() > 3);
     product.kill();
-    let from = Instant::now();
-    let (done, said) = rollback(&product, "ROLLBACK");
-    assert!(done && from.elapsed() < Duration::from_secs(14), "{:?} {said}", from.elapsed());
+    let (done, said, when) = watched_rollback(&product, "ROLLBACK", &tabs);
+    // (Who waits for output that does not come gives it up after 15 s. That
+    // is one wait at one place, before the request or after it: a machine
+    // with much to do can take as long for all of it together.)
+    eprintln!("{when:#?}");
+    let waited = when.windows(2).map(|two| two[1].0.saturating_sub(two[0].0)).max().unwrap();
+    assert!(done && when.iter().any(|(_, what)| what == ASKED_TO_END) && waited < Duration::from_secs(14), "{said}");
+    assert!(!said.contains("cannot be saved") && !said.contains("were not saved"), "{said}");
     product.nothing_is_left(&tabs);
     product.start("");
     product.is_back(&tabs[..1], "last words");

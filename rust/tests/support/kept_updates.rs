@@ -925,9 +925,17 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
             let page = world.attach(&id);
             wait_for("the history", Duration::from_secs(20), || !page.texts.lock().unwrap().is_empty());
             page.say(&json!({ "type": "terminal_reset" }));
-            shows(&page);
+            // (As the page does, it answers every state that it is sent: when
+            // another one follows, the first says nothing any more.)
+            let mut answered = 0;
             wait_for("input to be taken", Duration::from_secs(20), || {
-                page.texts.lock().unwrap().iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
+                let texts = page.texts.lock().unwrap().clone();
+                let states = texts.iter().filter(|t| t.contains(r#""type":"terminal_state""#));
+                for state in states.skip(answered) {
+                    page.say(&serde_json::from_str(state).unwrap());
+                    answered += 1;
+                }
+                texts.iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
             });
         }
         let pages = [world.attach(&id), world.attach(&id)];
