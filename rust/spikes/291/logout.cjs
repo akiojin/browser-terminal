@@ -12,6 +12,9 @@
 //   node logout.cjs disarm <folder>             the test logon, if it is broken off
 //   node logout.cjs clean <folder>              the logon that counts, at the end
 //   node logout.cjs sleep <folder>              one bt over a sleep; a folder of its own
+//   node logout.cjs block <folder>              the test logon on Windows: a sign-out
+//   node logout.cjs called-off <folder>         that is called off, and what came of
+//                                               it; a folder of its own
 //
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
@@ -193,7 +196,7 @@ process.stdin.resume();
       fs.writeFileSync(path.join(double, `${one.name}.command`), `#!/bin/sh\nexec '${node(folder)}' '${path.join(folder, 'logout.cjs')}' open '${folder}' ${one.name}\n`, { mode: 0o755 });
     }
   }
-  for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm']]) {
+  for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm'], ['5', 'block'], ['6', 'called-off']]) {
     if (WINDOWS) fs.writeFileSync(path.join(folder, `${file}.cmd`), `@echo off\r\n"%~dp0node.exe" "%~dp0logout.cjs" ${step} "%~dp0."\r\npause\r\n`);
     else fs.writeFileSync(path.join(folder, `${file}.command`), `#!/bin/sh\ncd "$(dirname "$0")" && '${node(folder)}' logout.cjs ${step} .\n`, { mode: 0o755 });
   }
@@ -211,6 +214,13 @@ const value = (key, name) => spawnSync('reg.exe', ['query', key, '/v', name], { 
 const agent = (one) => path.join(os.homedir(), 'Library', 'LaunchAgents', `${PREFIX}${one.name}.plist`);
 const byLogin = (all) => all.filter((one) => one.name.startsWith('login-'));
 
+/// What is another one after a sign-out and a sign-in of the same user.
+function login() {
+  const now = processes();
+  if (WINDOWS) return now.get(process.pid).logon;
+  return [...now.values()].find((one) => one.name === 'Dock' && one.uid === process.getuid())?.created;
+}
+
 function arm(folder) {
   const { all, made_by } = setup(folder);
   if (os.userInfo().username === made_by) throw new Error('この手順は、試験用のユーザーで行います。何も変えていません。');
@@ -219,13 +229,13 @@ function arm(folder) {
     const wanted = [...Object.keys(settings(folder)).map((name) => [ENVIRONMENT, name]), ...byLogin(all).map((one) => [RUN, PREFIX + one.name])];
     const there = wanted.filter(([key, name]) => value(key, name)).map(([, name]) => name);
     if (there.length) throw new Error(`もう登録があります: ${there.join(', ')}。何も変えていません。`);
-    write(armed(folder), { by: os.userInfo().username });
+    write(armed(folder), { by: os.userInfo().username, login: login() });
     // (Also tells the desktop, so that it is so without another sign-in.)
     for (const [name, text] of Object.entries(settings(folder))) powershell(`[Environment]::SetEnvironmentVariable(${quoted(name)}, ${quoted(text)}, 'User')`);
     for (const one of byLogin(all)) run('reg.exe', ['add', RUN, '/v', PREFIX + one.name, '/t', 'REG_SZ', '/d', `"${entry(one)}" --config "${one.config}"`]);
   } else {
     if (byLogin(all).some((one) => fs.existsSync(agent(one)))) throw new Error('もう登録があります。何も変えていません。');
-    write(armed(folder), { by: os.userInfo().username });
+    write(armed(folder), { by: os.userInfo().username, login: login() });
     fs.mkdirSync(path.dirname(agent(all[0])), { recursive: true });
     const text = (what) => `<string>${what.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
     for (const one of byLogin(all)) {
@@ -251,11 +261,11 @@ function disarm(folder) {
   console.log('登録を取り消しました。');
 }
 
-function begin(folder, one) {
-  // A console of its own, as a person would open it.
+function begin(folder, one, console = true) {
+  // A console of its own, as a person would open it. (Or none.)
   const env = { ...process.env, ...settings(folder) };
   for (const name of ['BROWSER_TERMINAL_SESSION', 'BT_LAUNCH_INSTALL', 'BT_LAUNCH_SLOT']) delete env[name];
-  if (WINDOWS) run('cmd.exe', ['/d', '/s', '/c', `"start "${one.name}" /min "${entry(one, true)}" --config "${one.config}""`], { env, windowsVerbatimArguments: true, stdio: 'ignore' });
+  if (WINDOWS) run('cmd.exe', ['/d', '/s', '/c', `"start "${one.name}" /min "${entry(one, console)}" --config "${one.config}""`], { env, windowsVerbatimArguments: true, stdio: 'ignore' });
   else {
     const said = fs.openSync(path.join(one.dir, 'said.txt'), 'a');
     spawn(entry(one), ['--config', one.config], { env, detached: true, stdio: ['ignore', said, said] }).unref();
@@ -341,6 +351,7 @@ async function start(folder, rehearse) {
   const { all, made_by } = setup(folder);
   const mine = os.userInfo().username === made_by;
   if (mine !== rehearse) throw new Error(mine ? 'この手順は、試験用のユーザーで行います。' : 'the rehearsal is for the logon that counts');
+  if (!rehearse && read(armed(folder)).login === login()) throw new Error('まだサインアウトしていません。いったんサインアウトして、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。');
   const ready = path.join(folder, 'ready.json');
   if (fs.existsSync(ready) || all.some((one) => one.name !== 'counts' && fs.existsSync(path.join(one.dir, 'prints.json')))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   let used = all.filter((one) => one.name !== 'counts');
@@ -472,7 +483,8 @@ async function counted(folder, all, own, product) {
   await until('quit@<pid>, which this build has to know', 30, () => !processes().has(tried));
   begin(folder, own);
   await until('the bt of this logon', 60, () => host(own));
-  const stays = snapshot(processes(), own, await fill(folder, own));
+  const kept = await fill(folder, own);
+  const stays = snapshot(processes(), own, kept);
   console.log('数える側の用意ができました。試験用のログオンの準備を待っています（最長 60 分）。');
   const { witness, targets: told, rehearse } = await until('the test logon', 3600, () => {
     try { return read(path.join(folder, 'ready.json')); } catch { return null; }
@@ -572,7 +584,8 @@ async function sleep(folder) {
   try {
     begin(folder, own);
     await until('the bt of this logon', 60, () => host(own));
-    const stays = snapshot(processes(), own, await fill(folder, own));
+    const kept = await fill(folder, own);
+    const stays = snapshot(processes(), own, kept);
     console.log('準備ができました。PC をスリープして、1 分以上たってから復帰してください（最長 30 分待ちます）。');
     let slept = 0;
     for (let last = Date.now(), end = last + 1800e3; !slept; last = Date.now()) {
@@ -604,6 +617,93 @@ async function sleep(folder) {
   }
 }
 
+// --- a sign-out that is called off (BT-005 FR-22) -------------------------------
+// Windows asks and ends one program after the other, so that some may have gone
+// before one says no: also a bt, or what runs in a tab. Holders are asked last.
+const NAMES = ['before', 'after'];
+const askedFile = (folder, name) => path.join(folder, `${name}.asked`);
+const windowsOnly = (made_by, rehearse) => {
+  if (!WINDOWS) throw new Error('only on Windows');
+  if ((os.userInfo().username === made_by) !== rehearse) throw new Error(rehearse ? 'the rehearsal is for the logon that prepared it' : 'この手順は、試験用のユーザーで行います。');
+};
+/// A window that says no. Each notes that it was asked. The last one, which is
+/// still there when the sign-out has been called off, opens the second half.
+function blocker(folder, name) {
+  const asked = askedFile(folder, name);
+  const next = name !== NAMES.at(-1) ? '' : `Add-Type -Namespace Bt -Name User -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);'; $script:quiet=0; $t=New-Object Windows.Forms.Timer; $t.Interval=1000; $t.add_Tick({ if (((Test-Path -LiteralPath ${quoted(askedFile(folder, NAMES[0]))}) -or (Test-Path -LiteralPath ${quoted(asked)})) -and [Bt.User]::GetSystemMetrics(0x2000) -eq 0) { $script:quiet++ } else { $script:quiet=0 }; if ($script:quiet -eq 5) { Start-Process -FilePath ${quoted(path.join(folder, '6.cmd'))} } }); $t.Start(); `;
+  const text = `Add-Type -AssemblyName System.Windows.Forms; $f=New-Object Windows.Forms.Form; $f.Text='bt291 stop'; $f.Width=360; $f.Height=120; $f.add_FormClosing({ if ($_.CloseReason -eq 'WindowsShutDown') { [IO.File]::WriteAllText(${quoted(asked)}, 'asked') }; $_.Cancel=$true }); ${next}[Windows.Forms.Application]::Run($f)`;
+  const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')], { detached: true, stdio: 'ignore' });
+  child.unref();
+  return child.pid;
+}
+const calledOff = (folder) => path.join(folder, 'called-off.json');
+async function block(folder, rehearse) {
+  const { all, made_by } = setup(folder);
+  windowsOnly(made_by, rehearse);
+  const one = all.find((one) => one.name === 'explorer-serving');
+  if (fs.existsSync(calledOff(folder)) || fs.existsSync(path.join(one.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  // One that is there before bt is, and one that comes after it.
+  const blockers = [blocker(folder, NAMES[0])];
+  await pause(3000);
+  begin(folder, one, false);
+  await until('bt', 60, () => host(one));
+  const kept = await fill(folder, one);
+  const its = snapshot(processes(), one, kept);
+  blockers.push(blocker(folder, NAMES[1]));
+  await pause(4000);
+  const now = processes();
+  const windows = blockers.map((pid) => now.get(pid)).filter(Boolean);
+  if (windows.length !== 2) throw new Error('止める窓が開きません');
+  write(calledOff(folder), { its, windows });
+  if (rehearse) return fs.writeFileSync(askedFile(folder, NAMES[0]), 'rehearsed');
+  console.log('\n準備ができました。サインアウトを選び、「アプリがサインアウトを妨げています」の画面で「キャンセル」を押してください。\n戻ると、10 秒ほどで新しい窓が開いて結果が出ます。開かなければ、同じフォルダーの 6.cmd を開いてください。');
+}
+async function after(folder) {
+  const { all, made_by } = setup(folder);
+  windowsOnly(made_by, os.userInfo().username === made_by);
+  const rehearsed = os.userInfo().username === made_by;
+  if (fs.existsSync(path.join(folder, 'result.json')) || fs.existsSync(path.join(folder, 'looking'))) throw new Error('もう確かめています。先に開いた窓を見てください');
+  const one = all.find((one) => one.name === 'explorer-serving');
+  const { its, windows } = read(calledOff(folder));
+  const asked = NAMES.filter((name) => fs.existsSync(askedFile(folder, name)));
+  if (!asked.length) throw new Error('サインアウトがまだ頼まれていません。サインアウトを選んで、キャンセルしてから、もう一度開いてください');
+  fs.writeFileSync(path.join(folder, 'looking'), '');
+  const began = Date.now();
+  let now = processes();
+  const there = (role) => its.filter((one) => one.role === role && runs(now, one)).length;
+  const left = Object.fromEntries(['host', 'holder', 'shell', 'program'].map((role) => [role, there(role)]));
+  const wrong = [];
+  // (This runs, so the login goes on.)
+  if (notesOf(one, 'login-end').some((note) => note.ended)) wrong.push('保持側が、ログインが終わったと思った');
+  if (left.holder < left.shell) wrong.push('保持側だけが消えた');
+  if (!left.host) begin(folder, one, false);
+  let took = {};
+  try {
+    await until('bt to answer', 60, () => host(one));
+    const tabs = async () => (await ask(one, 'GET', '/sessions'))?.body ?? [];
+    const alive = async () => (await tabs()).filter((tab) => tab.alive).length;
+    await until('the tabs that go on', 30, async () => (await alive()) >= left.shell);
+    const from = Date.now();
+    const tab = (await ask(one, 'POST', '/api/sessions', { name: 'new', profile: 'quiet' }))?.body;
+    if (!tab?.id) throw new Error('新しいタブが開かない');
+    took.open = Date.now() - from;
+    await pause(5000);
+    const typed = Date.now();
+    await ask(one, 'POST', '/api/exec', { session: tab.id, expected_session: tab.id, expected_name: tab.user_name ?? tab.name ?? 'new', command: 'exit' });
+    await until('a tab to close on "exit"', 15, async () => !(await tabs()).some((other) => other.id === tab.id));
+    took.exit = Date.now() - typed;
+  } catch (e) { wrong.push(e.message); }
+  now = processes();
+  for (const window of windows) if (runs(now, window)) process.kill(window.pid);
+  const pid = await host(one);
+  if (pid) fs.appendFileSync(picks(folder), `quit@${pid}\n`);
+  await until('bt to end', 60, async () => !(await host(one))).catch((e) => wrong.push(e.message));
+  const passed = !wrong.length;
+  write(path.join(folder, 'result.json'), { called_off: !rehearsed, rehearse: rehearsed, passed, wrong, asked, asked_before_s: asked.map((name) => Math.round((began - fs.statSync(askedFile(folder, name)).mtimeMs) / 1000)), left, took, system: `${process.platform} ${os.release()}`, at: new Date().toISOString() });
+  console.log(`\nサインアウトの取り消し: ${rehearsed ? '（予行）' : ''}${passed ? '合格' : `不合格（${wrong.join('、')}）`}\n残っていた物: bt ${left.host}、保持側 ${left.holder}/2、シェル ${left.shell}/2、プログラム ${left.program}/4。新しいタブ ${took.open ?? '?'} ms、exit で閉じるまで ${took.exit ?? '?'} ms${rehearsed ? '' : '\nこの文を伝えてから、サインアウトしてください。'}`);
+  process.exitCode = passed ? 0 : 1;
+}
+
 async function clean(folder) {
   const { all, made_by } = setup(folder);
   if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
@@ -622,11 +722,11 @@ async function clean(folder) {
 }
 
 const [step, where, more] = process.argv.slice(2);
-const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean, sleep,
+const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
-  console.error('node logout.cjs prepare|arm|start|disarm|count|clean|sleep <folder>');
+  console.error('node logout.cjs prepare|arm|start|disarm|count|clean|sleep|block|called-off <folder>');
   process.exit(2);
 }
 Promise.resolve().then(() => steps[step](path.resolve(where))).catch((e) => {
