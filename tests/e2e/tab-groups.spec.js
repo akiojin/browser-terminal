@@ -320,7 +320,7 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   // Named and coloured from its heading, as any group. The item is the
   // first, and says "Rename": that is the word it is looked for by.
   await chip(page, "default").click({ button: "right" });
-  await expect(page.locator("#tabmenu [data-item]").first()).toHaveText("Rename group…");
+  await expect(page.locator("#tabmenu button").first()).toHaveText("Rename group…");
   await menu(page, "rename").click();
   await expect(page.locator("#tabs .tginput")).toBeFocused();
   await page.keyboard.press("ControlOrMeta+A");
