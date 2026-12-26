@@ -9,6 +9,7 @@
 //   node logout.cjs arm <folder>                the test logon; then sign out
 //   node logout.cjs start <folder>              the test logon, signed in again
 //   node logout.cjs count <folder>              the logon that counts, meanwhile
+//   node logout.cjs judge <folder>              the same again, without a sign-out
 //   node logout.cjs disarm <folder>             the test logon, if it is broken off
 //   node logout.cjs clean <folder>              the logon that counts, at the end
 //   node logout.cjs sleep <folder>              one bt over a sleep; a folder of its own
@@ -351,6 +352,17 @@ function snapshot(all, one, found) {
 // a prompt's helper) may come and go; if it is there, it has to go as well.
 const strict = (one) => one.role !== 'other';
 
+/// Two at once would make their tabs in the same installs. (It was opened twice
+/// on a Mac.)
+function once(folder) {
+  try {
+    fs.writeFileSync(path.join(folder, 'begun'), `${process.pid}`, { flag: 'wx' });
+  } catch (e) {
+    if (e.code !== 'EEXIST') throw e;
+    throw new Error('もう始めています。先に開いた窓をそのまま使ってください（その窓が止まっているときは、新しく用意します）。ここでは何も始めていません。');
+  }
+}
+
 async function start(folder, rehearse) {
   const { all, made_by } = setup(folder);
   const mine = os.userInfo().username === made_by;
@@ -359,6 +371,7 @@ async function start(folder, rehearse) {
   if (here && read(armed(folder)).login === here) throw new Error(`まだ${OUT}していません。いったん${OUT}して、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。`);
   const ready = path.join(folder, 'ready.json');
   if (fs.existsSync(ready) || all.some((one) => one.name !== 'counts' && fs.existsSync(path.join(one.dir, 'prints.json')))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  once(folder);
   let used = all.filter((one) => one.name !== 'counts');
   if (rehearse) used = used.filter((one) => one.name.startsWith('console-') || one.name === UPDATING);
   else {
@@ -555,27 +568,78 @@ async function counted(folder, all, own, product) {
   try { elsewhere = read(path.join(folder, 'pipes.json')); } catch {}
   const after = attempts(pipes);
   const refused = !WINDOWS ? null : pipes.every((name) => (rehearse ? MAY : MAY_NOT).includes(elsewhere[name]) && MAY.includes(after[name]));
-  const rows = names.map((of) => {
-    const one = all.find((one) => one.name === of);
-    // (Where the host had time to end everything, the folder has gone.)
-    let notes;
-    try { notes = notesOf(one, 'login-end'); } catch (e) { notes = [{ unreadable: e.message }]; }
-    const none = looks.find((look, i) => looks.slice(i).every((later) => !later.left.some((one) => one.of === of)));
-    const heard = !of.endsWith('-killed') || (notes.length === 2 && notes.every((note) => note.ended));
+  const seen = names.map((of) => ({ of, processes: targets.filter((one) => one.of === of).length,
     // Gone long before the logon was: somebody closed it, and not the sign-out.
-    const early = !rehearse && from - whole.get(of) > 20000;
-    return { of, ended_before_the_sign_out: early, processes: targets.filter((one) => one.of === of).length, nothing_left_after: none?.second ?? null, came_back: back.has(of), notes, passed: Boolean(none) && !early && !back.has(of) && heard };
-  });
+    ended_before_the_sign_out: !rehearse && from - whole.get(of) > 20000, whole_until: Math.round((whole.get(of) - from) / 100) / 10, came_back: back.has(of) }));
+  const rows = judged(all, seen, targets, looks);
   // Of the logon that has gone nothing may be there at the last look.
   const stray = rehearse ? [] : (looks.at(-1).strangers ?? []).filter((one) => one.logon === witness.logon);
   const passed = !stray.length && refused !== false && rows.length === (rehearse ? 4 : 10) && rows.every((row) => row.passed) && goesOn === true;
   const result = { rehearse, passed, the_other_logon_goes_on: goesOn, pipes_refused: rehearse ? null : refused, pipes: { from_there: elsewhere, after }, product, system: `${process.platform} ${os.release()}`, at: new Date().toISOString(), rows, looks, strangers: [...strangers.values()], update: lastLines(all) };
   write(path.join(folder, 'result.json'), result);
-  for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  ${row.nothing_left_after === null ? '60 秒たっても残っている' : `${row.nothing_left_after} 秒までに残り 0`}${row.ended_before_the_sign_out ? '  サインアウトの前に終わっていた' : ''}${row.came_back ? '  bt が戻った' : ''}`);
+  tell(rows);
   if (strangers.size) console.log(`あとから始まった bt のプロセス: ${[...strangers.values()].map((one) => `${one.name} ${one.pid}（親 ${one.parent}）`).join(', ')}${stray.length ? '。サインアウトしたログオンに残っている物がある: 不合格' : '（最後まで残った物は、サインアウトしたログオンにはない）'}`);
   if (WINDOWS) console.log(`別のログオンからの接続: ${rehearse ? (refused ? '（予行。同じログオンからは開ける）' : '予行なのに開けない') : refused ? '断られた' : '断られていない、または確かめられない'}`);
   console.log(`別のログオンの席: ${goesOn ? '続いている' : '続いていない'}\n全体: ${rehearse ? '（予行）' : ''}${passed ? '合格' : '不合格'}`);
   process.exitCode = passed ? 0 : 1;
+}
+
+/// What it comes to, install by install.
+function judged(all, seen, targets, looks) {
+  const rows = seen.map((row) => {
+    const one = all.find((one) => one.name === row.of);
+    // (Where the host had time to end everything, the folder has gone.)
+    let notes;
+    try { notes = notesOf(one, 'login-end'); } catch (e) { notes = [{ unreadable: e.message }]; }
+    const none = looks.find((look, i) => looks.slice(i).every((later) => !later.left.some((one) => one.of === row.of)));
+    // The holders were seen without any bt, and have written down that they
+    // heard of the end and ended everything themselves.
+    const roles = targets.filter((one) => one.of === row.of).map((one) => one.role);
+    const alone = !roles.includes('host') && !roles.includes('next') || looks.some((look) => {
+      const left = look.left.filter((one) => one.of === row.of).map((one) => one.role);
+      return !look.not_seen && left.filter((role) => role === 'holder').length === 2 && !left.includes('host') && !left.includes('next');
+    });
+    const reaped = notes.length === 2 && notes.every((note) => note.ended?.reaped === true);
+    // Both tabs are open ones for the next bt: nobody has closed them.
+    let tabs;
+    try { tabs = read(path.join(one.data, 'sessions.index.json')).sessions.filter((tab) => tab.alive).map((tab) => tab.name).sort(); } catch (e) { tabs = [e.message]; }
+    // The seats whose holders have written nothing of an end.
+    const area = path.join(one.data, 'pty-supervisor');
+    let silent = 0;
+    try { silent = fs.readdirSync(area).filter((seat) => /^[0-9a-f]{8}$/.test(seat) && !fs.existsSync(path.join(area, seat, 'login-end'))).length; } catch {}
+    return { ...row, nothing_left_after: none?.second ?? null, notes, silent, by_the_holders_alone: alone && reaped, tabs };
+  });
+  // Until when holders that end by themselves were seen, in this same logout.
+  const until = Math.max(-1, ...rows.filter((row) => row.by_the_holders_alone).flatMap((row) =>
+    looks.filter((look) => !look.not_seen && look.left.filter((one) => one.of === row.of && one.role === 'holder').length === 2).map((look) => look.second)));
+  return rows.map((row) => {
+    // Without a bt it has to be seen that the holders do it. A Mac can be
+    // faster: it kills them before they hear of the end, and nobody writes
+    // anything down. Then others still have to be there, whose holders have
+    // not heard of it either and do it later. (Whoever goes only when those go
+    // may have heard, and failed. And whoever went seconds before the logon
+    // was not ended by its end.)
+    row.the_system_was_first = MAC && row.of.endsWith('-killed') && !row.notes.length && row.silent === 2 && !(row.whole_until < -5) && row.nothing_left_after !== null && row.nothing_left_after <= until;
+    const heard = !row.of.endsWith('-killed') || (row.notes.length === 2 && row.notes.every((note) => note.ended)) || row.the_system_was_first;
+    return { ...row, passed: row.nothing_left_after !== null && !row.ended_before_the_sign_out && !row.came_back && row.tabs.join() === 'prints,waits' && heard };
+  });
+}
+
+/// A sign-out that was counted is judged again, from what was seen then and
+/// what is still in the folder. Nothing of that is changed.
+function judge(folder) {
+  const { all } = setup(folder);
+  const result = read(path.join(folder, 'result.json'));
+  const { targets, looks, witness } = read(path.join(folder, 'looks.json'));
+  const rows = judged(all, result.rows.map(({ of, processes, ended_before_the_sign_out, whole_until, came_back }) => ({ of, processes, ended_before_the_sign_out, whole_until, came_back })), targets, looks);
+  tell(rows);
+  const stray = result.rehearse ? [] : (looks.at(-1).strangers ?? []).filter((one) => one.logon === witness.logon);
+  const passed = !stray.length && result.pipes_refused !== false && result.the_other_logon_goes_on === true && rows.length === (result.rehearse ? 4 : 10) && rows.every((row) => row.passed);
+  console.log(`全体: ${result.rehearse ? '（予行）' : ''}${passed ? '合格' : '不合格'}（${result.at} の結果の、判定のやり直し）`);
+  process.exitCode = passed ? 0 : 1;
+}
+function tell(rows) {
+  for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  ${row.nothing_left_after === null ? '60 秒たっても残っている' : `${row.nothing_left_after} 秒までに残り 0`}${row.by_the_holders_alone ? '  保持側だけで片付けた' : ''}${row.the_system_was_first ? '  macOS が先に終わらせた' : ''}${row.tabs.join() === 'prints,waits' ? '' : `  タブが残っていない（${row.tabs}）`}${row.ended_before_the_sign_out ? '  サインアウトの前に終わっていた' : ''}${row.came_back ? '  bt が戻った' : ''}`);
 }
 
 /// The machine sleeps once and wakes, and everything goes on.
@@ -681,6 +745,7 @@ async function block(folder, rehearse) {
   testLogon(made_by, rehearse);
   const one = all.find((one) => one.name === 'explorer-serving');
   if (fs.existsSync(calledOff(folder)) || fs.existsSync(path.join(one.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  once(folder);
   // One that is there before bt is, and one that comes after it.
   const blockers = WINDOWS ? [blocker(folder, NAMES[0])] : [];
   try { await blocks(folder, one, blockers, rehearse); } catch (e) {
@@ -774,8 +839,14 @@ async function clean(folder) {
   for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
   const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
   const more = fs.existsSync(calledOff(folder)) ? read(calledOff(folder)) : { its: [], windows: [] };
-  const now = processes();
-  const left = [...targets, ...more.its, ...more.windows].filter((one) => runs(now, one));
+  const those = [...targets, ...more.its, ...more.windows];
+  const still = () => { const now = processes(); return those.filter((one) => runs(now, one)); };
+  // (A bt that has just been told to quit answers no more, and still saves and
+  // waits for what its terminals ran: up to 15 s.)
+  const from = Date.now();
+  await until('all to end', 30, () => !still().length).catch(() => {});
+  if (Date.now() - from > 2000) console.log(`${Math.round((Date.now() - from) / 1000)} 秒待ちました。`);
+  const left = still();
   // (It ends nothing: that is for a person to decide.)
   if (left.length) throw new Error(`still there: ${left.map((one) => `${one.of} ${one.role} ${one.pid}`).join(', ')}`);
   const kept = path.join(os.homedir(), `bt291-logout-${new Date().toISOString().replaceAll(/[:.]/g, '-')}.json`);
@@ -786,7 +857,7 @@ async function clean(folder) {
 }
 
 const [step, where, more] = process.argv.slice(2);
-const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
+const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, judge, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
