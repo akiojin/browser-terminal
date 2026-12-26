@@ -194,6 +194,7 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
         }
     }
     build::die_at("predecessor:before-permit");
+    trial::wait_at_until(&plan.install, "predecessor:before-permit", asked);
 
     // The permit: this process's last act. It goes into the record first —
     // a permit that cannot be recorded is not issued.

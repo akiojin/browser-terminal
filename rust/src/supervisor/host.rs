@@ -218,12 +218,25 @@ impl Backend {
 /// As a shell of this process would have it: a holder has only the few
 /// variables that it needs itself.
 fn with_environment(spec: &SpawnSpec) -> SpawnSpec {
+    let own = std::env::vars_os().filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)));
+    merged(own, spec)
+}
+
+/// `own`, without what the shell is not to have and what `spec` sets itself.
+/// Each name is there once: which of two a shell sees is up to the system,
+/// and Windows takes the first.
+fn merged(own: impl Iterator<Item = (String, String)>, spec: &SpawnSpec) -> SpawnSpec {
+    let same = |a: &str, b: &str| if cfg!(windows) { a.to_uppercase() == b.to_uppercase() } else { a == b };
     let mut spec = spec.clone();
-    let own = std::env::vars_os().filter_map(|(name, value)| {
-        let (name, value) = (name.into_string().ok()?, value.into_string().ok()?);
-        (!NOT_INHERITED.contains(&name.as_str())).then_some((name, value))
-    });
-    spec.env = own.chain(std::mem::take(&mut spec.env)).collect();
+    let mut env: Vec<_> = own
+        .filter(|(name, _)| {
+            !NOT_INHERITED.iter().any(|other| same(name, other))
+                && !spec.unset.iter().any(|other| same(name, other))
+                && !spec.env.iter().any(|(other, _)| same(name, other))
+        })
+        .collect();
+    env.append(&mut spec.env);
+    spec.env = env;
     spec
 }
 
@@ -935,5 +948,29 @@ impl Pty for Kept {
     }
     fn retained(&self) -> Option<Arc<dyn Retained>> {
         Some(self.seat.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_tab_sets_and_takes_away_wins_over_what_bt_has() {
+        let pairs = |all: &[(&str, &str)]| -> Vec<(String, String)> { all.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() };
+        let spec = SpawnSpec {
+            program: "shell".into(),
+            args: vec![],
+            cwd: PathBuf::from("."),
+            env: pairs(&[("TERM", "xterm-256color"), ("BROWSER_TERMINAL_SESSION", "own")]),
+            unset: vec!["GONE".into()],
+            cols: 80,
+            rows: 24,
+        };
+        let own = pairs(&[("A", "1"), ("BROWSER_TERMINAL_SESSION", "outer"), ("GONE", "x"), ("NO_COLOR", "1"), ("Term", "dumb"), ("Gone", "y")]);
+        let got = merged(own.into_iter(), &spec).env;
+        // (Names of other letters are others, but not on Windows.)
+        let others = if cfg!(windows) { pairs(&[("A", "1")]) } else { pairs(&[("A", "1"), ("Term", "dumb"), ("Gone", "y")]) };
+        assert_eq!(got, [others, spec.env].concat());
     }
 }

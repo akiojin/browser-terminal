@@ -112,6 +112,10 @@ impl Product {
                 .env("USERPROFILE", &self.dir)
                 .env("BT_NO_TRAY", "1")
                 .env("BT_KEPT_TEST", "from the server")
+                // (As where bt is started in a tab of another bt.)
+                .env("BROWSER_TERMINAL_SESSION", "outer")
+                .env("TERM", "dumb")
+                .env("BT_KEPT_GONE", "still-there")
                 .env("BT_DEBUG_KEEP_TERMINALS", if self.kept { "1" } else { "0" })
                 .env("BT_DEBUG_WATCH_LOGIN", if self.watch { "1" } else { "0" })
                 .stdin(Stdio::null())
@@ -474,6 +478,36 @@ fn image_and_command(product: &Product, id: &str, page: &Page) {
         let all = product.json("GET", &commands, "").to_string();
         all.contains("false") && all.contains("1")
     });
+}
+
+/// What a profile sets wins over what bt itself was started with, and what it
+/// takes away is not there (BT-011).
+fn a_profile_settles(product: &Product) {
+    let profile = r#"{"revision":0,"id":null,"name":"Own","unset":["BT_KEPT_GONE"],
+        "env":[{"name":"BT_KEPT_TEST","value":"from-the-profile","mode":"private"}]}"#;
+    product.json("POST", "/profiles", profile);
+    let made = product.json("POST", "/api/sessions", r#"{"profile":"Own"}"#);
+    let id = made["id"].as_str().unwrap().to_owned();
+    product.wait("no shell", || !product.kept || product.begun(&id));
+    let (line, says) = if cfg!(windows) {
+        ("echo \"<$env:BT_KEPT_TEST|$env:BT_KEPT_GONE|$env:TERM|$env:BROWSER_TERMINAL_SESSION>\"", format!("<from-the-profile||xterm-256color|{id}>"))
+    } else {
+        ("echo \"<$BT_KEPT_TEST|$BT_KEPT_GONE|$TERM|$BROWSER_TERMINAL_SESSION>\"", format!("<from-the-profile||xterm-256color|{id}>"))
+    };
+    product.type_line(&id, line);
+    product.wait(&says, || product.text(&id).contains(&says));
+    let _ = product.call("DELETE", &format!("/sessions/{id}"), "");
+    product.nothing_is_left();
+}
+
+#[test]
+fn a_profile_settles_what_a_kept_tab_has() {
+    a_profile_settles(&Product::new(true));
+}
+
+#[test]
+fn a_profile_settles_what_a_tab_without_a_holder_has() {
+    a_profile_settles(&Product::new(false));
 }
 
 #[test]
