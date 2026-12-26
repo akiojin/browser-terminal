@@ -123,11 +123,16 @@ fn command(cli: &str) -> String {
             let mut all = format!("{} --ask-for-approval never --sandbox workspace-write --model '{}'", program(cli), model());
             let off = [
                 "notify=[]", "features.hooks=false", "features.apps=false", "features.remote_plugin=false",
-                "features.memories=false", "features.multi_agent=false", "web_search=disabled",
+                "features.memories=false", "features.external_agent_memory_import=false", "features.multi_agent=false", "web_search=disabled",
                 "sandbox_workspace_write.network_access=false", "project_doc_max_bytes=0", "check_for_update_on_startup=false",
             ];
             let servers = servers("").into_iter().map(|name| format!("mcp_servers.{name}.enabled=false"));
-            for set in off.into_iter().map(String::from).chain(servers) {
+            // (Any of these also keeps it from the server in the background that
+            // all the Codex of a user share: what it runs is below itself.)
+            // Windows has no sandbox until one is chosen. The other kind asks for
+            // an administrator, and the answer would stay in its settings.
+            let sandbox = cfg!(windows).then(|| "windows.sandbox=unelevated".to_owned());
+            for set in off.into_iter().map(String::from).chain(sandbox).chain(servers) {
                 all.push_str(&format!(" -c '{set}'"));
             }
             all
