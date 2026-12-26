@@ -648,11 +648,11 @@ fn the_server_that_other_tabs_use_stays() {
     let dir = std::env::temp_dir().join(format!("bt-shared-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     // (bash takes the first word for its script, whatever it is called itself.)
-    std::fs::write(dir.join("app-server"), "trap '' HUP\nsleep 600 &\necho \"<$$><$!>\"\nwait\n").unwrap();
-    let start = |listen: &str| {
-        format!("perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); exec {{\"/bin/bash\"}} \"/x/codex\", \"app-server\", \"--listen\", \"{listen}\" }} sleep 600' & sleep 1; ")
+    std::fs::write(dir.join("app-server"), "trap '' HUP\nsleep 600 &\necho \"<$$><$!>\"\n: > up$$\nwait\n").unwrap();
+    let start = |listen: &str, up: usize| {
+        format!("perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); exec {{\"/bin/bash\"}} \"/x/codex\", \"app-server\", \"--listen\", \"{listen}\" }} sleep 600' & while [ $(ls | grep -c up) -lt {up} ]; do sleep 0.1; done; ")
     };
-    let script = format!("cd '{}'; {}{}echo all up; while :; do sleep 1; done", dir.display(), start("unix://"), start("stdio://"));
+    let script = format!("cd '{}'; {}{}echo all up; while :; do sleep 1; done", dir.display(), start("unix://", 1), start("stdio://", 2));
     let (pty, end, _rx, pids) = kept(&script, 4);
     let _left: Vec<_> = pids.iter().map(|pid| KillOnDrop(*pid)).collect();
     assert_eq!(end().unwrap(), Vec::<u32>::new());
