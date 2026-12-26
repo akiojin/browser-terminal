@@ -1660,7 +1660,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             // after: that is all (BT-002 FR-49).
             let mut picked = || std::iter::from_fn(|| resident.picks.try_recv().ok()).any(|pick| pick == ItemId::Quit);
             let asked = trial_asked.load(Ordering::Acquire) || heard.is_asked() || picked();
-            let brings_back = predecessor_gone && !supervisor::login::is_ending() && !(asked && !goes_on_after_all(&area));
+            let brings_back = predecessor_gone && !supervisor::login_is_ending() && !(asked && !goes_on_after_all(&area));
             if let Some(installed) = &installed {
                 trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
                 if why == trial::ASKED_TO_END {

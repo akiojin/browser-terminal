@@ -103,6 +103,14 @@ pub fn anything_goes_on(area: &Path) -> bool {
     anything_kept(area) && !quit() && !over()
 }
 
+/// The system is ending this login, where it can be asked (Windows).
+pub fn login_is_ending() -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    return login::is_ending();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
 /// Ready and Commit must both reject unknown state in the real store. Who
 /// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {
