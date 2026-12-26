@@ -774,8 +774,14 @@ async function clean(folder) {
   for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
   const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
   const more = fs.existsSync(calledOff(folder)) ? read(calledOff(folder)) : { its: [], windows: [] };
-  const now = processes();
-  const left = [...targets, ...more.its, ...more.windows].filter((one) => runs(now, one));
+  const those = [...targets, ...more.its, ...more.windows];
+  const still = () => { const now = processes(); return those.filter((one) => runs(now, one)); };
+  // (A bt that has just been told to quit answers no more, and still saves and
+  // waits for what its terminals ran: up to 15 s.)
+  const from = Date.now();
+  await until('all to end', 30, () => !still().length).catch(() => {});
+  if (Date.now() - from > 2000) console.log(`${Math.round((Date.now() - from) / 1000)} 秒待ちました。`);
+  const left = still();
   // (It ends nothing: that is for a person to decide.)
   if (left.length) throw new Error(`still there: ${left.map((one) => `${one.of} ${one.role} ${one.pid}`).join(', ')}`);
   const kept = path.join(os.homedir(), `bt291-logout-${new Date().toISOString().replaceAll(/[:.]/g, '-')}.json`);
