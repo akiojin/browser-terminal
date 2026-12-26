@@ -30,7 +30,7 @@ GitHub の検査と、実機の上で機械だけで進む。
 #### 本人の PC で何が動くか
 
 - **使うアカウント**は、そのログオンでサインイン済みの Claude Code と Codex。`ANTHROPIC`、`CLAUDE`、`OPENAI`、`CODEX` で始まる環境変数が（`CODEX_HOME` のほかに）1 つでもあれば、名前を出して、始めずに止まる（キーに課金されたり、別の接続先や設定で動いたりするため）。**試験の環境だけでなく、bt のタブの中でも**、CLI を始める直前に確かめる。タブのシェルは本人の起動ファイル（`.zshrc`、`$PROFILE` など）を読み、そこで設定した値が勝つからである。`CODEX_HOME` は、試験と同じ値かも見る。キーの値は、どこにも書かない。
-- **利用枠を使う。** 量は測っていない。1 回の試験で 10〜20 回のやり取り、12 回で 100〜250 回ほどと見ている。枠を超えると追加料金になる設定なら、費用が出る。**モデル（`BT_ACCEPT_MODEL`）と回数を持ち主に確かめてから始める。** 途中で失敗したら、次の回へ進まずに止まる。
+- **利用枠を使う。** 量は測っていない。1 回の試験で 10〜20 回のやり取り、12 回で 100〜250 回ほどと見ている。枠を超えると追加料金になる設定なら、費用が出る。**モデル（`BT_ACCEPT_MODEL`）と回数を持ち主に確かめてから始める。** 合格しない回があれば、次の回へ進まずに止まる。
 - **本人の設定は使わない。** Claude Code は `--safe-mode --setting-sources= --strict-mcp-config` で、フック、MCP、CLAUDE.md、プラグイン、設定にある許可を外す。動かせる道具は Bash だけで、許してあるのは頼まれた 1 つのコマンドだけである（読むだけの一部のコマンドは、Claude Code が自分の判断で聞かずに動かすことがある）。Codex は、**この試験専用の `CODEX_HOME`** で動かし、本人の `~/.codex`（設定、フック、`notify`、MCP、プラグイン、AGENTS.md）を初めから読ませない。その上で同じものを `-c` でも切る。会社などが機械全体に入れた設定は、どちらも外れない。
 - **Codex は、作業フォルダーの中ならどのコマンドも聞かずに動かす**（`--ask-for-approval never --sandbox workspace-write`）。書けるのはそのフォルダーと一時フォルダーだけで（専用の `CODEX_HOME` に、書ける場所を足す設定がないため）、ネットワークは使えない。
 - CLI のセッションの記録とシェルの履歴に、打った行が残る。普段使いの bt には触れない。
@@ -76,6 +76,18 @@ cargo test --locked --features supervisor-lab --test update_e2e a_real_cli_goes 
 ```
 
 PowerShell では `$env:BT_ACCEPT_CLI = 'claude'` のように書く。Windows は、出力先を C: の短いパスにする。
+
+設定と窓を開く所までを 1 行で行う道具もある（`rust/spikes/291` で。書いたコマンドを普通のターミナルの窓で動かし、結果を短く出す）。`<フォルダー>` は試験専用の、git リポジトリの外の短いパス。
+
+```sh
+node real-cli.cjs <フォルダー> claude check <モデル>   # 4 と同じ。モデルは呼ばない
+node real-cli.cjs <フォルダー> claude look            # 5 の窓を開く。見るのは人
+node real-cli.cjs <フォルダー> claude run 1           # 引き継ぎ 1 回だけ
+node real-cli.cjs <フォルダー> claude run 6           # 引き継ぎ 3 回と強制終了 3 回
+node real-cli.cjs <フォルダー> claude report          # ここまでの記録
+```
+
+Codex は `check` のあとに `login`（本人がサインインする）、もう一度 `check`、`look`、`check`、`run 1`。使った枠を見てから `run 6`。終わったら `logout`（試験専用の置き場からだけ）。どちらも、1 回でも合格しなければ、そこで止まる。
 
 1 回につき `results.jsonl` に、始めた行（コミット、bt と CLI の版、OS のビルド、始めたコマンド）と結果の行、画面の写真 4 枚、文字の記録が残る。**結果の 12 行すべてが `"counts": true, "passed": true`** で、途中で失敗した行も、始めたきりの行もないこと。やり直したときは、その前の分も記録に残す。写真で、列数を変えたあとに同じ行が重なっていないかを人が見る。`BT_ACCEPT_CLI=stand-in`、`BT_ACCEPT_COMMAND`、`BT_ACCEPT_PAGE=0` は試験そのものの確認用で、合格に数えない。`BT_ACCEPT_PAGE=0` では、ページの 3 項目（`same_document_came_back`、`the_page_shows_what_came_meanwhile`、`answers_to_new_input`）は `null`（見ていない）になる。
 

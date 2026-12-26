@@ -819,7 +819,6 @@ fn a_real_cli_goes_on_without_its_host() {
         writeln!(file.unwrap(), "{line}").unwrap();
     };
     let about = about(&cli);
-    let mut failed = 0;
     let only = setting("BT_ACCEPT_WAY");
     let ways = ["handover", "lost"].into_iter();
     for way in ways.filter(|way| only.as_deref().is_none_or(|o| o == *way)) {
@@ -828,18 +827,18 @@ fn a_real_cli_goes_on_without_its_host() {
             let run = std::panic::AssertUnwindSafe(|| run(&cli, way, n, &out));
             match std::panic::catch_unwind(run) {
                 Ok(result) => {
-                    failed += usize::from(result["passed"] != true);
+                    let passed = result["passed"] == true;
                     record(result);
+                    // (No more of them: each costs something.)
+                    assert!(passed, "see {}", out.display());
                 }
                 Err(why) => {
                     let said = why.downcast_ref::<String>().cloned();
                     let said = said.or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string()));
                     record(json!({"cli": cli, "way": way, "n": n, "counts": counts(&cli), "passed": false, "broken_off": said}));
-                    // (No more of them: each costs something.)
                     std::panic::resume_unwind(why);
                 }
             }
         }
     }
-    assert_eq!(failed, 0, "see {}", out.display());
 }
