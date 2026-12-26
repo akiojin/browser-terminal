@@ -18,6 +18,11 @@
 //                                               it (on a Mac `block` goes on
 //                                               to that); a folder of its own
 //
+//   node logout.cjs quick <folder>              the test logon of a Mac: it signs out
+//                                               and in again at once
+//   node logout.cjs again <folder>              the logon that counts, meanwhile; a
+//                                               folder of its own
+//
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
 //
@@ -200,7 +205,7 @@ process.stdin.resume();
       fs.writeFileSync(path.join(double, `${one.name}.command`), `#!/bin/sh\nexec '${node(folder)}' '${path.join(folder, 'logout.cjs')}' open '${folder}' ${one.name}\n`, { mode: 0o755 });
     }
   }
-  for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm'], ['5', 'block'], ['6', 'called-off']]) {
+  for (const [file, step] of [['1', 'arm'], ['2', 'start'], ['stop', 'disarm'], ['5', 'block'], ['6', 'called-off'], ['7', 'quick']]) {
     if (WINDOWS) fs.writeFileSync(path.join(folder, `${file}.cmd`), `@echo off\r\n"%~dp0node.exe" "%~dp0logout.cjs" ${step} "%~dp0."\r\npause\r\n`);
     else fs.writeFileSync(path.join(folder, `${file}.command`), `#!/bin/sh\ncd "$(dirname "$0")" && '${node(folder)}' logout.cjs ${step} .\n`, { mode: 0o755 });
   }
@@ -226,6 +231,13 @@ function login() {
   return first && `${mine} ${first.created}`;
 }
 
+/// What starts one of them at every login of this user of a Mac.
+function register(folder, one) {
+  const text = (what) => `<string>${what.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
+  const set = Object.entries(settings(folder)).map(([name, what]) => `<key>${name}</key>${text(what)}`).join('');
+  fs.writeFileSync(agent(one), `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key>${text(PREFIX + one.name)}<key>ProgramArguments</key><array>${text(entry(one))}${text('--config')}${text(one.config)}</array><key>EnvironmentVariables</key><dict>${set}</dict><key>RunAtLoad</key><true/></dict></plist>\n`);
+}
+
 function arm(folder) {
   const { all, made_by } = setup(folder);
   if (os.userInfo().username === made_by) throw new Error('この手順は、試験用のユーザーで行います。何も変えていません。');
@@ -242,11 +254,7 @@ function arm(folder) {
     if (byLogin(all).some((one) => fs.existsSync(agent(one)))) throw new Error('もう登録があります。何も変えていません。');
     write(armed(folder), { by: os.userInfo().username, login: login() });
     fs.mkdirSync(path.dirname(agent(all[0])), { recursive: true });
-    const text = (what) => `<string>${what.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</string>`;
-    for (const one of byLogin(all)) {
-      const set = Object.entries(settings(folder)).map(([name, what]) => `<key>${name}</key>${text(what)}`).join('');
-      fs.writeFileSync(agent(one), `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict><key>Label</key>${text(PREFIX + one.name)}<key>ProgramArguments</key><array>${text(entry(one))}${text('--config')}${text(one.config)}</array><key>EnvironmentVariables</key><dict>${set}</dict><key>RunAtLoad</key><true/></dict></plist>\n`);
-    }
+    for (const one of byLogin(all)) register(folder, one);
   }
   console.log(`登録しました。いったん${OUT}して、同じ試験用のユーザーで入り直してください。`);
 }
@@ -832,6 +840,96 @@ async function after(folder) {
   process.exitCode = passed ? 0 : 1;
 }
 
+// --- a user who is back at once (a Mac) ----------------------------------------
+const BACK = 'login-serving';
+const WAITS = 'terminals of the login before this one are still ending';
+const quicks = (folder) => path.join(folder, 'quick.json');
+/// The test logon: one bt that its logins start, with two tabs.
+async function quick(folder, rehearse) {
+  const { all, made_by } = setup(folder);
+  testLogon(made_by, rehearse);
+  if (!MAC && !rehearse) throw new Error('only on macOS');
+  const one = all.find((one) => one.name === BACK);
+  if (fs.existsSync(quicks(folder)) || fs.existsSync(path.join(one.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  if (!rehearse && fs.existsSync(agent(one))) throw new Error('もう登録があります。何も変えていません。');
+  once(folder);
+  if (rehearse) begin(folder, one, false);
+  else {
+    write(armed(folder), { by: os.userInfo().username, login: login() });
+    fs.mkdirSync(path.dirname(agent(one)), { recursive: true });
+    register(folder, one);
+    // (As a login would start it.)
+    run('launchctl', ['bootstrap', `gui/${process.getuid()}`, agent(one)]);
+  }
+  await until('bt to answer', 60, () => host(one));
+  const kept = await fill(folder, one);
+  const its = snapshot(processes(), one, kept);
+  const tabs = (await ask(one, 'GET', '/sessions')).body.map((tab) => tab.id).sort();
+  write(quicks(folder), { its, tabs });
+  if (!rehearse) return console.log('\n準備ができました。ログアウトして、すぐに（10 秒以内に）同じ試験用のユーザーで入り直してください。\n入り直したら、何も開かずに 1 分待ってください。');
+  // The same without a logout: the holders are told that they are of another
+  // login, and a little later that it has ended.
+  await until('the one that looks', 60, () => fs.existsSync(path.join(folder, 'looking')));
+  process.kill(kept.host, 'SIGKILL');
+  await until('bt to go', 20, async () => !(await host(one)));
+  const area = path.join(one.data, 'pty-supervisor');
+  const births = fs.readdirSync(area).filter((seat) => /^[0-9a-f]{8}$/.test(seat)).map((seat) => {
+    const file = path.join(area, seat, 'startup');
+    const startup = read(file);
+    startup.login.session += 1;
+    write(file, startup);
+    return startup.birth;
+  });
+  begin(folder, one, false);
+  // (A build that does not wait has to fail, and not to hang.)
+  await until('bt to wait', 20, () => fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS)).catch(() => {});
+  await pause(3000);
+  fs.writeFileSync(path.join(one.data, 'login-ends.new'), births.join(' '));
+  fs.renameSync(path.join(one.data, 'login-ends.new'), path.join(one.data, 'login-ends'));
+  console.log('rehearsed');
+}
+/// The logon that prepared it, meanwhile.
+async function again(folder) {
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
+  const one = all.find((one) => one.name === BACK);
+  console.log('試験用のログオンの準備を待っています（最長 60 分）。');
+  const { its, tabs } = await until('the test logon', 3600, () => (fs.existsSync(quicks(folder)) ? read(quicks(folder)) : null));
+  fs.writeFileSync(path.join(folder, 'looking'), '');
+  console.log('用意ができています。ログアウトと、すぐの入り直しを待っています（最長 60 分）。');
+  const old = its.find((one) => one.role === 'host');
+  await until('the logout', 3600, () => !runs(processes(), old));
+  const gone = Date.now();
+  const pid = await until('the bt of the next login', 600, async () => { const pid = await host(one); return pid !== old.pid && pid; });
+  const back = Date.now();
+  const holders = () => { const now = processes(); return its.filter((one) => one.role === 'holder' && runs(now, one)).length; };
+  const there = holders();
+  const wrong = [];
+  const open = async () => ((await ask(one, 'GET', '/sessions'))?.body ?? []);
+  const whole = (list) => list.length === 2 && list.every((tab) => tab.alive && tabs.includes(tab.id));
+  let took = null;
+  try {
+    await until('both tabs', 60, async () => whole(await open()));
+    took = Date.now() - back;
+    // (Taken over, they were lost 30 s after the end of the old login.)
+    await pause(45000);
+    if (!whole(await open())) wrong.push('タブが 2 つとも残っていない');
+  } catch (e) { wrong.push(e.message); }
+  const now = processes();
+  const left = its.filter((one) => runs(now, one));
+  if (left.length) wrong.push(`前のログインの物が残っている: ${left.map((one) => `${one.role} ${one.pid}`).join(', ')}`);
+  const waited = fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS);
+  // Too late, there was nothing to wait for: that shows nothing.
+  const late = !there;
+  if (!late && !waited) wrong.push('前のログインの保持側が残っているのに、待たなかった');
+  const passed = !wrong.length && !late;
+  fs.appendFileSync(picks(folder), `quit@${await host(one) ?? pid}\n`);
+  await until('bt to end', 60, async () => !(await host(one))).catch((e) => wrong.push(e.message));
+  write(path.join(folder, 'result.json'), { quick: true, passed, late, wrong, waited, holders_left_when_back: there, away_ms: back - gone, tabs_after_ms: took, system: `${process.platform} ${os.release()}`, at: new Date().toISOString() });
+  console.log(`すぐの入り直し: ${passed ? '合格' : wrong.length ? `不合格（${wrong.join('、')}）` : '間に合わなかった（入り直す前に、前の保持側が終わっていた。何も示していない）'}\nbt がいなかった時間 ${((back - gone) / 1000).toFixed(1)} 秒、戻ったときに残っていた前の保持側 ${there}/2、待った ${waited ? 'はい' : 'いいえ'}、タブが戻るまで ${took === null ? '?' : (took / 1000).toFixed(1)} 秒`);
+  process.exitCode = passed ? 0 : 1;
+}
+
 async function clean(folder) {
   const { all, made_by } = setup(folder);
   if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
@@ -858,10 +956,11 @@ async function clean(folder) {
 
 const [step, where, more] = process.argv.slice(2);
 const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, judge, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
+  quick: (folder) => quick(folder, more === '--rehearse'), again,
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
-  console.error('node logout.cjs prepare|arm|start|disarm|count|clean|sleep|block|called-off <folder>');
+  console.error('node logout.cjs prepare|arm|start|disarm|count|judge|clean|sleep|block|called-off|quick|again <folder>');
   process.exit(2);
 }
 Promise.resolve().then(() => steps[step](path.resolve(where))).catch((e) => {
