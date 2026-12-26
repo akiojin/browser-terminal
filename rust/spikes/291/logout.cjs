@@ -184,6 +184,7 @@ let n = 0;
 if (process.argv[3] === 'prints') setInterval(() => console.log('line ' + ++n), 100);
 process.stdin.resume();
 `);
+  if (WINDOWS) buildRefuser(folder);
   const double = path.join(folder, 'double-click');
   fs.mkdirSync(double);
   for (const one of all.filter((one) => one.name.startsWith('explorer-'))) {
@@ -217,8 +218,9 @@ const byLogin = (all) => all.filter((one) => one.name.startsWith('login-'));
 /// What is another one after a sign-out and a sign-in of the same user.
 function login() {
   const now = processes();
-  if (WINDOWS) return now.get(process.pid).logon;
-  return [...now.values()].find((one) => one.name === 'Dock' && one.uid === process.getuid())?.created;
+  const mine = now.get(process.pid).logon;
+  const first = [...now.values()].find((one) => one.name === (WINDOWS ? 'explorer.exe' : 'Dock') && one.logon === mine);
+  return first && `${mine} ${first.created}`;
 }
 
 function arm(folder) {
@@ -351,7 +353,8 @@ async function start(folder, rehearse) {
   const { all, made_by } = setup(folder);
   const mine = os.userInfo().username === made_by;
   if (mine !== rehearse) throw new Error(mine ? 'この手順は、試験用のユーザーで行います。' : 'the rehearsal is for the logon that counts');
-  if (!rehearse && read(armed(folder)).login === login()) throw new Error('まだサインアウトしていません。いったんサインアウトして、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。');
+  const here = rehearse ? null : login();
+  if (here && read(armed(folder)).login === here) throw new Error('まだサインアウトしていません。いったんサインアウトして、同じ試験用のユーザーで入り直してから、もう一度開いてください。何も始めていません。');
   const ready = path.join(folder, 'ready.json');
   if (fs.existsSync(ready) || all.some((one) => one.name !== 'counts' && fs.existsSync(path.join(one.dir, 'prints.json')))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   let used = all.filter((one) => one.name !== 'counts');
@@ -626,13 +629,44 @@ const windowsOnly = (made_by, rehearse) => {
   if (!WINDOWS) throw new Error('only on Windows');
   if ((os.userInfo().username === made_by) !== rehearse) throw new Error(rehearse ? 'the rehearsal is for the logon that prepared it' : 'この手順は、試験用のユーザーで行います。');
 };
-/// A window that says no. Each notes that it was asked. The last one, which is
-/// still there when the sign-out has been called off, opens the second half.
+/// A window that says no, and notes that it was asked. (A program of its own:
+/// a console would be taken from it, or it from us, and one that is not seen
+/// may not say no.) Pressed, its button opens the second half: only a person
+/// knows that the sign-out has been called off.
+const REFUSES = `
+using System; using System.Diagnostics; using System.Drawing; using System.IO; using System.Windows.Forms;
+class Refuses : Form {
+  readonly string asked;
+  Refuses(string asked, string next, int top) {
+    this.asked = asked;
+    Text = "bt291 stop"; ClientSize = new Size(420, 90); ControlBox = false; ShowInTaskbar = true;
+    StartPosition = FormStartPosition.Manual; Location = new Point(60, top); TopMost = true;
+    var says = new Label { Dock = DockStyle.Top, Height = 30, TextAlign = ContentAlignment.MiddleCenter,
+      Text = next == "" ? "\u8a66\u9a13\u7528\u306e\u7a93 1" : "\u8a66\u9a13\u7528\u306e\u7a93 2" };
+    if (next != "") {
+      var button = new Button { Dock = DockStyle.Fill, Text = "\u30ad\u30e3\u30f3\u30bb\u30eb\u3057\u305f\u3042\u3068\u306b\u3001\u3053\u3053\u3092\u62bc\u3059" };
+      button.Click += delegate { button.Enabled = false; Process.Start(new ProcessStartInfo(next) { UseShellExecute = true }); };
+      Controls.Add(button);
+    }
+    Controls.Add(says);
+  }
+  protected override void WndProc(ref Message m) {
+    if (m.Msg == 0x11) { try { File.WriteAllText(asked, "asked"); } catch (IOException) { } m.Result = IntPtr.Zero; return; }
+    if (m.Msg == 0x10) return;
+    base.WndProc(ref m);
+  }
+  [STAThread] static void Main(string[] a) { Application.Run(new Refuses(a[0], a[1], int.Parse(a[2]))); }
+}`;
+const refuser = (folder) => path.join(folder, 'refuses.exe');
+function buildRefuser(folder) {
+  const source = path.join(folder, 'refuses.cs');
+  fs.writeFileSync(source, REFUSES);
+  // (Windows PowerShell has the compiler; it is part of Windows.)
+  powershell(`Add-Type -TypeDefinition ([IO.File]::ReadAllText(${quoted(source)})) -ReferencedAssemblies System.Windows.Forms,System.Drawing -OutputType WindowsApplication -OutputAssembly ${quoted(refuser(folder))}`);
+}
 function blocker(folder, name) {
-  const asked = askedFile(folder, name);
-  const next = name !== NAMES.at(-1) ? '' : `Add-Type -Namespace Bt -Name User -MemberDefinition '[DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);'; $script:quiet=0; $t=New-Object Windows.Forms.Timer; $t.Interval=1000; $t.add_Tick({ if (((Test-Path -LiteralPath ${quoted(askedFile(folder, NAMES[0]))}) -or (Test-Path -LiteralPath ${quoted(asked)})) -and [Bt.User]::GetSystemMetrics(0x2000) -eq 0) { $script:quiet++ } else { $script:quiet=0 }; if ($script:quiet -eq 5) { Start-Process -FilePath ${quoted(path.join(folder, '6.cmd'))} } }); $t.Start(); `;
-  const text = `Add-Type -AssemblyName System.Windows.Forms; $f=New-Object Windows.Forms.Form; $f.Text='bt291 stop'; $f.Width=360; $f.Height=120; $f.add_FormClosing({ if ($_.CloseReason -eq 'WindowsShutDown') { [IO.File]::WriteAllText(${quoted(asked)}, 'asked') }; $_.Cancel=$true }); ${next}[Windows.Forms.Application]::Run($f)`;
-  const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-EncodedCommand', Buffer.from(text, 'utf16le').toString('base64')], { detached: true, stdio: 'ignore' });
+  const next = name === NAMES.at(-1) ? path.join(folder, '6.cmd') : '';
+  const child = spawn(refuser(folder), [askedFile(folder, name), next, String(60 + 160 * NAMES.indexOf(name))], { detached: true, stdio: 'ignore' });
   child.unref();
   return child.pid;
 }
@@ -644,6 +678,13 @@ async function block(folder, rehearse) {
   if (fs.existsSync(calledOff(folder)) || fs.existsSync(path.join(one.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   // One that is there before bt is, and one that comes after it.
   const blockers = [blocker(folder, NAMES[0])];
+  try { await blocks(folder, one, blockers, rehearse); } catch (e) {
+    // (They would refuse every sign-out from now on.)
+    for (const pid of blockers) try { process.kill(pid); } catch {}
+    throw e;
+  }
+}
+async function blocks(folder, one, blockers, rehearse) {
   await pause(3000);
   begin(folder, one, false);
   await until('bt', 60, () => host(one));
@@ -656,7 +697,7 @@ async function block(folder, rehearse) {
   if (windows.length !== 2) throw new Error('止める窓が開きません');
   write(calledOff(folder), { its, windows });
   if (rehearse) return fs.writeFileSync(askedFile(folder, NAMES[0]), 'rehearsed');
-  console.log('\n準備ができました。サインアウトを選び、「アプリがサインアウトを妨げています」の画面で「キャンセル」を押してください。\n戻ると、10 秒ほどで新しい窓が開いて結果が出ます。開かなければ、同じフォルダーの 6.cmd を開いてください。');
+  console.log('\n準備ができました。サインアウトを選び、「アプリがサインアウトを妨げています」の画面で「キャンセル」を押してください。\n戻ったら、小さい窓のボタンを押してください。結果の窓が開きます。');
 }
 async function after(folder) {
   const { all, made_by } = setup(folder);
@@ -674,7 +715,10 @@ async function after(folder) {
   const left = Object.fromEntries(['host', 'holder', 'shell', 'program'].map((role) => [role, there(role)]));
   const wrong = [];
   // (This runs, so the login goes on.)
-  if (notesOf(one, 'login-end').some((note) => note.ended)) wrong.push('保持側が、ログインが終わったと思った');
+  // Of a seat that a living bt has cleared away only its log tells.
+  const log = path.join(one.data, 'logs', 'bt.log');
+  if (notesOf(one, 'login-end').length || (fs.existsSync(log) && /ended with its login|its login ended|the end of its login was not watched/.test(fs.readFileSync(log, 'utf8')))) wrong.push('保持側が、ログインが終わったと思った、または見張れなくなった');
+  if (!left.holder) wrong.push('保持側が 1 つも残っていないので、測れていない');
   if (left.holder < left.shell) wrong.push('保持側だけが消えた');
   if (!left.host) begin(folder, one, false);
   let took = {};
@@ -710,8 +754,9 @@ async function clean(folder) {
   if (fs.existsSync(armed(folder))) throw new Error('試験用のユーザーの登録が残っています。そちらで stop を開いてください。何も消していません。');
   for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
   const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
+  const more = fs.existsSync(calledOff(folder)) ? read(calledOff(folder)) : { its: [], windows: [] };
   const now = processes();
-  const left = targets.filter((one) => runs(now, one));
+  const left = [...targets, ...more.its, ...more.windows].filter((one) => runs(now, one));
   // (It ends nothing: that is for a person to decide.)
   if (left.length) throw new Error(`still there: ${left.map((one) => `${one.of} ${one.role} ${one.pid}`).join(', ')}`);
   const kept = path.join(os.homedir(), `bt291-logout-${new Date().toISOString().replaceAll(/[:.]/g, '-')}.json`);
