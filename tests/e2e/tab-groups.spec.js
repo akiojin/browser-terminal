@@ -317,8 +317,10 @@ test("the default group is named and coloured, is not deleted, has no heading wh
   await open(page, a, 2);
   expect(await pageRow(page)).toEqual(["[General]", a + "*", "[work]", b + "*"]);
 
-  // Named and coloured from its heading, as any group.
+  // Named and coloured from its heading, as any group. The item is the
+  // first, and says "Rename": that is the word it is looked for by.
   await chip(page, "default").click({ button: "right" });
+  await expect(page.locator("#tabmenu [data-item]").first()).toHaveText("Rename group…");
   await menu(page, "rename").click();
   await expect(page.locator("#tabs .tginput")).toBeFocused();
   await page.keyboard.press("ControlOrMeta+A");

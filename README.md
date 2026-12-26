@@ -122,12 +122,12 @@ directly. Humans can of course use it as a plain browser terminal too.
   bottom of the sidebar makes an empty one. With more than one group, each
   has a coloured heading: click it to fold the group away or open it (each
   group on its own), drag it to move the whole group, right-click it to
-  name or colour it, to open a new session in it, or to delete it. Deleting
-  a group closes no tab — its tabs go to the default group, which can be
-  renamed and recoloured but not deleted. Other groups disappear when
-  their last tab moves out, closes or exits. An empty group you create
-  stays available until you use it or delete it. **+** opens a session
-  in the current group.
+  name it (**Rename group…**) or colour it, to open a new session in it, or
+  to delete it. Deleting a group closes no tab — its tabs go to the default
+  group, which can be renamed and recoloured but not deleted. Other groups
+  disappear when their last tab moves out, closes or exits. An empty group
+  you create stays available until you use it or delete it. **+** opens a
+  session in the current group.
 - The menu of a tab or of a group's heading opens from the keyboard too:
   with the focus on it, press Shift+F10 or the menu key — on a Mac,
   Ctrl+Return.
