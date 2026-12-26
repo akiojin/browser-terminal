@@ -8,9 +8,14 @@
 //   login   (Codex) its own sign-in in the folder of this test. A person's.
 //   look    opens the CLI as the runs do, for a person to look at /status,
 //           /hooks, /mcp and /usage. Asks no model by itself.
-//   run 1   one handover. It spends of the plan.
-//   run 6   three handovers and three losses of the host. It spends of the
-//           plan, and ends at the first that fails.
+//   run 1   the next one of the six that count. It spends of the plan.
+//   run 6   those of the six that are left: three handovers and three losses of
+//           the host. It spends of the plan, and ends at the first that fails.
+//           None that has passed is run again. After one that was broken off:
+//           `run <1|6> again`, and also where the CLI, the commit or the model
+//           is another by now. After one that failed: none, in this folder.
+//   stop    ends a run that is under way, and what a closed window left.
+//           (Ctrl+C in `run` does the same.)
 //   report  what is on record so far.
 //   logout  (Codex) signs out in the folder of this test, and nowhere else.
 //
@@ -23,8 +28,8 @@ const os = require('os');
 const path = require('path');
 
 const WINDOWS = process.platform === 'win32';
-const [where, cli, step, more] = process.argv.slice(2);
-const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in> <check <model>|login|look|run <1|6>|report|logout>'); process.exit(2); };
+const [where, cli, step, more, again] = process.argv.slice(2);
+const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in> <check <model>|login|look|run <1|6> [again]|stop|report|logout>'); process.exit(2); };
 if (!where || !['claude', 'codex', 'stand-in'].includes(cli)) usage();
 const folder = path.resolve(where);
 const out = path.join(folder, `out-${cli}`);
@@ -56,7 +61,7 @@ const settings = (own) => ({
 /// the window, where nobody is to type.
 function open(name, dir, line, said, own = {}) {
   // (Both CLIs work in one folder: one window at a time.)
-  if (fs.existsSync(busy)) throw new Error(`前の窓がまだ動いています（${fs.readFileSync(busy, 'utf8').trim()}）。閉じてしまったのなら、${path.basename(folder)} の busy を消してください`);
+  if (fs.existsSync(busy)) throw new Error(`前の窓がまだ動いています（${fs.readFileSync(busy, 'utf8').trim()}）。run の窓なら stop で終わらせられます。ほかの窓なら、閉じてから ${path.basename(folder)} の busy を消してください`);
   const file = path.join(out, `${name}.${WINDOWS ? 'cmd' : 'command'}`);
   const done = path.join(out, `${name}-${Date.now()}.done`);
   const set = Object.entries(settings(own));
@@ -75,38 +80,78 @@ function open(name, dir, line, said, own = {}) {
       `echo $? > ${quoted(done)}`, `rm -f ${quoted(busy)}`, ''].join('\n'), { mode: 0o755 });
     fs.writeFileSync(busy, `${cli} ${name}`);
     // (Elsewhere, only to try this script.)
-    if (process.platform === 'darwin') { if (spawnSync('open', [file]).status !== 0) { fs.rmSync(busy); throw new Error('窓を開けません'); } }
-    else require('child_process').spawn(file, { detached: true, stdio: 'ignore' }).unref();
+    if (process.platform === 'darwin') {
+      // (Ctrl+C is for this script, and not for that.)
+      if (spawnSync('open', [file], { detached: true }).status !== 0) {
+        fs.mkdirSync(taken, { recursive: true });
+        fs.writeFileSync(path.join(taken, 'halt'), 'halt');
+        fs.rmSync(busy);
+        throw new Error('窓を開けません');
+      }
+    } else require('child_process').spawn(file, { detached: true, stdio: 'ignore' }).unref();
   }
   return done;
 }
 const test = (name) => `cargo test --locked --features supervisor-lab --test update_e2e ${name} -- --ignored --nocapture`;
-// (The two kinds of `run` have pictures of their own. A line is whole once it
-// has its end.)
-const KINDS = { 1: { runs: '1', way: 'handover', all: 1 }, 6: { runs: '3', way: '', all: 6 } };
-const outOf = (kind) => path.join(out, `run-${kind}`);
-const records = (kind) => {
-  const file = path.join(outOf(kind), 'results.jsonl');
-  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter(Boolean).map((line) => JSON.parse(line)) : [];
-};
-function told(one) {
+// The six that count (BT-008 FR-20), for each CLI and system.
+const SIX = ['handover', 'lost'].flatMap((way) => [1, 2, 3].map((n) => ({ way, n })));
+const taken = path.join(out, 'run');
+/// What is on record, one for each run that began. (A line is whole once it has
+/// its end; one that was cut off is told.)
+function runs() {
+  const file = path.join(taken, 'results.jsonl');
+  const found = [];
+  for (const line of fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter(Boolean) : []) {
+    let one;
+    try { one = JSON.parse(line); } catch { continue; }
+    if (one.begun_ms) found.push({ way: one.way, n: one.n, about: one.about, result: null });
+    else {
+      const begun = found.findLast((run) => run.way === one.way && run.n === one.n && !run.result);
+      if (begun) begun.result = one;
+    }
+  }
+  return found;
+}
+/// Only runs of one commit, one CLI and one way to start it (the model is in
+/// that) add up.
+const kind = (about) => JSON.stringify([about.commit, about.changed, about.os_build, about.cli_version, about.command]);
+const good = (run) => run.result?.passed === true && (run.result.counts || cli === 'stand-in');
+function summed(all) {
+  const passed = SIX.filter((one) => all.some((run) => run.way === one.way && run.n === one.n && good(run)));
+  const missing = SIX.filter((one) => !passed.includes(one));
+  return { passed, missing, failed: all.filter((run) => run.result && !good(run)), open: all.filter((run) => !run.result && missing.some((one) => one.way === run.way && one.n === run.n)) };
+}
+function told({ way, n, result: one }) {
+  if (!one) return `途中    ${way} ${n}  始めたまま、終わりの記録がない`;
   const wrong = Object.entries(one.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
   const times = [...new Set(Object.values(one.times_on_the_page ?? {}))].filter((n) => n !== 1);
-  return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'} ${one.way} ${one.n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
+  return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'} ${way} ${n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
     `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}` +
     `${wrong.length ? `  違うか見ていない項目: ${wrong.join(', ')}` : ''}${one.broken_off !== undefined ? `  途中で止まった: ${String(one.broken_off).split('\n')[0].slice(0, 160)}` : ''}`;
 }
+const model = (about) => /--model '([^']*)'/.exec(about.command)?.[1] ?? 'なし';
 function report() {
-  const all = Object.keys(KINDS).flatMap(records);
-  const about = all.findLast((one) => one.about)?.about;
-  if (about) console.log(JSON.stringify(Object.fromEntries(Object.entries(about).filter(([name]) => name !== 'command'))).slice(0, 400));
-  const ended = all.filter((one) => 'passed' in one);
-  for (const one of ended) console.log(told(one));
-  const good = ended.filter((one) => one.passed && one.counts).length;
-  console.log(`${cli}: 合格 ${good}、終わった ${ended.length}、始めた ${all.filter((one) => one.begun_ms).length}`);
+  const all = runs();
+  for (const which of [...new Set(all.map((run) => kind(run.about)))]) {
+    const these = all.filter((run) => kind(run.about) === which);
+    const { about } = these[0];
+    console.log(`${cli} ${about.cli_version ?? ''}  モデル ${model(about)}  コミット ${String(about.commit).slice(0, 12)}${about.changed ? '（変更あり。数えない）' : ''}  ${about.os} ${about.os_build}`);
+    for (const run of these) console.log(told(run));
+    const { passed, missing } = summed(these);
+    const counted = cli === 'stand-in' || about.changed ? '（数えない）' : '';
+    console.log(`合格 ${passed.length}/6${counted}、始めた ${these.length}${missing.length ? `、残り: ${missing.map((one) => `${one.way} ${one.n}`).join('、')}` : ''}`);
+  }
+  if (!all.length) console.log(`${cli}: まだ動かしていません`);
 }
 /// The last lines of what was printed, without where it is on this computer.
 const last = (file, lines) => fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.trim()).slice(-lines).map((line) => line.replaceAll(os.homedir(), '~').slice(0, 200)).join('\n');
+
+/// Why the test itself stopped, if it says so.
+const why = (file) => {
+  const said = /^(told to stop, before .*|.*: check again, nothing was asked)$/m.exec(fs.readFileSync(file, 'utf8'))?.[1];
+  if (!said) return last(file, 6);
+  return said.startsWith('told') ? '止めるように言われたので、次の回を始めていません。' : 'check のあとで、CLI の版などが変わっています。何も頼んでいません。check からやり直してください。';
+};
 
 /// What `check` has found, and only if it passed.
 const APPROVED = path.join(out, 'checked.json');
@@ -116,6 +161,28 @@ function checked() {
 }
 const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
 
+/// Ends a run that is under way, or what is left of one, without a window.
+function stop() {
+  // (First this, by which none begins; then what has begun.)
+  fs.mkdirSync(taken, { recursive: true });
+  fs.writeFileSync(path.join(taken, 'halt'), 'halt');
+  if (fs.existsSync(path.join(taken, 'running'))) fs.writeFileSync(path.join(work, 'stop'), 'stop');
+  // (Not in the group of this script: a second Ctrl+C is not for that.)
+  const ran = spawnSync('cargo', ['test', '--locked', '--features', 'supervisor-lab', '--test', 'update_e2e', 'what_a_run_left', '--', '--ignored', '--nocapture'],
+    { cwd: rust, env: { ...process.env, ...settings({ BT_ACCEPT_OUT: taken }) }, encoding: 'utf8', windowsHide: true, detached: true });
+  const said = /BT291_LEFT (ended|nothing)/.exec(`${ran.stdout}${ran.stderr}`)?.[1];
+  if (ran.status !== 0 || !said) throw new Error(`終わらせられません。CLI が動いたままかもしれません。\n${`${ran.stderr}`.split('\n').filter(Boolean).slice(-4).join('\n')}`);
+  const waits = fs.existsSync(busy) && fs.readFileSync(busy, 'utf8') === `${cli} run`;
+  if (said === 'ended') {
+    if (waits) fs.rmSync(busy, { force: true });
+    console.log('終わらせました。CLI も、試験用の bt も残っていません。');
+  } else console.log(waits ? `まだ何も頼んでいません。準備中の窓は、CLI を始めずに終わります（窓がもうなければ、${path.basename(folder)} の busy を消してください）。` : '動いている回はありません。');
+}
+
+/// Is the test there that has noted what it runs?
+function lost() {
+  try { process.kill(read(path.join(taken, 'running')).test.pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+}
 async function finished(done, minutes, meanwhile = () => {}) {
   for (const end = Date.now() + minutes * 60000; !fs.existsSync(done);) {
     if (Date.now() > end) throw new Error(`${minutes} 分たっても終わりません。窓を見てください。`);
@@ -153,27 +220,59 @@ const steps = {
     console.log('窓に CLI が開きます。フォルダーの信頼に答え、/status、/hooks、/mcp、/usage を見て、何も頼まずに閉じてください。');
   },
   async run() {
-    const kind = KINDS[more];
-    if (!kind) usage();
-    checked();
-    fs.mkdirSync(outOf(more), { recursive: true });
-    const before = records(more).length;
-    const said = path.join(out, `run-${more}.txt`);
-    console.log(`${cli}、モデル ${chosen()} で ${kind.all} 回動かします。`);
+    if (!['1', '6'].includes(more) || (again && again !== 'again')) usage();
+    const about = checked();
+    if (cli !== 'stand-in') {
+      const git = (...args) => spawnSync('git', ['-C', rust, ...args], { encoding: 'utf8' }).stdout.trim();
+      if (about.changed || git('status', '--porcelain')) throw new Error('この worktree には変更があります。数えられないので、始めません');
+      if (git('rev-parse', 'HEAD') !== about.commit) throw new Error('check のあとでコミットが変わっています。check からやり直してください');
+      if (model(about) !== chosen()) throw new Error('check のあとでモデルが変わっています。check からやり直してください');
+    }
+    const mine = () => runs().filter((run) => kind(run.about) === kind(about));
+    const { missing, open: broken } = summed(mine());
+    // (One that failed is one to look at, whatever has changed since.)
+    const { failed } = summed(runs());
+    const others = runs().length - mine().length;
+    if (failed.length) throw new Error(`合格しなかった回があります（${failed.map((run) => `${run.way} ${run.n}`).join('、')}）。やり直さずに知らせてください`);
+    if (!missing.length) return console.log('6 回とも合格しています。何も始めていません。');
+    if (others && !mine().length && again !== 'again') throw new Error(`このフォルダーには、別の版かコミットかモデルで始めた回が ${others} 回あります。もう一度動かすと、6 回を初めから数えて、その分も使います。よければ run ${more} again`);
+    if (broken.length && again !== 'again') throw new Error(`途中で止めた回があります（${broken.map((run) => `${run.way} ${run.n}`).join('、')}）。もう一度動かすと、その分も使います。よければ run ${more} again`);
+    const these = missing.slice(0, +more);
+    if (fs.existsSync(busy)) throw new Error(`前の窓がまだ動いています（${fs.readFileSync(busy, 'utf8').trim()}）。run の窓なら stop で終わらせられます`);
+    if (lost()) stop();
+    fs.mkdirSync(taken, { recursive: true });
+    fs.rmSync(path.join(taken, 'halt'), { force: true });
+    const said = path.join(out, 'run.txt');
+    console.log(`${cli}、モデル ${chosen()} で ${these.length} 回動かします（${these.map((one) => `${one.way} ${one.n}`).join('、')}）。止めるときは Ctrl+C。`);
+    const before = runs().length;
     let shown = before;
-    const tell = () => {
-      const all = records(more);
-      for (const one of all.slice(shown)) if ('passed' in one) console.log(told(one));
-      shown = all.length;
-    };
-    const own = { BT_ACCEPT_OUT: outOf(more), BT_ACCEPT_RUNS: kind.runs, BT_ACCEPT_WAY: kind.way };
-    const ended = await finished(open(`run-${more}`, rust, test('a_real_cli_goes'), said, own), 90, tell);
+    const tell = () => { for (const all = runs(); all[shown]?.result; shown++) console.log(told(all[shown])); };
+    let stopping = false;
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      console.log('止めています。');
+      try { stop(); } catch (e) { console.error(e.message); }
+      process.exit(1);
+    });
+    let gone = 0;
+    const own = { BT_ACCEPT_OUT: taken, BT_ACCEPT_ABOUT: APPROVED, BT_ACCEPT_THESE: these.map((one) => `${one.way} ${one.n}`).join(',') };
+    const ended = await finished(open('run', rust, test('a_real_cli_goes'), said, own), 90, () => {
+      tell();
+      gone = lost() ? gone + 1 : 0;
+      if (gone > 5) { stop(); throw new Error('試験の窓が閉じられました'); }
+    });
     tell();
-    const good = records(more).slice(before).filter((one) => one.passed === true && (one.counts || cli === 'stand-in')).length;
-    const ok = ended && good === kind.all;
-    console.log(ok ? `全部合格（${good} 回）。次は写真を見る: ${path.basename(folder)}/out-${cli}/run-${more}` : `止まりました（合格 ${good}/${kind.all}）。やり直さずに知らせてください。\n${last(said, 6)}`);
+    // (The test was ended from outside, so that it could not clear up.)
+    if (!ended && fs.existsSync(path.join(taken, 'running'))) stop();
+    // (Of the same commit, CLI and model as the check, or it is none of them.)
+    const now = runs().slice(before).filter((run) => good(run) && kind(run.about) === kind(about)).length;
+    const ok = ended && now === these.length;
+    const left = summed(mine()).missing.length;
+    console.log(ok ? `全部合格（今回 ${now} 回、合わせて ${6 - left}/6${cli === 'stand-in' ? '。代役なので数えない' : ''}）。次は写真を見る: ${path.basename(folder)}/out-${cli}/run` : `止まりました（今回の合格 ${now}/${these.length}）。やり直さずに知らせてください。\n${why(said)}`);
     process.exitCode = ok ? 0 : 1;
   },
+  async stop() { stop(); },
   async logout() {
     if (cli !== 'codex') throw new Error('Codex だけの手順です');
     open('logout', work, 'codex logout');

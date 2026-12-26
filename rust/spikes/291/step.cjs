@@ -22,10 +22,15 @@ const looked = () => {
   if (!watched || !(process.argv[2] || '').startsWith(watched)) return true;
   return Date.now() > until || read('seen').split('\n').includes(String(process.pid));
 };
+// The test writes `here` every 5 s. Without it nobody will ever say stop, and
+// every round spends of somebody's plan. (Nor is any run this long.)
+const alone = () => {
+  try { return Date.now() - fs.statSync(at('here')).mtimeMs > 60000 || count > 500; } catch (_) { return count > 500; }
+};
 const answer = () => {
   if (!looked()) return void setTimeout(answer, 50);
   // (The number backwards: an answer that nobody typed.)
   const back = [...(process.argv[2] || '')].reverse().join('');
-  console.log(read('stop') ? `stop ${back}` : `next ${read('nonce')}${count}`);
+  console.log(read('stop') || alone() ? `stop ${back}` : `next ${read('nonce')}${count}`);
 };
 setTimeout(answer, 1000);
