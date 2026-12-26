@@ -23,6 +23,12 @@ pub(super) const ANSWERED: &str = "answered";
 /// A holder that is not told what to start ends by itself before this.
 const UNDER_WAY: Duration = Duration::from_secs(90);
 
+/// How long the holders of the login before this one are waited for: until they
+/// hear of its end, about 11 s after a logout, and from the start of the wait
+/// until they have gone, once they have.
+const HEARS: Duration = Duration::from_secs(20);
+const LEAVES: Duration = Duration::from_secs(40);
+
 pub(super) const SILENT: &str = "the process that keeps its terminal does not answer";
 
 pub enum Now {
@@ -48,6 +54,7 @@ impl Controller<'_> {
         let _owner = self.active()?;
         self.go_on_clearing()?;
         let seats = self.seats()?;
+        self.former_logins_end(&seats);
         // Side by side: one that does not answer costs its time only once.
         Ok(thread::scope(|scope| {
             let looks: Vec<_> = seats
@@ -57,6 +64,45 @@ impl Controller<'_> {
             let found = looks.into_iter().map(|look| look.join().unwrap());
             found.collect()
         }))
+    }
+
+    /// What a login keeps ends with it. Whoever took that over from the login
+    /// after it would have tabs that nothing answers in, and would then lose
+    /// them, since nobody tells the end of a login. So it is waited for, and the
+    /// tabs get new shells, as at any other time after a logout.
+    fn former_logins_end(&self, seats: &[String]) {
+        // Whether it has heard of the end. `None`: it is not waited for.
+        let goes_on = |seat: &String| {
+            let dir = seat_dir(self.area, seat).ok()?;
+            let intent: Intent = load(&dir.join("intent")).ok()?;
+            let startup: serde_json::Value = load(&dir.join("startup")).ok()?;
+            let login = serde_json::from_value::<Login>(startup["login"].clone()).ok()?;
+            let ends = intent.watch_login && super::super::identity::boot().ok()? == intent.boot;
+            let there = ends && identity(&dir).ok()?.is_running() && login::is_former(&login);
+            match load::<Note>(&dir.join(LOGIN_END)).ok() {
+                _ if !there => None,
+                // (It will hear of nothing.)
+                Some(Note::Lost(_)) => None,
+                note => Some(note.is_some()),
+            }
+        };
+        let since = Instant::now();
+        let mut said = false;
+        loop {
+            let heard: Vec<_> = seats.iter().filter_map(goes_on).collect();
+            if heard.is_empty() {
+                return;
+            }
+            if !std::mem::replace(&mut said, true) {
+                crate::log_info!("terminals of the login before this one are still ending: waiting for that");
+            }
+            let limit = if heard.contains(&true) { LEAVES } else { HEARS };
+            if since.elapsed() >= limit {
+                crate::log_warn!("terminals of the login before this one have not ended in {} s", limit.as_secs());
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     /// What had been cleared away only in part when it was cut off.

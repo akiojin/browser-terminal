@@ -979,7 +979,8 @@ fn leave_after_host(gate: &Gate, ending: &Arc<Ending>) {
     }
     std::process::exit(0);
 }
-/// A test cannot end its login. It says so with a file in its data area.
+/// A test cannot end its login. It says so with a file in its data area, for all
+/// of them or for the births that it names.
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]
 fn said_by_a_test(
     gate: &Gate,
@@ -987,8 +988,10 @@ fn said_by_a_test(
 ) -> impl FnOnce(login::Event) + Send + 'static {
     let hears = Arc::new(Mutex::new(Some(hears)));
     let (file, once) = (gate.intent.area.join("login-ends"), hears.clone());
+    let birth = gate.intent.birth.clone();
+    let said = move || fs::read_to_string(&file).is_ok_and(|to| to.is_empty() || to.contains(&birth));
     thread::spawn(move || {
-        while !file.exists() {
+        while !said() {
             thread::sleep(Duration::from_millis(50));
         }
         let hears = once.lock().unwrap().take();

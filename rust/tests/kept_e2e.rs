@@ -917,6 +917,75 @@ fn a_login_that_ends_takes_the_programs_along_and_not_the_tabs() {
     let past = product.json("GET", "/past-sessions", "").to_string();
     assert!(!ids.iter().any(|id| past.contains(id)), "{past}");
 }
+
+/// A user who logs out and in again at once is back before the system has
+/// ended the login before: bt waits for that, and takes no tab over whose
+/// program ends a moment later with nobody to tell it (BT-005 FR-22). Of any
+/// other login it waits for nothing.
+#[cfg(not(windows))]
+#[test]
+fn a_login_that_comes_at_once_waits_for_the_end_of_the_one_before() {
+    const SAYS: &str = "terminals of the login before this one are still ending";
+    let mut product = Product::set_up(true, "/bin/sh");
+    product.watch = true;
+    product.start();
+    let ids = [product.open(), product.open()];
+    let pids = ids.each_ref().map(|id| product.pids(id));
+    product.wait("no recovery record", || product.recorded().len() == 2);
+    // The holders belong to another login than the bt that comes.
+    let belongs = |product: &Product, change: &dyn Fn(&mut serde_json::Value)| {
+        for id in &ids {
+            let file = product.seat(id).join("startup");
+            let mut startup = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            change(&mut startup);
+            fs::write(&file, startup.to_string()).unwrap();
+        }
+    };
+    let own = |startup: &mut serde_json::Value| startup["login"]["owner"].clone();
+    let owner = own(&mut serde_json::from_slice(&fs::read(product.seat(&ids[0]).join("startup")).unwrap()).unwrap());
+    // Another user's: nothing of that ends.
+    product.lose_the_host();
+    belongs(&product, &|startup| {
+        let session = startup["login"]["session"].as_u64().unwrap();
+        startup["login"] = serde_json::json!({ "session": session - 1, "owner": "nobody" });
+    });
+    product.start();
+    assert_eq!(ids.each_ref().map(|id| product.pids(id)), pids);
+    assert!(!product.log().contains(SAYS), "{}", product.log());
+    // The one before, of the same user.
+    product.lose_the_host();
+    belongs(&product, &|startup| startup["login"]["owner"] = owner.clone());
+    let births = ids.each_ref().map(|id| {
+        let intent = fs::read(product.seat(id).join("intent")).unwrap();
+        let intent: serde_json::Value = serde_json::from_slice(&intent).unwrap();
+        intent["birth"].as_str().unwrap().to_owned()
+    });
+    let (log, ends) = (product.dir.join("log.txt"), product.dir.join("login-ends"));
+    let system = thread::spawn(move || {
+        // (Without the wait nobody says that: the login ends all the same.)
+        let until = Instant::now() + Duration::from_secs(45);
+        while Instant::now() < until && !fs::read_to_string(&log).is_ok_and(|log| log.contains(SAYS)) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        thread::sleep(Duration::from_secs(1));
+        // Not for those that come next. (Whole at once: they look at it.)
+        fs::write(ends.with_extension("new"), births.join(" ")).unwrap();
+        fs::rename(ends.with_extension("new"), ends).unwrap();
+    });
+    product.start();
+    system.join().unwrap();
+    product.wait("the former ones go on", || !pids.iter().any(|[holder, _]| runs(*holder)));
+    for (id, before) in ids.iter().zip(pids) {
+        product.wait("no shell", || product.begun(id));
+        assert_eq!(product.session(id).unwrap()["alive"], true);
+        assert_ne!(product.pids(id), before);
+        let said = format!("terminal {id}: ended with its login (sign-out)");
+        assert!(product.log().contains(&said), "{}", product.log());
+    }
+    let past = product.json("GET", "/past-sessions", "").to_string();
+    assert!(!ids.iter().any(|id| past.contains(id)), "{past}");
+    assert!(product.log().contains(SAYS), "{}", product.log());
+}
 fn runs(pid: u32) -> bool {
     if cfg!(windows) {
         let filter = format!("PID eq {pid}");

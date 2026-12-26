@@ -638,6 +638,8 @@ impl Drop for UnixPty {
     }
 }
 
+const ENDS_A_PROGRAM: [libc::c_int; 5] = [libc::SIGHUP, libc::SIGINT, libc::SIGQUIT, libc::SIGTERM, libc::SIGALRM];
+
 fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
     let (master, child) = {
         let _no_fork_meanwhile = SPAWN_LOCK.lock().unwrap();
@@ -660,6 +662,14 @@ fn spawn(spec: &SpawnSpec, sink: EventSink) -> io::Result<UnixPty> {
         // calls only async-signal-safe functions.
         unsafe {
             command.pre_exec(move || {
+                // What this process ignores a program would go on to ignore:
+                // under `nohup`, or put in the background by a script, the
+                // hangup at the end, or Ctrl+C.
+                for signal in ENDS_A_PROGRAM {
+                    if libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
                 // A session of its own, with the terminal (already stdin)
                 // as its controlling terminal: job control, Ctrl+C and the
                 // hangup at the end all depend on it.

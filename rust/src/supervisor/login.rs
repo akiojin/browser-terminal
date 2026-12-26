@@ -37,6 +37,9 @@ mod os {
     pub fn is_ending() -> bool {
         false
     }
+    pub fn is_former(_: &Login) -> bool {
+        false
+    }
 }
 #[path = "login/ending.rs"]
 pub mod ending;
@@ -89,6 +92,14 @@ pub enum Event {
 /// it cannot.) The end can still be called off.
 pub fn is_ending() -> bool {
     os::is_ending()
+}
+
+/// macOS: `login`, which is the one of a holder, was there before the one of
+/// this process, and is ending. A user has one login on the screens at a time,
+/// but holders hear of the end of the old one only about 11 s after a logout,
+/// and the user can be back by then. `false` where that cannot be said.
+pub fn is_former(login: &Login) -> bool {
+    os::is_former(login)
 }
 
 /// There is no watch: retention must not be enabled here.
