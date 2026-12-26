@@ -214,7 +214,7 @@ fn attempt(plan: &Plan, journal: &mut Journal, candidate: &mut Option<ProcessId>
     };
     permit::issue(&plan.install, &permit).map_err(|e| format!("the handover permit could not be written: {e}"))?;
     build::die_at("predecessor:after-permit");
-    trial::wait_at(&plan.install, "predecessor:after-permit");
+    trial::wait_at_until(&plan.install, "predecessor:after-permit", asked);
     Ok(HandedOver { candidate: process })
 }
 

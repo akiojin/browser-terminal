@@ -664,6 +664,47 @@ fn a_login_that_ends_during_an_update_closes_no_tab() {
     kept.close();
 }
 
+/// The same where the old version had taken too long to leave: the next one is
+/// not confirmed then, and doesn't bring bt back for programs that are ending.
+#[test]
+fn a_login_that_ends_after_a_late_handover_brings_nothing_back() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let env = [
+        KEEP,
+        ("BT_DEBUG_WATCH_LOGIN", "1"),
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit"),
+    ];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version to be late", Duration::from_secs(55), || {
+        world.trial_log().contains("to leave all the same")
+    });
+    let ends = world.config_dir.join("login-ends");
+    fs::write(&ends, []).unwrap();
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the end of the trial", Duration::from_secs(20), || world.trial_log().contains("not confirmed: it was asked to end"));
+    // (Their files are for the next bt to clear away.)
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(world.who().is_none() && !world.trial_log().contains("answers again"), "{}", world.trial_log());
+    for file in [&ends, &gate] {
+        fs::remove_file(file).unwrap();
+    }
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+    kept.close();
+}
+
 /// Only the next version is asked, and nothing is its own yet: the old one
 /// goes on.
 #[test]
