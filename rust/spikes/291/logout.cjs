@@ -11,6 +11,7 @@
 //   node logout.cjs count <folder>              the logon that counts, meanwhile
 //   node logout.cjs disarm <folder>             the test logon, if it is broken off
 //   node logout.cjs clean <folder>              the logon that counts, at the end
+//   node logout.cjs sleep <folder>              one bt over a sleep; a folder of its own
 //
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
@@ -392,9 +393,11 @@ async function start(folder, rehearse) {
   // Until this one is gone, the logon is there. (On a Mac a program can stay
   // behind a logout, which is what this is about: there it is the Dock.)
   const witness = MAC && !rehearse ? [...now.values()].find((one) => one.name === 'Dock' && one.uid === process.getuid()) : now.get(process.pid);
-  if (!witness) throw new Error('no Dock of this user');
+  if (!witness?.logon) throw new Error('this logon cannot be told from another');
   write(ready, { witness, rehearse, targets });
   await until('the count', 120, () => fs.existsSync(path.join(folder, 'counting.json')));
+  // Those of the logon that counts, from here.
+  write(path.join(folder, 'pipes.json'), attempts(read(path.join(folder, 'counting.json')).pipes));
   if (rehearse) {
     // (As long as a person may take.)
     await pause(40000);
@@ -406,6 +409,25 @@ async function start(folder, rehearse) {
   if (MAC) return console.log('\n準備ができました。5 分以内にログアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
   console.log('\n準備ができました。5 分以内にサインアウトしてください。\n（「アプリが終了を妨げています」と出たら、何も押さずに教えてください。）');
   setInterval(() => {}, 1000);
+}
+
+// --- the pipes of another logon (BT-008 FR-18, 6) -------------------------------
+/// What an attempt to open each gives. It is closed at once, and nothing is
+/// sent. ("EBUSY": it may, but somebody else is served there just now.)
+const attempts = (names) => Object.fromEntries(names.map((name) => {
+  try { fs.closeSync(fs.openSync(`\\\\.\\pipe\\${name}`, 'r+')); return [name, 'opened']; } catch (e) { return [name, e.code]; }
+}));
+const MAY = ['opened', 'EBUSY'];
+const MAY_NOT = ['EPERM', 'EACCES'];
+/// Those of an install that its own logon can open.
+async function pipesOf(one) {
+  if (!WINDOWS) return [];
+  const births = notesOf(one, 'intent').map((intent) => intent.birth);
+  const seats = births.map((birth) => `bt-seat-${birth}`);
+  // (Its bt has it now and then.)
+  for (const seat of seats) await until(`the pipe ${seat}`, 20, () => attempts([seat])[seat] === 'opened');
+  const more = attempts(births.flatMap((birth) => ['output', 'typing'].map((what) => `bt-${what}-${birth}`)));
+  return [...seats, ...Object.keys(more).filter((name) => MAY.includes(more[name]))];
 }
 
 /// What every holder of an install has written in `name`, if it has.
@@ -464,7 +486,9 @@ async function counted(folder, all, own, product) {
   // What the holders write down has to be readable from here, or it is lost
   // with the only sign-out.
   if (!rehearse) for (const of of new Set(told.map((one) => one.of))) notesOf(all.find((one) => one.name === of), 'startup');
-  write(path.join(folder, 'counting.json'), { pid: process.pid });
+  const pipes = await pipesOf(own);
+  if (WINDOWS && !pipes.length) throw new Error('no pipe of this logon can be opened, so nothing would show that another may not');
+  write(path.join(folder, 'counting.json'), { pid: process.pid, pipes });
   // (One list that fails is no end: a system on its way out gives some.)
   const names = [...new Set(targets.map((one) => one.of))];
   const whole = new Map(names.map((of) => [of, Date.now()]));
@@ -487,7 +511,7 @@ async function counted(folder, all, own, product) {
   const back = new Set();
   // Also one that is not known, came later or serves nobody. (An everyday bt
   // of another logon may start one too.)
-  const known = new Set([...there.values(), ...told].map((one) => `${one.pid} ${one.created}`));
+  const known = new Set([...[...there.values()].filter((one) => rehearse || one.logon !== witness.logon), ...told].map((one) => `${one.pid} ${one.created}`));
   const strangers = new Map();
   for (const second of LOOKS) {
     await pause(Math.max(0, from + second * 1000 - Date.now()));
@@ -510,6 +534,10 @@ async function counted(folder, all, own, product) {
       goesOn = stays.every((one) => !strict(one) || runs(now, one)) && Boolean(await host(own));
     } catch { await pause(2000); }
   }
+  let elsewhere = {};
+  try { elsewhere = read(path.join(folder, 'pipes.json')); } catch {}
+  const after = attempts(pipes);
+  const refused = !WINDOWS ? null : pipes.every((name) => (rehearse ? MAY : MAY_NOT).includes(elsewhere[name]) && MAY.includes(after[name]));
   const rows = names.map((of) => {
     const one = all.find((one) => one.name === of);
     // (Where the host had time to end everything, the folder has gone.)
@@ -523,13 +551,57 @@ async function counted(folder, all, own, product) {
   });
   // Of the logon that has gone nothing may be there at the last look.
   const stray = rehearse ? [] : (looks.at(-1).strangers ?? []).filter((one) => one.logon === witness.logon);
-  const passed = !stray.length && rows.length === (rehearse ? 4 : 10) && rows.every((row) => row.passed) && goesOn === true;
-  const result = { rehearse, passed, the_other_logon_goes_on: goesOn, product, system: `${process.platform} ${os.release()}`, at: new Date().toISOString(), rows, looks, strangers: [...strangers.values()], update: lastLines(all) };
+  const passed = !stray.length && refused !== false && rows.length === (rehearse ? 4 : 10) && rows.every((row) => row.passed) && goesOn === true;
+  const result = { rehearse, passed, the_other_logon_goes_on: goesOn, pipes_refused: rehearse ? null : refused, pipes: { from_there: elsewhere, after }, product, system: `${process.platform} ${os.release()}`, at: new Date().toISOString(), rows, looks, strangers: [...strangers.values()], update: lastLines(all) };
   write(path.join(folder, 'result.json'), result);
   for (const row of rows) console.log(`${row.passed ? '合格  ' : '不合格'} ${row.of.padEnd(18)} プロセス ${String(row.processes).padStart(2)}  ${row.nothing_left_after === null ? '60 秒たっても残っている' : `${row.nothing_left_after} 秒までに残り 0`}${row.ended_before_the_sign_out ? '  サインアウトの前に終わっていた' : ''}${row.came_back ? '  bt が戻った' : ''}`);
   if (strangers.size) console.log(`あとから始まった bt のプロセス: ${[...strangers.values()].map((one) => `${one.name} ${one.pid}（親 ${one.parent}）`).join(', ')}${stray.length ? '。サインアウトしたログオンに残っている物がある: 不合格' : '（最後まで残った物は、サインアウトしたログオンにはない）'}`);
+  if (WINDOWS) console.log(`別のログオンからの接続: ${rehearse ? (refused ? '（予行。同じログオンからは開ける）' : '予行なのに開けない') : refused ? '断られた' : '断られていない、または確かめられない'}`);
   console.log(`別のログオンの席: ${goesOn ? '続いている' : '続いていない'}\n全体: ${rehearse ? '（予行）' : ''}${passed ? '合格' : '不合格'}`);
   process.exitCode = passed ? 0 : 1;
+}
+
+/// The machine sleeps once and wakes, and everything goes on.
+async function sleep(folder) {
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
+  const own = all.find((one) => one.name === 'counts');
+  if (await host(own) || fs.existsSync(path.join(own.dir, 'prints.json'))) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  let stopped = false;
+  process.once('SIGINT', () => { stopped = true; });
+  try {
+    begin(folder, own);
+    await until('the bt of this logon', 60, () => host(own));
+    const stays = snapshot(processes(), own, await fill(folder, own));
+    console.log('準備ができました。PC をスリープして、1 分以上たってから復帰してください（最長 30 分待ちます）。');
+    let slept = 0;
+    for (let last = Date.now(), end = last + 1800e3; !slept; last = Date.now()) {
+      await pause(1000);
+      if (stopped) throw new Error('Ctrl+C');
+      if (Date.now() - last > 20000) slept = Math.round((Date.now() - last) / 1000);
+      else if (Date.now() > end) throw new Error('スリープが見えませんでした');
+    }
+    console.log(`復帰しました（止まっていたのは約 ${slept} 秒）。1 分見ています。`);
+    await pause(60000);
+    const now = processes();
+    const gone = stays.filter((one) => strict(one) && !runs(now, one)).map((one) => one.role);
+    // (What a program prints now has to come through as well.)
+    const printed = async () => {
+      const tab = (await ask(own, 'GET', '/sessions'))?.body?.find((tab) => tab.name === 'prints');
+      const text = tab && (await ask(own, 'GET', `/api/transcript?session=${tab.id}&since=0`))?.body?.text;
+      return +(text?.match(/line \d+/g)?.at(-1).slice(5) ?? 0);
+    };
+    const before = await printed();
+    await pause(3000);
+    if (!(await printed() > before)) gone.push('新しい出力');
+    const passed = !gone.length;
+    console.log(`スリープと復帰: ${passed ? '合格（bt もタブの中も続いている）' : `不合格（消えた物: ${gone.join(', ')}）`}`);
+    process.exitCode = passed ? 0 : 1;
+  } finally {
+    const pid = await host(own);
+    if (pid) fs.appendFileSync(picks(folder), `quit@${pid}\n`);
+    await until('the bt of this logon to end', 60, async () => !(await host(own)));
+  }
 }
 
 async function clean(folder) {
@@ -550,11 +622,11 @@ async function clean(folder) {
 }
 
 const [step, where, more] = process.argv.slice(2);
-const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean,
+const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, disarm, clean, sleep,
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
-  console.error('node logout.cjs prepare|arm|start|disarm|count|clean <folder>');
+  console.error('node logout.cjs prepare|arm|start|disarm|count|clean|sleep <folder>');
   process.exit(2);
 }
 Promise.resolve().then(() => steps[step](path.resolve(where))).catch((e) => {
