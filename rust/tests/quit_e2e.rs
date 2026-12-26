@@ -1278,6 +1278,7 @@ fn watched_rollback(product: &Product, answer: &str, tabs: &[Tab]) -> (bool, Str
     let from = Instant::now();
     let when = std::sync::Mutex::new(vec![]);
     let mark = |what: String| when.lock().unwrap().push((from.elapsed(), what));
+    mark("it has started".into());
     writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
     let (out, err) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
     let read = |from: Box<dyn Read + Send>| {
@@ -1630,8 +1631,12 @@ fn a_rollback_does_not_wait_for_what_no_program_has_ended() {
     // is one wait at one place, before the request or after it: a machine
     // with much to do can take as long for all of it together.)
     eprintln!("{when:#?}");
-    let waited = when.windows(2).map(|two| two[1].0.saturating_sub(two[0].0)).max().unwrap();
-    assert!(done && when.iter().any(|(_, what)| what == ASKED_TO_END) && waited < Duration::from_secs(14), "{said}");
+    let limit = Duration::from_secs(14);
+    let asked = when.iter().find(|(_, what)| what == ASKED_TO_END).expect("nothing was asked to end").0;
+    assert!(done && when.windows(2).all(|two| two[1].0.saturating_sub(two[0].0) < limit), "{said}");
+    // (The end of one holder says nothing about the wait for the other.)
+    let gone: Vec<_> = when.iter().filter(|(_, what)| what.starts_with("the holder of ")).collect();
+    assert!(gone.len() == tabs.len() && gone.iter().all(|(at, _)| at.saturating_sub(asked) < limit), "{said}");
     assert!(!said.contains("cannot be saved") && !said.contains("were not saved"), "{said}");
     product.nothing_is_left(&tabs);
     product.start("");

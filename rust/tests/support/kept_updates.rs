@@ -935,7 +935,7 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
                     page.say(&serde_json::from_str(state).unwrap());
                     answered += 1;
                 }
-                texts.iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
+                answered > 0 && texts.iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
             });
         }
         let pages = [world.attach(&id), world.attach(&id)];
