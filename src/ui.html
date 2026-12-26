@@ -10732,7 +10732,7 @@ function tabMenuFor(el, x, y) {
     const group = groupById(el.dataset.group);
     if (!group) return false;
     const items = [
-      { key: "rename", label: "Name the group…", run: () => beginGroupRename(group.id) },
+      { key: "rename", label: "Rename group…", run: () => beginGroupRename(group.id) },
       { colors: group.color, run: (color) => editGroup(group.id, { color }) },
       { key: "fold", label: group.collapsed ? "Expand" : "Collapse", run: () => toggleGroup(groupById(group.id)) },
       ...(viewAvailable() ? [{ key: "newin", label: "New session in this group", run: () => newSessionIn(group.id) }] : []),
