@@ -276,12 +276,18 @@ impl<'a> Controller<'a> {
             .held
             .get()
             .ok_or_else(|| io::Error::other("writer required"))?;
-        let (root, _) = placement::confirmed()?;
         // Only the first one changes it. A request holds the lock for as long
         // as its holder takes, and none of them waits for another's.
         let epoch = match *writer.ownership.read().unwrap() {
             Ownership::Active(epoch) => Some(epoch),
             _ => None,
+        };
+        // Whoever has its seats goes on with them, and can end them, when
+        // another server of this install (with another config) has updated it.
+        // It starts no more: that asks again.
+        let root = match epoch {
+            Some(_) => placement::own_install()?.0,
+            None => placement::confirmed()?.0,
         };
         let epoch = match epoch {
             Some(epoch) => epoch,

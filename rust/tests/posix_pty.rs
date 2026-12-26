@@ -640,6 +640,27 @@ fn ending_a_kept_terminal_ends_all_that_its_program_has_started() {
     let _ = other.wait();
 }
 
+/// BT-003 FR-90: the server that all the Codex of a user share is started by one
+/// of them, which is still there. It is none of the tab, nor is what it runs.
+/// The same with a program of its own is.
+#[test]
+fn the_server_that_other_tabs_use_stays() {
+    let dir = std::env::temp_dir().join(format!("bt-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (bash takes the first word for its script, whatever it is called itself.)
+    std::fs::write(dir.join("app-server"), "trap '' HUP\nsleep 600 &\necho \"<$$><$!>\"\n: > up$$\nwait\n").unwrap();
+    let start = |listen: &str, up: usize| {
+        format!("perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); exec {{\"/bin/bash\"}} \"/x/codex\", \"app-server\", \"--listen\", \"{listen}\" }} sleep 600' & while [ $(ls | grep -c up) -lt {up} ]; do sleep 0.1; done; ")
+    };
+    let script = format!("cd '{}'; {}{}echo all up; while :; do sleep 1; done", dir.display(), start("unix://", 1), start("stdio://", 2));
+    let (pty, end, _rx, pids) = kept(&script, 4);
+    let _left: Vec<_> = pids.iter().map(|pid| KillOnDrop(*pid)).collect();
+    assert_eq!(end().unwrap(), Vec::<u32>::new());
+    assert!(!runs(pty.pid() as libc::pid_t));
+    assert_eq!(pids.iter().map(|pid| runs(*pid)).collect::<Vec<_>>(), [true, true, false, false], "{pids:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The audit of #405, R1: it was not ended the first time (the system may
 /// need long for one that waits for a disk). Each request goes at it again.
 #[test]

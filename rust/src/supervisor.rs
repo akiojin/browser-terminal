@@ -43,24 +43,26 @@ pub fn check(dir: &Path) -> Result<(), String> {
 }
 
 /// The acceptance on real machines (BT-008 FR-18 to FR-21), for each system on
-/// its own. `false`: not passed, and nothing is kept there. It becomes `true`
-/// only together with the record of the tests, and not before what Issue #407
-/// lists is done.
-const ACCEPTED: bool = if cfg!(windows) {
-    false
-} else if cfg!(target_os = "macos") {
-    false
-} else {
-    false
-};
-// Nowhere else is there anything that could keep them.
-const _: () = assert!(!ACCEPTED || cfg!(any(windows, target_os = "macos")));
+/// its own. The record of the tests is in `spikes/291/ACCEPTANCE.md`. A system
+/// that has not passed them is not named here, and nothing is kept there.
+const ACCEPTED: bool = cfg!(any(windows, target_os = "macos"));
 
 /// Whether this version has to do with terminals that a process of their own
 /// keeps (BT-001 FR-14): it goes on with those that are left. Whether new ones
 /// are kept is for [`enable::Rollout`] to say.
+///
+/// Not for a copy that is not installed: it could not start a holder, nor
+/// tell whose the ones are that it finds. It is as a version that knows of
+/// none: its own terminals end with it, and it holds where there are others.
 pub fn keeps() -> bool {
-    ACCEPTED || asked_for()
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    (ACCEPTED && !compared() || asked_for()) && *INSTALLED.get_or_init(|| crate::install::current_install().is_some())
+}
+
+/// The comparison of the ways to keep a terminal (`spikes/291/comparison.rs`)
+/// has a seat of its own, beside a server that keeps none.
+fn compared() -> bool {
+    cfg!(all(feature = "supervisor-lab", debug_assertions)) && std::env::var_os("BT_DEBUG_SUPERVISOR_RUN").is_some()
 }
 
 /// Only a build for the tests can be told to, before the acceptance.
@@ -101,6 +103,14 @@ pub fn anything_goes_on(area: &Path) -> bool {
     anything_kept(area) && !quit() && !over()
 }
 
+/// The system is ending this login, where it can be asked (Windows).
+pub fn login_is_ending() -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    return login::is_ending();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    false
+}
+
 /// Ready and Commit must both reject unknown state in the real store. Who
 /// keeps terminals asks every holder there is (BT-002 FR-46).
 pub fn check_trial(area: &Path) -> Result<(), String> {
@@ -121,11 +131,7 @@ pub fn check_trial(area: &Path) -> Result<(), String> {
 /// The same question of a restart, whose next host is of the same version. A
 /// seat that is held stays that, and is no reason against it.
 pub fn check_successor(area: &Path) -> Result<(), String> {
-    #[cfg(all(
-        feature = "supervisor-lab",
-        debug_assertions,
-        any(windows, target_os = "macos")
-    ))]
+    #[cfg(any(windows, target_os = "macos"))]
     if keeps() {
         return holder::query::check_place(area);
     }
@@ -329,10 +335,10 @@ mod spool;
 
 #[cfg(all(test, not(feature = "supervisor-lab")))]
 mod tests {
-    /// BT-001 FR-16, BT-008 FR-18 to FR-21: a product of any kind keeps nothing
-    /// before its system has passed the acceptance.
+    /// BT-001 FR-15: there is no place for a holder beside a program that is
+    /// not installed (as this one).
     #[test]
-    fn nothing_is_kept_before_the_acceptance() {
+    fn a_copy_that_is_not_installed_keeps_nothing() {
         assert!(!super::keeps());
     }
 }

@@ -30,7 +30,11 @@ problem if no binary matches or verification fails.
 
 Check for an existing server first. **If upgrading a running copy, get
 the user's consent before proceeding.** The `--yes` flag accepts a restart
-that ends running shells. Restored tabs get fresh shells.
+that ends running shells. Restored tabs get fresh shells. If the
+installer says that it cannot verify PTY supervisor state, programs in
+the tabs go on without the server: ask the user to choose **Quit** in
+bt's tray menu, which ends them, and run the installer again. Never
+delete the `pty-supervisor` directory.
 
 Run the commands below in the download directory. The installer places
 the binary in a slot, creates the launcher and starts the server in the

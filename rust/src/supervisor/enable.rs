@@ -6,6 +6,7 @@
 //! terminals it starts every shell a second time. So it is asked, in the file
 //! that would be started, and its version number says nothing.
 use crate::install::{self, LaunchInfo};
+use crate::installer::progress::{self, Reached};
 use bt_install::layout;
 use bt_install::selection::{self, Selection};
 use sha2::{Digest, Sha256};
@@ -23,7 +24,8 @@ pub struct Rollout {
     /// Held while the other version is asked. Who only wants to know what was
     /// found ([`Rollout::starts`]) does not wait for that.
     asking: Mutex<()>,
-    found: Mutex<Option<(Selection, Result<(), String>)>>,
+    /// With whether the switch from the Node version was under way.
+    found: Mutex<Option<(Selection, bool, Result<(), String>)>>,
 }
 
 impl Rollout {
@@ -37,30 +39,45 @@ impl Rollout {
             }
             why
         })?;
-        if let Some((of, answer)) = &*self.found.lock().unwrap() {
-            if *of == selection {
+        let switching = switching(&root);
+        if let Some((of, then, answer)) = &*self.found.lock().unwrap() {
+            if (of, *then) == (&selection, switching.is_err()) {
                 return answer.clone();
             }
         }
         let answer = match selection.confirmed() == own {
-            true => conditions(&root, &selection),
+            true => switching.clone().and_then(|()| conditions(&root, &selection)),
             false => Err("another version is the confirmed one".to_string()),
         };
         match &answer {
             Ok(()) => crate::log_info!("terminals: new ones are kept, and go on while bt restarts"),
             Err(why) => crate::log_info!("terminals: new ones end with bt: {why}"),
         }
-        *self.found.lock().unwrap() = Some((selection, answer.clone()));
+        *self.found.lock().unwrap() = Some((selection, switching.is_err(), answer.clone()));
         answer
     }
 
     /// As it was found last.
     pub fn starts(&self) -> bool {
-        matches!(&*self.found.lock().unwrap(), Some((_, Ok(()))))
+        matches!(&*self.found.lock().unwrap(), Some((_, _, Ok(()))))
+    }
+}
+
+/// Until the switch from the Node version is through, the installer can go back
+/// (BT-007 FR-11): it ends this server, and with it all that it has started.
+fn switching(root: &Path) -> Result<(), String> {
+    match progress::read(root) {
+        Ok(Some(record)) if record.reached != Reached::Done => Err("the switch from the Node version is not through yet".to_string()),
+        Ok(_) => Ok(()),
+        Err(e) => Err(e.to_string()),
     }
 }
 
 fn conditions(root: &Path, selection: &Selection) -> Result<(), String> {
+    // Only a debug build can be told to: the other way stays, and is tested.
+    if cfg!(debug_assertions) && std::env::var_os("BT_DEBUG_KEEP_TERMINALS").is_some_and(|v| v == "0") {
+        return Err("a test has said so".to_string());
+    }
     // The acceptance was made with the ways to start bt that people have.
     if !super::asked_for() && LaunchInfo::from_env().is_none() {
         return Err("bt was not started by its own entry".to_string());
