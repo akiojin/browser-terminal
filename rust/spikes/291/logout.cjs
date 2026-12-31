@@ -866,7 +866,7 @@ async function quick(folder, rehearse) {
   const its = snapshot(processes(), one, kept);
   const tabs = (await ask(one, 'GET', '/sessions')).body.map((tab) => tab.id).sort();
   write(quicks(folder), { its, tabs });
-  if (!rehearse) return console.log('\n準備ができました。ログアウトして、すぐに（10 秒以内に）同じ試験用のユーザーで入り直してください。\n入り直したら、何も開かずに 1 分待ってください。');
+  if (!rehearse) return console.log('\n準備ができました。ログアウトして、すぐに（10 秒以内に）同じ試験用のユーザーで入り直してください。\n入り直したら、何も開かずに 1 分待ってください。\n終わったら、stop.command を開いてから（登録を消します）、ログアウトしてください。');
   // The same without a logout: the holders are told that they are of another
   // login, and a little later that it has ended.
   await until('the one that looks', 60, () => fs.existsSync(path.join(folder, 'looking')));
@@ -918,7 +918,8 @@ async function again(folder) {
   const now = processes();
   const left = its.filter((one) => runs(now, one));
   if (left.length) wrong.push(`前のログインの物が残っている: ${left.map((one) => `${one.role} ${one.pid}`).join(', ')}`);
-  const waited = fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS);
+  let waited = false;
+  try { waited = fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS); } catch (e) { wrong.push(e.message); }
   // Too late, there was nothing to wait for: that shows nothing.
   const late = !there;
   if (!late && !waited) wrong.push('前のログインの保持側が残っているのに、待たなかった');
@@ -937,7 +938,8 @@ async function clean(folder) {
   for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
   const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
   const more = fs.existsSync(calledOff(folder)) ? read(calledOff(folder)) : { its: [], windows: [] };
-  const those = [...targets, ...more.its, ...more.windows];
+  const back = fs.existsSync(quicks(folder)) ? read(quicks(folder)).its : [];
+  const those = [...targets, ...more.its, ...more.windows, ...back];
   const still = () => { const now = processes(); return those.filter((one) => runs(now, one)); };
   // (A bt that has just been told to quit answers no more, and still saves and
   // waits for what its terminals ran: up to 15 s.)

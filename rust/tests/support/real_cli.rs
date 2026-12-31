@@ -121,13 +121,16 @@ fn command(cli: &str) -> String {
         // and has no network.
         "codex" => {
             let mut all = format!("{} --ask-for-approval never --sandbox workspace-write --model '{}'", program(cli), model());
+            // Without `plugins=false`, one that is signed in with ChatGPT gets the
+            // plugins of that account into its folder, also with `remote_plugin`
+            // off: seen with 0.180.0 on a Mac, 2026-12-31.
             let off = [
-                "notify=[]", "features.hooks=false", "features.apps=false", "features.remote_plugin=false",
+                "notify=[]", "features.hooks=false", "features.apps=false", "features.plugins=false", "features.remote_plugin=false",
                 "features.memories=false", "features.external_agent_memory_import=false", "features.multi_agent=false", "web_search=disabled",
                 "sandbox_workspace_write.network_access=false", "project_doc_max_bytes=0", "check_for_update_on_startup=false",
             ];
             let servers = servers("").into_iter().map(|name| format!("mcp_servers.{name}.enabled=false"));
-            // (Any of these also keeps it from the server in the background that
+            // (Those that are no feature also keep it from the server in the background that
             // all the Codex of a user share: what it runs is below itself.)
             // Windows has no sandbox until one is chosen. The other kind asks for
             // an administrator, and the answer would stay in its settings.
