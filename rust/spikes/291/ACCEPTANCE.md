@@ -97,9 +97,10 @@ node real-cli.cjs <フォルダー> claude run 1           # 6 回のうち、�
 node real-cli.cjs <フォルダー> claude run 6           # 6 回（引き継ぎ 3、強制終了 3）のうち、残り全部
 node real-cli.cjs <フォルダー> claude report          # ここまでの記録
 node real-cli.cjs <フォルダー> claude stop            # 途中の回を終わらせ、残った物を片付ける
+node real-cli.cjs <フォルダー> codex judge            # 応答の見方が変わる前に落ちた回を、記録から判定し直す。何も動かさない
 ```
 
-Codex は `check` のあとに `login`（本人がサインインする）、もう一度 `check`、`look`、`check`、`run 1`。使った枠を見てから `run 6`。終わったら `logout`（試験専用の置き場からだけ）。どちらも、1 回でも合格しなければ、そこで止まり、同じフォルダーではもう始められない。合格した回は動かし直さない。数えるのは、製品のコードが同じ（コミットは違ってもよい。違いが試験だけならば）、CLI の版と始め方（モデルを含む）も同じ回だけ。`run` の間の Ctrl＋C は、CLI まで終わらせる。
+Codex は `check` のあとに `login`（本人がサインインする）、もう一度 `check`、`look`、`check`、`run 1`。使った枠を見てから `run 6`。終わったら `logout`（試験専用の置き場からだけ）。どちらも、1 回でも合格しなければ、そこで止まり、同じフォルダーではもう始められない（`judge` で合格に変わった回は別）。合格した回は動かし直さない。数えるのは、製品のコードが同じ（コミットは違ってもよい。違いが試験だけならば）、CLI の版と始め方（モデルを含む）も同じ回だけ。`run` の間の Ctrl＋C は、CLI まで終わらせる。
 
 1 回につき `results.jsonl` に、始めた行（コミット、bt と CLI の版、OS のビルド、始めたコマンド）と結果の行、画面の写真 4 枚（畳む CLI では、見比べた 2 枚と、開いた所の 1 枚が加わる）、文字の記録が残る。**結果の 12 行すべてが `"counts": true, "passed": true`** で、途中で失敗した行も、始めたきりの行もないこと。やり直したときは、その前の分も記録に残す。写真で、列数を変えたあとに同じ行が重なっていないかを人が見る。`BT_ACCEPT_CLI=stand-in`、`stand-in-full`（全画面で描いて畳む代役）、`BT_ACCEPT_COMMAND`、`BT_ACCEPT_PAGE=0` は試験そのものの確認用で、合格に数えない。`BT_ACCEPT_PAGE=0` では、ページの 3 項目（`same_document_came_back`、`the_page_shows_what_came_meanwhile`、`answers_to_new_input`）は `null`（見ていない）になる。
 

@@ -957,7 +957,8 @@ async function shared(folder, codex, signedIn) {
   // (Without the plugins of the account. Not with `-c`: the server would differ.)
   const config = path.join(home, 'config.toml');
   const has = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
-  if (!/^\s*\[?\s*features\b/m.test(has)) fs.writeFileSync(config, `${has}${has && !has.endsWith('\n') ? '\n' : ''}\n[features]\nplugins = false\napps = false\n`);
+  if (/^\s*\[?\s*features\b/m.test(has)) throw new Error('config.toml of that CODEX_HOME has features of its own');
+  fs.writeFileSync(config, `${has}${has && !has.endsWith('\n') ? '\n' : ''}\n[features]\nplugins = false\napps = false\n`);
   const listed = () => new Map(run('ps', ['-axwwo', 'pid=,args='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n').map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean).map((found) => [+found[1], found[2]]));
   const isServer = (args) => / app-server .*--listen unix:/.test(args ?? '');
   const wrong = [];
@@ -1024,6 +1025,8 @@ async function shared(folder, codex, signedIn) {
   // number only if that is still the same process.
   spawnSync(codex, ['app-server', 'daemon', 'stop'], { env: { ...process.env, CODEX_HOME: home }, encoding: 'utf8', timeout: 30000 });
   if (server && runs(processes(), server)) { process.kill(server.pid, 'SIGTERM'); await pause(3000); }
+  // (As it was: a check of the test refuses what it does not know.)
+  if (has) fs.writeFileSync(config, has); else fs.rmSync(config, { force: true });
   const pid = await host(own);
   if (pid) fs.appendFileSync(picks(folder), `quit@${pid}\n`);
   await until('bt to end', 60, async () => !(await host(own))).catch((e) => wrong.push(e.message));

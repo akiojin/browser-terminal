@@ -35,6 +35,10 @@ function whole() {
     for (const turn of turns) {
       put(`> ${turn.asked}`);
       const { ran } = turn;
+      // (Every second turn is folded as a whole, as one that ends with a text is.)
+      const whole = turn.last && turns.indexOf(turn) % 2 === 1;
+      if (whole) put(`${turn.shown ? '▾' : '▸'} Worked for 4s`, turn);
+      if (whole && !turn.shown) { put('• Done.'); continue; }
       if (ran.length > 1) put(`${turn.open ? '▾' : '▸'} Ran ${ran.length} commands`, turn);
       if (ran.length && (turn.open || ran.length === 1)) for (const one of ran) put(`  ▸ Ran node step.cjs ${one}`);
       if (turn.now) put(`• Running node step.cjs ${turn.now}`);
@@ -89,7 +93,7 @@ function whole() {
       if (button === '64') up += 3;
       if (button === '65') up = Math.max(0, up - 3);
       const turn = button === '0' && how === 'M' && screen().at[y - 1];
-      if (turn) turn.open = !turn.open;
+      if (turn) { if (screen().rows[y - 1].includes('Worked')) turn.shown = !turn.shown; else turn.open = !turn.open; }
       return '';
     });
     for (const key of rest) {

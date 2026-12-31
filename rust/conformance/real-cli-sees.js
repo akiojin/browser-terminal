@@ -10,7 +10,7 @@
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 // What is folded: commands, and else a whole turn (never one command alone).
 const COMMANDS = /^(\s*)▸ .*\b\d+ (commands?|tool calls)\b/;
-const ANY = /^(\s*)▸ (?!Ran node step\.cjs)/;
+const ANY = /^(\s*)▸ (?!Ran .*step\.cjs)/;
 
 /// Which of `words` do not follow each other in `text`.
 function lacks(text, words) {
@@ -155,7 +155,7 @@ async function sees(view, words, all = []) {
 /// was typed says `run this command: node …` and not `Ran node …`.)
 function answered(rows, word, order, full) {
   if (rows.join('').includes(word)) return 'word';
-  const ran = new RegExp(`^\\s*[▸▾•] Ran node step\\.cjs ${order}\\s*$`);
+  const ran = new RegExp(`^\\s*[▸▾•] Ran .*\\bstep\\.cjs ${order}\\b`);
   return full && order && rows.some((row) => ran.test(row)) ? 'ran' : null;
 }
 
@@ -166,15 +166,26 @@ async function answers(view, word, order) {
     const how = answered(await view.rows(), word, order, await view.full());
     if (how) return { ok: true, how };
   }
+  // From the bottom up to where the order was typed, and no further: what is
+  // above that is of an older one. (What is opened grows below the screen.)
   const opened = [];
-  while (await view.full() && opened.length < 5) {
+  if (!await view.full()) return { ok: false, how: null, opened };
+  await toTheEnd(view, 1);
+  for (let n = 0; n < 100; n++) {
     const screen = await settled(view);
     const how = answered(screen, word, order, true);
     if (how) return { ok: true, how, opened };
-    const row = screen.findLastIndex((line) => ANY.test(line));
-    if (row < 0) break;
-    opened.push(await unfold(view, screen, row, ANY));
-    if (opened.at(-1) === 'nothing') break;
+    const typed = screen.findLastIndex((line) => line.includes(`run this command: node step.cjs ${order}`));
+    const row = screen.findLastIndex((line, at) => at > typed && ANY.test(line));
+    if (row >= 0 && opened.length < 5) {
+      opened.push(await unfold(view, screen, row, ANY));
+      if (opened.at(-1) === 'nothing') break;
+      await toTheEnd(view, 1);
+      continue;
+    }
+    if (typed >= 0) break;
+    await view.wheel(-1);
+    if (!await changes(view, screen, 800)) break;
   }
   return { ok: false, how: null, opened };
 }

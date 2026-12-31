@@ -125,7 +125,9 @@ function runs() {
 const products = new Map();
 function product(commit) {
   if (!products.has(commit)) {
-    const said = spawnSync('git', ['-C', rust, 'rev-parse', ...['src', 'assets', 'rust/src', 'rust/launcher', 'rust/install', 'rust/build.rs', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/.cargo'].map((name) => `${commit}:${name}`)], { encoding: 'utf8' });
+    const said = spawnSync('git', ['-C', rust, 'rev-parse', ...['src', 'assets', 'rust/src', 'rust/launcher', 'rust/install', 'rust/build.rs', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/.cargo',
+      // (The program that is tested has these in it. The one that is given out has not.)
+      ...fs.readdirSync(__dirname).filter((name) => name.endsWith('.rs')).map((name) => `rust/spikes/291/${name}`)].map((name) => `${commit}:${name}`)], { encoding: 'utf8' });
     products.set(commit, said.status === 0 ? said.stdout.trim().split('\n') : commit);
   }
   return products.get(commit);
@@ -296,7 +298,8 @@ const steps = {
     let any = false;
     for (const run of runs()) {
       const wrong = Object.entries(run.result?.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
-      if (run.result?.passed !== false || wrong.join() !== 'answers_to_new_input' || run.result.what_the_page_showed?.how !== 'opened') continue;
+      // (One that was already looked at this way failed.)
+      if (run.result?.passed !== false || run.result.what_the_page_answered || wrong.join() !== 'answers_to_new_input' || run.result.what_the_page_showed?.how !== 'opened') continue;
       any = true;
       const { at } = read(path.join(taken, `${cli}-${run.way}-${run.n}`, 'lines.json'));
       // (Of the last order: what was typed is on the same screens.)
