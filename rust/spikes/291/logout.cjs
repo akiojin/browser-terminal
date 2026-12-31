@@ -22,6 +22,8 @@
 //                                               and in again at once
 //   node logout.cjs again <folder>              the logon that counts, meanwhile; a
 //                                               folder of its own
+//   node logout.cjs shared <folder> <codex>     two real Codex that share a server, signed
+//                                               in as nobody; a folder of its own
 //
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
@@ -866,7 +868,7 @@ async function quick(folder, rehearse) {
   const its = snapshot(processes(), one, kept);
   const tabs = (await ask(one, 'GET', '/sessions')).body.map((tab) => tab.id).sort();
   write(quicks(folder), { its, tabs });
-  if (!rehearse) return console.log('\n準備ができました。ログアウトして、すぐに（10 秒以内に）同じ試験用のユーザーで入り直してください。\n入り直したら、何も開かずに 1 分待ってください。');
+  if (!rehearse) return console.log('\n準備ができました。ログアウトして、すぐに（10 秒以内に）同じ試験用のユーザーで入り直してください。\n入り直したら、何も開かずに 1 分待ってください。\n終わったら、stop.command を開いてから（登録を消します）、ログアウトしてください。');
   // The same without a logout: the holders are told that they are of another
   // login, and a little later that it has ended.
   await until('the one that looks', 60, () => fs.existsSync(path.join(folder, 'looking')));
@@ -918,7 +920,8 @@ async function again(folder) {
   const now = processes();
   const left = its.filter((one) => runs(now, one));
   if (left.length) wrong.push(`前のログインの物が残っている: ${left.map((one) => `${one.role} ${one.pid}`).join(', ')}`);
-  const waited = fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS);
+  let waited = false;
+  try { waited = fs.readFileSync(path.join(one.data, 'logs', 'bt.log'), 'utf8').includes(WAITS); } catch (e) { wrong.push(e.message); }
   // Too late, there was nothing to wait for: that shows nothing.
   const late = !there;
   if (!late && !waited) wrong.push('前のログインの保持側が残っているのに、待たなかった');
@@ -930,6 +933,96 @@ async function again(folder) {
   process.exitCode = passed ? 0 : 1;
 }
 
+// --- the server that all the Codex of a user share (Unix) ----------------------
+/// Two tabs, a Codex in each, with nothing of the user's: a folder of their own
+/// and nobody signed in, so that no model can be asked. The first one starts
+/// the server. It has to outlive that one's tab, and bt.
+async function shared(folder, codex) {
+  if (WINDOWS) throw new Error('only on macOS and Linux');
+  const { all, made_by } = setup(folder);
+  if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
+  if (!codex || !path.isAbsolute(codex) || /['\n]/.test(codex) || !fs.statSync(codex).isFile()) throw new Error('which codex? Its whole path.');
+  const own = all.find((one) => one.name === 'counts');
+  const home = path.join(folder, 'codex-home');
+  if (fs.existsSync(home)) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  fs.mkdirSync(path.join(home, 'app-server-daemon'), { recursive: true });
+  // (No updates of itself, which would fetch something.)
+  write(path.join(home, 'app-server-daemon', 'settings.json'), { remoteControlEnabled: false, shutdownGraceSeconds: 5, updater: { autoUpdateEnabled: false } });
+  const listed = () => new Map(run('ps', ['-axwwo', 'pid=,args='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n').map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean).map((found) => [+found[1], found[2]]));
+  const isServer = (args) => / app-server .*--listen unix:/.test(args ?? '');
+  const wrong = [];
+  const said = {};
+  let server = null;
+  begin(folder, own);
+  try {
+    await until('bt to answer', 60, () => host(own));
+    const tabs = [];
+    const lands = path.join(folder, 'codex-work');
+    fs.mkdirSync(lands);
+    for (const name of ['first', 'second']) {
+      const before = new Set(processes().keys());
+      const tab = (await ask(own, 'POST', '/api/sessions', { name, profile: 'quiet' }))?.body;
+      if (!tab?.id) throw new Error('no tab');
+      const seat = path.join(own.data, 'pty-supervisor', tab.id, 'shell');
+      const shell = await until('the shell of a tab', 30, () => { try { return read(seat)?.pid; } catch { return null; } });
+      // (A shell that has just begun may not read yet.)
+      await pause(1500);
+      const line = `cd '${lands}' && CODEX_HOME='${home}' '${codex}'`;
+      await ask(own, 'POST', '/api/exec', { session: tab.id, expected_session: tab.id, expected_name: tab.user_name ?? tab.name ?? name, command: line });
+      // The program itself, which can be below a script that starts it.
+      const mine = () => { const now = processes(); const args = listed(); return withChildren(now, [shell]).filter((one) => one.pid !== shell && !before.has(one.pid) && !isServer(args.get(one.pid))); };
+      await until(`codex in the ${name} tab`, 60, () => mine().length);
+      if (name === 'first') {
+        server = await until('its shared server', 120, () => {
+          const now = processes();
+          const args = listed();
+          const below = new Set(withChildren(now, [shell]).map((one) => one.pid));
+          return [...now.values()].find((one) => isServer(args.get(one.pid)) && (below.has(one.pid) || args.get(one.pid).includes(home)));
+        });
+        said.server_below_the_first_tab = withChildren(processes(), [shell]).some((one) => one.pid === server.pid);
+        said.server_args = listed().get(server.pid).replaceAll(folder, '…');
+      }
+      await pause(4000);
+      tabs.push({ ...tab, shell, codex: mine() });
+    }
+    const [first, second] = tabs;
+    const there = (list) => { const now = processes(); return list.filter((one) => runs(now, one)).length; };
+    if (!second.codex.length || !there(second.codex)) throw new Error('2 つ目の Codex が動いていない');
+    const servers = () => { const args = listed(); return [...args].filter(([, line]) => isServer(line) && line.includes(home)).length; };
+    said.servers = servers();
+    if (!said.server_below_the_first_tab) wrong.push('サーバーが、最初のタブの下にいない。この形では何も示していない');
+    await ask(own, 'DELETE', `/sessions/${first.id}`);
+    await until('the first tab to go', 40, () => !there(first.codex) && !fs.existsSync(path.join(own.data, 'pty-supervisor', first.id)));
+    await pause(5000);
+    said.after_the_first_tab = { server: there([server]), second: there(second.codex) };
+    if (!said.after_the_first_tab.server) wrong.push('最初のタブを閉じたら、共有サーバーも終わった');
+    if (said.after_the_first_tab.second !== second.codex.length) wrong.push('最初のタブを閉じたら、2 つ目の Codex も終わった');
+    // bt goes, and comes again.
+    process.kill(await host(own), 'SIGKILL');
+    await until('bt to go', 20, async () => !(await host(own)));
+    await pause(3000);
+    begin(folder, own);
+    await until('bt to answer again', 60, async () => ((await ask(own, 'GET', '/sessions'))?.body ?? []).some((tab) => tab.id === second.id && tab.alive));
+    said.after_bt_came_again = { server: there([server]), second: there(second.codex) };
+    if (!said.after_bt_came_again.server || said.after_bt_came_again.second !== second.codex.length) wrong.push('bt が入れ替わったら、Codex かサーバーが終わった');
+    await ask(own, 'DELETE', `/sessions/${second.id}`);
+    await until('the second tab to go', 40, () => !there(second.codex));
+    said.after_both_tabs = { server: there([server]) };
+  } catch (e) { wrong.push(e.message); }
+  // What this has begun ends with it: the server by its own command, and by its
+  // number only if that is still the same process.
+  spawnSync(codex, ['app-server', 'daemon', 'stop'], { env: { ...process.env, CODEX_HOME: home }, encoding: 'utf8', timeout: 30000 });
+  if (server && runs(processes(), server)) { process.kill(server.pid, 'SIGTERM'); await pause(3000); }
+  const pid = await host(own);
+  if (pid) fs.appendFileSync(picks(folder), `quit@${pid}\n`);
+  await until('bt to end', 60, async () => !(await host(own))).catch((e) => wrong.push(e.message));
+  if (server && runs(processes(), server)) wrong.push(`共有サーバーが残っている（PID ${server.pid}）`);
+  const passed = !wrong.length;
+  write(path.join(folder, 'result.json'), { shared: true, passed, wrong, said, system: `${process.platform} ${os.release()}`, at: new Date().toISOString() });
+  console.log(`普段の形の Codex: ${passed ? '合格' : `不合格（${wrong.join('、')}）`}\n${JSON.stringify(said)}`);
+  process.exitCode = passed ? 0 : 1;
+}
+
 async function clean(folder) {
   const { all, made_by } = setup(folder);
   if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
@@ -937,7 +1030,8 @@ async function clean(folder) {
   for (const one of all) if (await host(one)) throw new Error(`${one.name} still serves`);
   const { targets } = fs.existsSync(path.join(folder, 'ready.json')) ? read(path.join(folder, 'ready.json')) : { targets: [] };
   const more = fs.existsSync(calledOff(folder)) ? read(calledOff(folder)) : { its: [], windows: [] };
-  const those = [...targets, ...more.its, ...more.windows];
+  const back = fs.existsSync(quicks(folder)) ? read(quicks(folder)).its : [];
+  const those = [...targets, ...more.its, ...more.windows, ...back];
   const still = () => { const now = processes(); return those.filter((one) => runs(now, one)); };
   // (A bt that has just been told to quit answers no more, and still saves and
   // waits for what its terminals ran: up to 15 s.)
@@ -956,11 +1050,11 @@ async function clean(folder) {
 
 const [step, where, more] = process.argv.slice(2);
 const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, judge, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
-  quick: (folder) => quick(folder, more === '--rehearse'), again,
+  quick: (folder) => quick(folder, more === '--rehearse'), again, shared: (folder) => shared(folder, more),
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {
-  console.error('node logout.cjs prepare|arm|start|disarm|count|judge|clean|sleep|block|called-off|quick|again <folder>');
+  console.error('node logout.cjs prepare|arm|start|disarm|count|judge|clean|sleep|block|called-off|quick|again|shared <folder>');
   process.exit(2);
 }
 Promise.resolve().then(() => steps[step](path.resolve(where))).catch((e) => {
