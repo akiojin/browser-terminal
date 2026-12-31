@@ -721,13 +721,14 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         .collect();
     // The page has what ran while nobody was there, in its own rows.
     let args: Vec<_> = alone.iter().map(|s| s["arg"].clone()).collect();
-    let sees = t.page.as_mut().map(|page| page.asked(json!({"do": "sees", "words": args})));
+    let all: Vec<_> = t.steps().iter().map(|s| s["arg"].clone()).collect();
+    let sees = t.page.as_mut().map(|page| page.asked(json!({"do": "sees", "words": args, "all": all})));
     // A new order, and the CLI's answer to it: a word that nobody typed.
     let order = number();
     let answer: String = order.chars().rev().collect();
     t.enter(&format!("Please run this command: node step.cjs {order}"));
     wait_for("the new command", Duration::from_secs(90), || !t.arg_starts(&order).is_empty());
-    let shown = t.page.as_mut().map(|page| page.asked(json!({"do": "shows", "word": answer})));
+    let shown = t.page.as_mut().map(|page| page.asked(json!({"do": "shows", "word": answer, "order": order})));
     t.wait_quiet();
     let narrow = t.page.as_mut().map(|page| page.asked(json!({"do": "narrow"})));
     let twice = narrow.as_ref().map(|n| {
@@ -802,6 +803,7 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         "times_on_the_page": sees.as_ref().map(|s| s["times"].clone()),
         // (All of it: where the CLI folds what is done, how that was opened.)
         "what_the_page_showed": sees,
+        "what_the_page_answered": shown,
     })
 }
 

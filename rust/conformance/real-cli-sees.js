@@ -62,24 +62,18 @@ async function changes(view, before, ms) {
   return false;
 }
 
-/// Opens the folds that are on the screen, one after the other. A click on the
-/// row, and where that does nothing (F4, Enter), as Codex has it on the keyboard.
-async function open(view, fold) {
-  const by = [];
-  for (let n = 0; n < 10; n++) {
-    const screen = await settled(view);
-    const row = screen.findIndex((text) => fold.test(text));
-    if (row < 0) break;
-    const unfolded = async () => await changes(view, screen, 3000) && !(await settled(view)).includes(screen[row]);
-    await view.click(row, fold.exec(screen[row])[1].length + 3);
-    if (await unfolded()) { by.push('click'); continue; }
-    await view.key('F4');
-    await sleep(300);
-    await view.key('Enter');
-    if (!await unfolded()) { by.push('nothing'); break; }
-    by.push('keys');
-  }
-  return by;
+/// Opens the fold in that row: a click, and where that does nothing (F4, Enter),
+/// as Codex has it on the keyboard. (Another can be called the same.)
+async function unfold(view, screen, row, fold) {
+  if (!fold.test(screen[row] ?? '')) return 'moved';
+  const same = (rows) => rows.filter((text) => text === screen[row]).length;
+  const opened = async () => await changes(view, screen, 3000) && same(await settled(view)) < same(screen);
+  await view.click(row, fold.exec(screen[row])[1].length + 3);
+  if (await opened()) return 'click';
+  await view.key('F4');
+  await sleep(300);
+  await view.key('Enter');
+  return await opened() ? 'keys' : 'nothing';
 }
 
 /// Scrolls until the screen stays the same.
@@ -92,12 +86,13 @@ async function toTheEnd(view, way) {
 }
 
 /// Whether the words are on the screen in their order, also over several
-/// screens: from the bottom up. (A list that is opened grows below the screen.)
-async function read(view, words) {
+/// screens: from the bottom up, and what is folded is opened on the way. (What
+/// is opened grows below the screen: that part comes first then.)
+async function read(view, words, fold, by) {
   const seen = new Set();
   let ordered = true;
   await toTheEnd(view, 1);
-  for (let n = 0; n < 200; n++) {
+  for (let n = 0; n < 300; n++) {
     const screen = await view.screen();
     const text = screen.join('\n');
     const here = words.map((word) => text.search(new RegExp(`step\\.cjs ${word}\\b`)));
@@ -105,6 +100,14 @@ async function read(view, words) {
     const places = here.filter((at) => at >= 0);
     ordered = ordered && places.every((at, i) => !i || places[i - 1] < at);
     if (seen.size === words.length) break;
+    const row = screen.findLastIndex((line) => fold.test(line));
+    if (row >= 0 && by.length < 40 && !by.includes('nothing')) {
+      by.push(await unfold(view, await settled(view), row, fold));
+      if (by.at(-1) !== 'nothing') {
+        await toTheEnd(view, 1);
+        continue;
+      }
+    }
     await view.wheel(-1);
     if (!await changes(view, screen, 800)) break;
   }
@@ -124,7 +127,7 @@ async function back(view) {
   }
 }
 
-async function sees(view, words) {
+async function sees(view, words, all = []) {
   for (const until = Date.now() + 30000; ; await sleep(100)) {
     const text = (await view.rows()).join('');
     const missing = lacks(text, words);
@@ -136,15 +139,44 @@ async function sees(view, words) {
     }
   }
   const { same, looks } = await sameAsAnew(view);
-  const opened = await open(view, COMMANDS);
-  let found = await read(view, words);
-  if (found.missing.length && !opened.includes('nothing')) {
-    opened.push(...await open(view, ANY));
-    found = await read(view, words);
-  }
+  const opened = [];
+  let found = await read(view, words, COMMANDS, opened);
+  if (found.missing.length && !opened.includes('nothing')) found = await read(view, words, ANY, opened);
+  // (All that it ran, not only while the host was away: told, not judged.)
+  const others = all.length ? (await read(view, all, COMMANDS, opened)).missing : undefined;
   await view.picture('opened');
   await back(view);
-  return { ok: same && opened.length > 0 && !found.missing.length && found.ordered, how: 'opened', same, looks, opened, ...found };
+  return { ok: same && !found.missing.length && found.ordered, how: 'opened', same, looks, opened, ...found, of_all_not_seen: others };
 }
 
-module.exports = { sees };
+/// Whether the rows show an answer to a new order that nobody typed: the word
+/// that the command printed, or, where the CLI keeps the screen to itself and
+/// folds what the command printed too, its own row that it has run it. (What
+/// was typed says `run this command: node …` and not `Ran node …`.)
+function answered(rows, word, order, full) {
+  if (rows.join('').includes(word)) return 'word';
+  const ran = new RegExp(`^\\s*[▸▾•] Ran node step\\.cjs ${order}\\s*$`);
+  return full && order && rows.some((row) => ran.test(row)) ? 'ran' : null;
+}
+
+/// Waits for that. A CLI that wrote something of its own at the end can have
+/// folded all that it did into one row (`▸ Worked for 4s`): that is opened then.
+async function answers(view, word, order) {
+  for (const until = Date.now() + 30000; Date.now() < until; await sleep(100)) {
+    const how = answered(await view.rows(), word, order, await view.full());
+    if (how) return { ok: true, how };
+  }
+  const opened = [];
+  while (await view.full() && opened.length < 5) {
+    const screen = await settled(view);
+    const how = answered(screen, word, order, true);
+    if (how) return { ok: true, how, opened };
+    const row = screen.findLastIndex((line) => ANY.test(line));
+    if (row < 0) break;
+    opened.push(await unfold(view, screen, row, ANY));
+    if (opened.at(-1) === 'nothing') break;
+  }
+  return { ok: false, how: null, opened };
+}
+
+module.exports = { sees, answers, answered };

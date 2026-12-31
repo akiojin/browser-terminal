@@ -38,7 +38,8 @@ function whole() {
       if (ran.length > 1) put(`${turn.open ? '▾' : '▸'} Ran ${ran.length} commands`, turn);
       if (ran.length && (turn.open || ran.length === 1)) for (const one of ran) put(`  ▸ Ran node step.cjs ${one}`);
       if (turn.now) put(`• Running node step.cjs ${turn.now}`);
-      if (turn.last) put(`• ${turn.last}`);
+      // (What the command said stays folded, as Codex can leave it.)
+      if (turn.last) put('Worked');
     }
     const height = process.stdout.rows - 2;
     const from = Math.max(0, rows.length - height - up);

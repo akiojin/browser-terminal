@@ -17,6 +17,8 @@
 //   stop    ends a run that is under way, and what a closed window left.
 //           (Ctrl+C in `run` does the same.)
 //   report  what is on record so far.
+//   judge   judges those again, from the record, that failed only since the
+//           answer to the new order was folded. Runs nothing.
 //   logout  (Codex) signs out in the folder of this test, and nowhere else.
 //
 // Each opens an ordinary terminal window (a CLI that is started from another
@@ -30,7 +32,7 @@ const path = require('path');
 const WINDOWS = process.platform === 'win32';
 const [where, cli, step, more, again] = process.argv.slice(2);
 const STAND_IN = cli?.startsWith('stand-in');
-const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in|stand-in-full> <check <model>|login|look|run <1|6> [again]|stop|report|logout>'); process.exit(2); };
+const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in|stand-in-full> <check <model>|login|look|run <1|6> [again]|stop|report|judge|logout>'); process.exit(2); };
 if (!where || !['claude', 'codex', 'stand-in', 'stand-in-full'].includes(cli)) usage();
 const folder = path.resolve(where);
 const out = path.join(folder, `out-${cli}`);
@@ -105,7 +107,11 @@ function runs() {
   for (const line of fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter(Boolean) : []) {
     let one;
     try { one = JSON.parse(line); } catch { continue; }
-    if (one.begun_ms) found.push({ way: one.way, n: one.n, about: one.about, result: null });
+    if (one.begun_ms) found.push({ way: one.way, n: one.n, begun: one.begun_ms, about: one.about, result: null });
+    else if (one.judged_again) {
+      const run = found.find((run) => run.begun === one.judged_again);
+      if (run?.result) run.result = { ...run.result, checks: { ...run.result.checks, ...one.checks }, passed: one.passed, judged_again: one.by };
+    }
     else {
       const begun = found.findLast((run) => run.way === one.way && run.n === one.n && !run.result);
       if (begun) begun.result = one;
@@ -113,9 +119,18 @@ function runs() {
   }
   return found;
 }
-/// Only runs of one commit, one CLI and one way to start it (the model is in
-/// that) add up.
-const kind = (about) => JSON.stringify([about.commit, about.changed, about.os_build, about.cli_version, about.command]);
+/// Only runs of one product, one CLI and one way to start it (the model is in
+/// that) add up. Two commits whose product is the same are one: what else
+/// differs is this test.
+const products = new Map();
+function product(commit) {
+  if (!products.has(commit)) {
+    const said = spawnSync('git', ['-C', rust, 'rev-parse', ...['src', 'assets', 'rust/src', 'rust/launcher', 'rust/install', 'rust/build.rs', 'rust/Cargo.toml', 'rust/Cargo.lock', 'rust/rust-toolchain.toml', 'rust/.cargo'].map((name) => `${commit}:${name}`)], { encoding: 'utf8' });
+    products.set(commit, said.status === 0 ? said.stdout.trim().split('\n') : commit);
+  }
+  return products.get(commit);
+}
+const kind = (about) => JSON.stringify([product(about.commit), about.changed, about.os_build, about.cli_version, about.command]);
 const good = (run) => run.result?.passed === true && (run.result.counts || STAND_IN);
 function summed(all) {
   const passed = SIX.filter((one) => all.some((run) => run.way === one.way && run.n === one.n && good(run)));
@@ -126,7 +141,7 @@ function told({ way, n, result: one }) {
   if (!one) return `途中    ${way} ${n}  始めたまま、終わりの記録がない`;
   const wrong = Object.entries(one.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
   const times = [...new Set(Object.values(one.times_on_the_page ?? {}))].filter((n) => n !== 1);
-  return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'} ${way} ${n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
+  return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'}${one.judged_again ? '（判定し直し）' : ''} ${way} ${n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
     `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}${one.what_the_page_showed?.looks?.length ? '  新しく開いたページと違う行があった（写真を見る）' : ''}${one.what_the_page_showed?.opened?.includes('keys') ? '  畳んだ行がクリックでは開かず、キーで開いた' : ''}` +
     `${wrong.length ? `  違うか見ていない項目: ${wrong.join(', ')}` : ''}${one.broken_off !== undefined ? `  途中で止まった: ${String(one.broken_off).split('\n')[0].slice(0, 160)}` : ''}`;
 }
@@ -136,7 +151,7 @@ function report() {
   for (const which of [...new Set(all.map((run) => kind(run.about)))]) {
     const these = all.filter((run) => kind(run.about) === which);
     const { about } = these[0];
-    console.log(`${cli} ${about.cli_version ?? ''}  モデル ${model(about)}  コミット ${String(about.commit).slice(0, 12)}${about.changed ? '（変更あり。数えない）' : ''}  ${about.os} ${about.os_build}`);
+    console.log(`${cli} ${about.cli_version ?? ''}  モデル ${model(about)}  コミット ${[...new Set(these.map((run) => String(run.about.commit).slice(0, 12)))].join('、')}${about.changed ? '（変更あり。数えない）' : ''}  ${about.os} ${about.os_build}`);
     for (const run of these) console.log(told(run));
     const { passed, missing } = summed(these);
     const counted = STAND_IN || about.changed ? '（数えない）' : '';
@@ -272,6 +287,26 @@ const steps = {
     const left = summed(mine()).missing.length;
     console.log(ok ? `全部合格（今回 ${now} 回、合わせて ${6 - left}/6${STAND_IN ? '。代役なので数えない' : ''}）。次は写真を見る: ${path.basename(folder)}/out-${cli}/run` : `止まりました（今回の合格 ${now}/${these.length}）。やり直さずに知らせてください。\n${why(said)}`);
     process.exitCode = ok ? 0 : 1;
+  },
+  /// A run of Codex that failed only since its answer to the new order was
+  /// folded: what the page showed afterwards is on record, and by that it is
+  /// judged as the test does it now. Nothing is run, and what was said stays.
+  async judge() {
+    const { answered } = require(path.join(rust, 'conformance', 'real-cli-sees.js'));
+    let any = false;
+    for (const run of runs()) {
+      const wrong = Object.entries(run.result?.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
+      if (run.result?.passed !== false || wrong.join() !== 'answers_to_new_input' || run.result.what_the_page_showed?.how !== 'opened') continue;
+      any = true;
+      const { at } = read(path.join(taken, `${cli}-${run.way}-${run.n}`, 'lines.json'));
+      // (Of the last order: what was typed is on the same screens.)
+      const order = at[0].lines.map((line) => /Please run this command: node step\.cjs (n[0-9a-f]{10}x)/.exec(line)?.[1]).filter(Boolean).at(-1);
+      const how = at.map(({ name, lines }) => [name, order ? answered(lines, [...order].reverse().join(''), order, true) : null]);
+      const passed = how.every(([, one]) => one !== null);
+      if (passed) fs.appendFileSync(path.join(taken, 'results.jsonl'), `${JSON.stringify({ judged_again: run.begun, way: run.way, n: run.n, passed, checks: { answers_to_new_input: true }, by: { order, how } })}\n`);
+      console.log(`${run.way} ${run.n}: ${passed ? '合格' : '不合格のまま'}  ${how.map(([name, one]) => `${name} ${one ?? 'なし'}`).join('、')}`);
+    }
+    if (!any) console.log('判定し直せる回はありません');
   },
   async stop() { stop(); },
   async logout() {

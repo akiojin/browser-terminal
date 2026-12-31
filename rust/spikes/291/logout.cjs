@@ -947,11 +947,17 @@ async function shared(folder, codex, signedIn) {
   // (Without a sign-in Codex 0.180.0 shows its sign-in first, and no server has
   // begun by then: seen on a Mac. So the one of the test, after its runs.)
   const home = signedIn ? path.resolve(signedIn) : path.join(folder, 'codex-home');
-  if (signedIn && (!fs.existsSync(path.join(home, 'auth.json')) || path.resolve(os.homedir(), '.codex') === home || home.includes("'"))) throw new Error('the CODEX_HOME of the test, signed in');
+  // (Its server is ended here. It has to be the test's own, and no run under way.)
+  const its = (name) => path.join(path.dirname(home), name);
+  if (signedIn && (path.basename(home) !== 'codex-home' || fs.lstatSync(home).isSymbolicLink() || home.includes("'") || !fs.existsSync(path.join(home, 'auth.json')) || !fs.existsSync(its('cli/.bt-acceptance')) || fs.existsSync(its('busy')))) throw new Error('the CODEX_HOME of the test (<folder>/codex-home), signed in, with no run under way');
   if (!signedIn && fs.existsSync(home)) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   fs.mkdirSync(path.join(home, 'app-server-daemon'), { recursive: true });
   // (No updates of itself, which would fetch something.)
   if (!fs.existsSync(path.join(home, 'app-server-daemon', 'settings.json'))) write(path.join(home, 'app-server-daemon', 'settings.json'), { remoteControlEnabled: false, shutdownGraceSeconds: 5, updater: { autoUpdateEnabled: false } });
+  // (Without the plugins of the account. Not with `-c`: the server would differ.)
+  const config = path.join(home, 'config.toml');
+  const has = fs.existsSync(config) ? fs.readFileSync(config, 'utf8') : '';
+  if (!/^\s*\[?\s*features\b/m.test(has)) fs.writeFileSync(config, `${has}${has && !has.endsWith('\n') ? '\n' : ''}\n[features]\nplugins = false\napps = false\n`);
   const listed = () => new Map(run('ps', ['-axwwo', 'pid=,args='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n').map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean).map((found) => [+found[1], found[2]]));
   const isServer = (args) => / app-server .*--listen unix:/.test(args ?? '');
   const wrong = [];
@@ -962,7 +968,7 @@ async function shared(folder, codex, signedIn) {
     await until('bt to answer', 60, () => host(own));
     const tabs = [];
     // (The test's folder is trusted already: no question comes first.)
-    const lands = signedIn ? path.join(path.dirname(home), 'cli') : path.join(folder, 'codex-work');
+    const lands = signedIn ? its('cli') : path.join(folder, 'codex-work');
     fs.mkdirSync(lands, { recursive: true });
     for (const name of ['first', 'second']) {
       const before = new Set(processes().keys());
@@ -985,7 +991,7 @@ async function shared(folder, codex, signedIn) {
           return [...now.values()].find((one) => isServer(args.get(one.pid)) && (below.has(one.pid) || args.get(one.pid).includes(home)));
         });
         said.server_below_the_first_tab = withChildren(processes(), [shell]).some((one) => one.pid === server.pid);
-        said.server_args = listed().get(server.pid).replaceAll(folder, '…');
+        said.server_args = listed().get(server.pid).replaceAll(signedIn ? path.dirname(home) : folder, '…');
       }
       await pause(4000);
       tabs.push({ ...tab, shell, codex: mine() });
