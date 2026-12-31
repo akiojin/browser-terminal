@@ -2,7 +2,7 @@
 //! lost and is away for 30 seconds (BT-008 FR-20, AC-9). By hand, on the real
 //! machines: it uses the CLI that is installed there, as whoever runs it.
 //!
-//! `BT_ACCEPT_CLI`: `claude`, `codex`, or `stand-in` to try the test itself,
+//! `BT_ACCEPT_CLI`: `claude`, `codex`, or `stand-in` (`stand-in-full`) to try the test itself,
 //! which counts for nothing. `BT_ACCEPT_MODEL`: the model, which settles what a
 //! run costs. `BT_ACCEPT_DIR`: the folder the CLI works in, for this test only,
 //! which the CLI trusts already (how: `spikes/291/ACCEPTANCE.md`, and not by
@@ -141,6 +141,7 @@ fn command(cli: &str) -> String {
             all
         }
         "stand-in" => "node stand-in.cjs".into(),
+        "stand-in-full" => "node stand-in.cjs full".into(),
         other => panic!("BT_ACCEPT_CLI: {other}?"),
     }
 }
@@ -158,7 +159,7 @@ fn servers(set: &str) -> Vec<String> {
 
 /// What has to be so before a real CLI is asked anything.
 fn ready_for(cli: &str) {
-    if cli == "stand-in" {
+    if cli.starts_with("stand-in") {
         return;
     }
     let work = setting("BT_ACCEPT_DIR").expect("BT_ACCEPT_DIR: a folder that the CLI trusts already");
@@ -202,7 +203,7 @@ fn same_in_the_tab(cli: &str, work: &Path, enter: impl FnOnce(&str)) {
     enter("node tab.cjs tab");
     let read = || serde_json::from_slice::<Value>(&fs::read(work.join("tab")).ok()?).ok();
     wait_for("what is set in the tab", Duration::from_secs(60), || read().is_some());
-    if cli != "stand-in" {
+    if !cli.starts_with("stand-in") {
         let none: [&str; 0] = [];
         assert_eq!(strange(cli, &read().unwrap()), none, "set in the tab, by the startup files of its shell: nothing was started");
     }
@@ -293,7 +294,7 @@ fn about(cli: &str) -> Value {
     json!({
         "commit": git("rev-parse HEAD"), "changed": git("status --porcelain").is_none_or(|said| !said.is_empty()),
         "bt": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "os_build": ask_cli(system),
-        "cli_version": (cli != "stand-in").then(|| version_of(&program(cli))),
+        "cli_version": (!cli.starts_with("stand-in")).then(|| version_of(&program(cli))),
         "started_from": "the console entry, by the test",
         "command": command(cli),
     })
@@ -798,7 +799,9 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         "missing": missing, "holes": holes, "left": left,
         // For a person to look at beside the pictures.
         "the_order_on_the_screen_wide_narrow_wide": twice,
-        "times_on_the_page": sees.map(|s| s["times"].clone()),
+        "times_on_the_page": sees.as_ref().map(|s| s["times"].clone()),
+        // (All of it: where the CLI folds what is done, how that was opened.)
+        "what_the_page_showed": sees,
     })
 }
 
@@ -806,7 +809,7 @@ fn with_page() -> bool {
     setting("BT_ACCEPT_PAGE").as_deref() != Some("0")
 }
 fn counts(cli: &str) -> bool {
-    cli != "stand-in" && with_page() && setting("BT_ACCEPT_COMMAND").is_none()
+    !cli.starts_with("stand-in") && with_page() && setting("BT_ACCEPT_COMMAND").is_none()
 }
 
 /// Both tests by hand use the same folder: one after the other.

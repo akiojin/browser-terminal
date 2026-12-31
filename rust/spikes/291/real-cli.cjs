@@ -1,7 +1,7 @@
 // #291: the runs with a real CLI (BT-008 FR-20), one short line for each step.
 // What they are and what has to be seen first: ACCEPTANCE.md, "実 CLI".
 //
-//   node real-cli.cjs <folder> <claude|codex|stand-in> <step> [...]
+//   node real-cli.cjs <folder> <claude|codex|stand-in|stand-in-full> <step> [...]
 //
 //   check <model>  what the CLI is started with, and whether a tab has the
 //           same settings. No model is asked.
@@ -29,8 +29,9 @@ const path = require('path');
 
 const WINDOWS = process.platform === 'win32';
 const [where, cli, step, more, again] = process.argv.slice(2);
-const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in> <check <model>|login|look|run <1|6> [again]|stop|report|logout>'); process.exit(2); };
-if (!where || !['claude', 'codex', 'stand-in'].includes(cli)) usage();
+const STAND_IN = cli?.startsWith('stand-in');
+const usage = () => { console.error('node real-cli.cjs <folder> <claude|codex|stand-in|stand-in-full> <check <model>|login|look|run <1|6> [again]|stop|report|logout>'); process.exit(2); };
+if (!where || !['claude', 'codex', 'stand-in', 'stand-in-full'].includes(cli)) usage();
 const folder = path.resolve(where);
 const out = path.join(folder, `out-${cli}`);
 const work = path.join(folder, 'cli');
@@ -43,7 +44,7 @@ for (const dir of [out, work, ...(cli === 'codex' ? [home] : [])]) fs.mkdirSync(
 /// The model is settled once for a folder, and not by default.
 function chosen() {
   const file = path.join(out, 'model.txt');
-  if (cli === 'stand-in') return 'none';
+  if (STAND_IN) return 'none';
   if (!fs.existsSync(file)) throw new Error('先に check <モデル> を（使う量が決まります）');
   const name = fs.readFileSync(file, 'utf8');
   if (!/^[\w.[\]-]+$/.test(name)) throw new Error(`model: ${name}?`);
@@ -54,7 +55,7 @@ const settings = (own) => ({
   BT_ACCEPT_CLI: cli, BT_ACCEPT_MODEL: chosen(), BT_ACCEPT_DIR: work, BT_ACCEPT_OUT: out, ...own,
   ...(cli === 'codex' && { CODEX_HOME: home }),
   // (Only to try this script.)
-  ...(cli === 'stand-in' && process.env.BT_ACCEPT_PAGE && { BT_ACCEPT_PAGE: process.env.BT_ACCEPT_PAGE }),
+  ...(STAND_IN && process.env.BT_ACCEPT_PAGE && { BT_ACCEPT_PAGE: process.env.BT_ACCEPT_PAGE }),
 });
 
 /// In a window of its own. `said`: what is printed goes to that file and not to
@@ -115,7 +116,7 @@ function runs() {
 /// Only runs of one commit, one CLI and one way to start it (the model is in
 /// that) add up.
 const kind = (about) => JSON.stringify([about.commit, about.changed, about.os_build, about.cli_version, about.command]);
-const good = (run) => run.result?.passed === true && (run.result.counts || cli === 'stand-in');
+const good = (run) => run.result?.passed === true && (run.result.counts || STAND_IN);
 function summed(all) {
   const passed = SIX.filter((one) => all.some((run) => run.way === one.way && run.n === one.n && good(run)));
   const missing = SIX.filter((one) => !passed.includes(one));
@@ -126,7 +127,7 @@ function told({ way, n, result: one }) {
   const wrong = Object.entries(one.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
   const times = [...new Set(Object.values(one.times_on_the_page ?? {}))].filter((n) => n !== 1);
   return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'} ${way} ${n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
-    `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}` +
+    `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}${one.what_the_page_showed?.looks?.length ? '  画面が見比べの間に変わった（写真を見る）' : ''}` +
     `${wrong.length ? `  違うか見ていない項目: ${wrong.join(', ')}` : ''}${one.broken_off !== undefined ? `  途中で止まった: ${String(one.broken_off).split('\n')[0].slice(0, 160)}` : ''}`;
 }
 const model = (about) => /--model '([^']*)'/.exec(about.command)?.[1] ?? 'なし';
@@ -138,7 +139,7 @@ function report() {
     console.log(`${cli} ${about.cli_version ?? ''}  モデル ${model(about)}  コミット ${String(about.commit).slice(0, 12)}${about.changed ? '（変更あり。数えない）' : ''}  ${about.os} ${about.os_build}`);
     for (const run of these) console.log(told(run));
     const { passed, missing } = summed(these);
-    const counted = cli === 'stand-in' || about.changed ? '（数えない）' : '';
+    const counted = STAND_IN || about.changed ? '（数えない）' : '';
     console.log(`合格 ${passed.length}/6${counted}、始めた ${these.length}${missing.length ? `、残り: ${missing.map((one) => `${one.way} ${one.n}`).join('、')}` : ''}`);
   }
   if (!all.length) console.log(`${cli}: まだ動かしていません`);
@@ -222,7 +223,7 @@ const steps = {
   async run() {
     if (!['1', '6'].includes(more) || (again && again !== 'again')) usage();
     const about = checked();
-    if (cli !== 'stand-in') {
+    if (!STAND_IN) {
       const git = (...args) => spawnSync('git', ['-C', rust, ...args], { encoding: 'utf8' }).stdout.trim();
       if (about.changed || git('status', '--porcelain')) throw new Error('この worktree には変更があります。数えられないので、始めません');
       if (git('rev-parse', 'HEAD') !== about.commit) throw new Error('check のあとでコミットが変わっています。check からやり直してください');
@@ -269,7 +270,7 @@ const steps = {
     const now = runs().slice(before).filter((run) => good(run) && kind(run.about) === kind(about)).length;
     const ok = ended && now === these.length;
     const left = summed(mine()).missing.length;
-    console.log(ok ? `全部合格（今回 ${now} 回、合わせて ${6 - left}/6${cli === 'stand-in' ? '。代役なので数えない' : ''}）。次は写真を見る: ${path.basename(folder)}/out-${cli}/run` : `止まりました（今回の合格 ${now}/${these.length}）。やり直さずに知らせてください。\n${why(said)}`);
+    console.log(ok ? `全部合格（今回 ${now} 回、合わせて ${6 - left}/6${STAND_IN ? '。代役なので数えない' : ''}）。次は写真を見る: ${path.basename(folder)}/out-${cli}/run` : `止まりました（今回の合格 ${now}/${these.length}）。やり直さずに知らせてください。\n${why(said)}`);
     process.exitCode = ok ? 0 : 1;
   },
   async stop() { stop(); },

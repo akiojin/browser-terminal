@@ -11,6 +11,8 @@
 //   {"do":"back"}                     waits until the page is connected again
 //   {"do":"shows","word":…}           waits for a word in the page's own rows
 //   {"do":"sees","words":[…]}         the same for all of them, in this order
+//                                     (what that is where a CLI folds them:
+//                                     real-cli-sees.js)
 //   {"do":"narrow"}                   other columns and back: rows and pictures
 //   {"do":"state"}                    where the page is, when something went wrong
 //   {"do":"quit"}
@@ -20,6 +22,7 @@ const path = require('path');
 const readline = require('readline');
 const { sleep } = require('./lib');
 const { launchBrowser, allLines, attached } = require('./ui');
+const { sees } = require('./real-cli-sees');
 
 const [base, token, session, pictures] = process.argv.slice(2);
 const say = (answer) => process.stdout.write(`${JSON.stringify(answer)}\n`);
@@ -40,20 +43,38 @@ let lost = 0;
 
 const steps = {
   async sees(page, { words }) {
-    const until = Date.now() + 30000;
-    for (;;) {
-      const text = (await allLines(page)).join('');
-      let at = 0;
-      const missing = words.filter((word) => {
-        const found = text.indexOf(word, at);
-        if (found >= 0) at = found + word.length;
-        return found < 0;
-      });
-      if (!missing.length || Date.now() > until) {
-        return { ok: words.length > 0 && !missing.length, missing, times: words.map((word) => text.split(`step.cjs ${word}`).length - 1) };
-      }
-      await sleep(100);
-    }
+    return sees({
+      rows: () => allLines(page),
+      screen: () => page.evaluate(() => Array.from({ length: term.rows }, (_, row) => term.lineText(row).replace(/\s+$/, ''))),
+      full: () => page.evaluate(() => term.altActive),
+      // (A browser of its own, which has nothing of this one's.)
+      async anew() {
+        const other = await (await page.context().browser().newContext({ viewport: page.viewportSize() })).newPage();
+        try {
+          await other.goto(`${base}/?token=${encodeURIComponent(token)}&session=${session}`);
+          await attached(other, session);
+          let last = null;
+          for (const until = Date.now() + 15000; Date.now() < until; await sleep(500)) {
+            const now = await other.evaluate(() => Array.from({ length: term.rows }, (_, row) => term.lineText(row).replace(/\s+$/, '')));
+            if (last && now.some(Boolean) && now.join('\n') === last.join('\n')) break;
+            last = now;
+          }
+          await picture(other, 'anew');
+          return last;
+        } finally { await other.context().close(); }
+      },
+      async click(row, column) {
+        const at = await page.evaluate(([y, x]) => {
+          const box = termEl.getBoundingClientRect();
+          const style = getComputedStyle(termEl);
+          return { x: box.left + (parseFloat(style.paddingLeft) || 0) + (x + 0.5) * charW, y: box.top + (parseFloat(style.paddingTop) || 0) + (y + 0.5) * lineH };
+        }, [row, column]);
+        await page.mouse.click(at.x, at.y);
+      },
+      key: (name) => page.keyboard.press(name),
+      async wheel(way) { await page.hover('#termwrap'); await page.mouse.wheel(0, way * 200); },
+      picture: (name) => picture(page, name),
+    }, words);
   },
   async type(page, { text }) {
     await page.click('#termwrap');
