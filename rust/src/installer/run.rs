@@ -120,7 +120,7 @@ pub fn answer_install_command() {
     keep_standard_handles();
     let machine = Machine::this();
     let done = match &options.from_node {
-        None => fresh(&options, &machine),
+        None => fresh(&options, &machine).and_then(|()| close_switch(&options)),
         Some(tree) => switch(&options, tree, &machine),
     };
     match done {
@@ -518,7 +518,7 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
     // Even --no-start can replace the selection for the next login.
     let area = machine.config_dir();
     if area.try_exists().map_err(|e| format!("cannot check the data directory: {e}"))? {
-        crate::supervisor::check(&area)?;
+        nothing_kept(&area).map_err(|why| format!("{why} Nothing was changed."))?;
     }
     if let Some(file) = loose_copy {
         return take_in(options, machine, &file);
@@ -568,6 +568,21 @@ fn fresh(options: &Options, machine: &Machine) -> Result<(), String> {
         }
     } else {
         say(format!("not started; start it with {}", start_entry(&options.dir).display()));
+    }
+    Ok(())
+}
+
+/// A switch from the Node version was begun here, and this ordinary install
+/// has gone all the way instead: no Node version is registered, and this
+/// version serves. Nobody goes on with the switch, or back (FR-11).
+fn close_switch(options: &Options) -> Result<(), String> {
+    match progress::read(&options.dir) {
+        Ok(Some(record)) if options.start && record.reached != Reached::Done => {
+            progress::write(&options.dir, &record.at(Reached::Done, now_ms())).map_err(|e| format!("installed, but the record of the switch that was begun cannot be closed: {e}. Run the installer again."))?;
+            say("the switch from the Node version that was begun here is closed: this version is installed and serves");
+        }
+        Ok(_) => {}
+        Err(why) => say(format!("note: {why}. While it is there, the programs in the tabs end with bt ({})", progress::path_in(&options.dir).display())),
     }
     Ok(())
 }
@@ -775,7 +790,7 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
         keep_store(dir, machine, "before-upgrade")?;
 
         // A consent prompt and a backup may have taken time.
-        crate::supervisor::check(&machine.config_dir())?;
+        nothing_kept(&machine.config_dir())?;
         fail_at("upgrade-commit")?;
         let committed = permit::commit(dir, &beside.record, beside.slot).map_err(|e| format!("{e}. The install is as it was."))?;
         say(format!("the selection record names slot {} now, and slot {} as the version before", committed.selection.confirmed(), beside.record.confirmed()));
@@ -796,7 +811,7 @@ fn bring_up(options: &Options, machine: &Machine, record: Selection, this: &Path
                 consent_to_restart(options, version, &sessions_served(machine)?)?;
                 keep_store(dir, machine, "before-upgrade")?;
             }
-            crate::supervisor::check(&machine.config_dir())?;
+            nothing_kept(&machine.config_dir())?;
             stop_ours(process, version, machine)?;
             say(format!("version {version} is stopped and the port is free"));
             die_at("upgrade-stopped");
@@ -958,6 +973,14 @@ fn data_is_free(machine: &Machine) -> Result<(), String> {
     crate::supervisor::Writer::default().acquire(&crate::supervisor::data_dir(&area)?)
 }
 
+/// BT-007 FR-27: the installer does not end terminals that go on without a
+/// server. It says who does.
+fn nothing_kept(area: &Path) -> Result<(), String> {
+    crate::supervisor::check(area).map_err(|why| {
+        format!("{why} Where bt works, Quit in its tray icon ends the programs in its tabs, and `bt supervisor quit` does where bt does not run. Then run the installer again. If it still says so, start bt and choose Quit there. (An update from inside bt needs no Quit.)")
+    })
+}
+
 /// The loose copy is this very program: its process, if it serves, is
 /// stopped — with the consent, after a copy of the store — and the same
 /// version started from the slot. A failure starts the loose copy again.
@@ -966,7 +989,7 @@ fn serve_from_the_slot(options: &Options, machine: &Machine, file: &Path, runnin
     let Some((process, version)) = running else { return start_rust(dir, machine) };
     consent_to_restart(options, &version, &sessions_served(machine)?)?;
     keep_store(dir, machine, "before-upgrade")?;
-    crate::supervisor::check(&machine.config_dir())?;
+    nothing_kept(&machine.config_dir())?;
     let moved = stop_ours(&process, &version, machine).and_then(|()| {
         die_at("loose-stopped");
         fail_at("loose-stopped")?;
@@ -976,7 +999,7 @@ fn serve_from_the_slot(options: &Options, machine: &Machine, file: &Path, runnin
         if let Answerer::Product { pid, version } = machine.answerer() {
             return format!("{why}. Version {version} serves on (pid {pid}); the login starts {} as before", file.display());
         }
-        if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
+        if let Err(blocked) = nothing_kept(&machine.config_dir()) {
             return format!("{why}. Rollback deferred. {blocked}");
         }
         match start_program(dir, file, machine, &version) {
@@ -992,7 +1015,7 @@ fn serve_from_the_slot(options: &Options, machine: &Machine, file: &Path, runnin
 /// fixed entry and seen to answer. Returns what to say.
 fn take_back(dir: &Path, machine: &Machine, old: &str, former: Option<(Selection, Selection)>, was_serving: bool, why: String) -> String {
     let new = crate::update::build::version();
-    if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
+    if let Err(blocked) = nothing_kept(&machine.config_dir()) {
         return format!("{why}. Rollback deferred. {blocked}");
     }
     let back = match former {
@@ -1466,7 +1489,7 @@ fn steps(options: &Options, node: &NodeInstall, machine: &Machine, record: &mut 
                     let reading = store::read_store(&store::store_path(&machine.config_dir()));
                     let sessions: Vec<String> = reading.plan.sessions.iter().map(|s| s.user_name.clone().unwrap_or_else(|| s.name.clone())).collect();
                     consent(options, &sessions)?;
-                    crate::supervisor::check(&machine.config_dir())?;
+                    nothing_kept(&machine.config_dir())?;
                     stop_node(dir, node, machine, record)?;
                 } else {
                     say("step 4: the Node version is not running; it stays stopped");
@@ -1599,6 +1622,8 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
             say("note: nothing starts at login now, and that stays so until the switch is through (after it, the Rust version does)");
         }
         fail_at("check")?;
+        // Before the record says that a switch is under way.
+        nothing_kept(&machine.config_dir()).map_err(|why| format!("{why} Nothing was changed."))?;
         match recorded {
             Some(record) if record.reached != Reached::Done => {
                 say(format!("going on with the switch that was begun (it got as far as {:?})", record.reached));
@@ -1653,7 +1678,7 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
     };
     // Also on resume after Plan. Avoid recovery starting a legacy
     // process against an area with unverified PTY holders.
-    crate::supervisor::check(&machine.config_dir())?;
+    nothing_kept(&machine.config_dir())?;
     match steps(options, &node, machine, &mut record) {
         Ok(()) => {
             if let Some(copy) = &record.backup {
@@ -1673,7 +1698,7 @@ fn switch(options: &Options, tree: &Path, machine: &Machine) -> Result<(), Strin
         Err(SwitchError::InNodeSession) => Err(session::warning(&node.tree, true)),
         Err(SwitchError::NotNode(why)) => Err(why),
         Err(SwitchError::Failed(why)) => {
-            if let Err(blocked) = crate::supervisor::check(&machine.config_dir()) {
+            if let Err(blocked) = nothing_kept(&machine.config_dir()) {
                 return Err(format!("{why}\nRecovery deferred. {blocked}"));
             }
             Err(format!("{why}\n{}", recover(dir, &node, machine, &record)))

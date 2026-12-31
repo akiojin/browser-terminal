@@ -425,6 +425,9 @@ impl World {
             // Start at login is registered under a key of this world's
             // own, never under the one the system reads.
             ("BT_DEBUG_AUTOSTART_KEY".into(), self.autostart().key),
+            // The terminals end with bt, as where the version before this one
+            // knows of no others. (A test that wants them kept says so.)
+            ("BT_DEBUG_KEEP_TERMINALS".into(), "0".into()),
         ]
     }
 
@@ -928,11 +931,11 @@ fn start_at_login_names_the_fixed_entry_and_an_update_leaves_it_alone() {
     assert_eq!(world.autostart_command(&["sometimes"]).0, Some(2));
 }
 
-/// BT-005 FR-1, FR-3, FR-4: the tray's Stop, Start and Quit. Stop ends the
-/// serving as any stop does — the tabs are saved, the shells end, the port
-/// is given back — and the process stays; the settings can be changed
-/// meanwhile; Start serves again from the same process with the tabs
-/// restored; Quit ends it.
+/// BT-005 FR-1, FR-3, FR-4, FR-19: the tray's Stop, Start and Quit. Stop ends
+/// the serving — the tabs are saved, the port is given back — and the process
+/// stays, and with it the programs, also those of its own terminals; the
+/// settings can be changed meanwhile; Start serves the same tabs again from
+/// the same process; Quit ends it all.
 #[test]
 fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     let world = World::new();
@@ -943,7 +946,7 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
     world.pick("stop");
     world.wait_nobody_answers();
     assert_eq!(host.exit_code(Duration::from_secs(2)), None, "the process ended with the server\n{}", host.output());
-    wait_for("the stop to be said", Duration::from_secs(10), || host.output().contains("stopped; the tray stays"));
+    wait_for("the stop to be said", Duration::from_secs(10), || host.output().contains("stopped, and the terminals go on"));
     // Why is on record (BT-006 FR-9, AC-35).
     let recorded = || fs::read_to_string(world.config_dir.join("audit.log")).unwrap();
     assert!(recorded().contains("\tserver stopping: Stop server in the tray\n"), "{}", recorded());
@@ -970,10 +973,10 @@ fn the_trays_stop_and_start_keep_the_process_and_the_tabs() {
 
     world.pick("start");
     assert_eq!(world.wait_serving(OLD), pid, "another process serves");
-    // The same tabs, open, each with a new shell that answers.
+    // The same tabs, open, each with the program that it had (BT-005 FR-19).
     assert_eq!(world.sessions(), before);
-    assert_eq!(world.shell_starts(), 4);
-    assert_eq!(world.markers(), [1, 1]);
+    assert_eq!(world.shell_starts(), 2);
+    assert_eq!(world.markers(), [0, 0]);
     world.type_line(&before[0].0, "after the start");
 
     // Still the install's host: it can apply an update after a stop.
@@ -1863,13 +1866,23 @@ fn permit_candidate(world: &World, run_id: &str, sha256: &str, ready: &Value, pr
     }).unwrap();
 }
 
+/// Among the terminals there is what no version knows: nobody can say what
+/// runs, and nothing may be started beside it (BT-001 FR-17).
+fn something_unknown_is_kept(world: &World) {
+    let state = world.config_dir.join("pty-supervisor");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("activation.json"), b"{").unwrap();
+}
+
 /// BT-002 FR-46/47. The test owns the data lock like a different install.
 /// The trial must still answer. Hold its predecessor alive until the test
 /// decides what the candidate will find between Ready and Commit.
 fn supervisor_trial(state_appeared: bool) {
     let world = World::new();
     let lock = fs::File::create(world.config_dir.join("bt-writer.lock")).unwrap();
-    lock.try_lock().unwrap();
+    if !state_appeared {
+        lock.try_lock().unwrap();
+    }
     let store = world.config_dir.join("sessions.json");
     fs::write(&store, b"would be quarantined").unwrap();
     let binary = versioned("0.5.1");
@@ -1885,22 +1898,26 @@ fn supervisor_trial(state_appeared: bool) {
     assert_eq!(world.get("/sessions").status, 503);
     assert!(!world.config_dir.join("bt-writer.json").exists());
     if state_appeared {
-        fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+        something_unknown_is_kept(&world);
     }
     permit_candidate(&world, "writer-trial", &sha, &ready, predecessor);
     drop(stub.stdin.take());
     stub.wait().unwrap();
-    wait_for("candidate to refuse or serve", Duration::from_secs(30), || {
-        candidate.try_wait().unwrap().is_some() || world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
+    wait_for("candidate to refuse or serve", Duration::from_secs(60), || {
+        candidate.try_wait().unwrap().is_some() || world.who().is_some_and(|(_, pid)| pid == candidate.id()) && world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
     });
     assert!(candidate.try_wait().unwrap().is_some_and(|s| !s.success()), "{}", world.trial_log());
     if state_appeared {
         assert_eq!(world.selection(), (Slot::A, None), "unsafe Commit");
-        assert!(world.trial_log().contains("supervisor"), "{}", world.trial_log());
-    } else {
-        assert_eq!(world.selection(), (Slot::B, Some(Slot::A)), "writer lock must wait until after Commit");
-        assert!(world.trial_log().contains("writer"), "{}", world.trial_log());
+        assert!(world.trial_log().contains("something unknown is among them"), "{}", world.trial_log());
+        // Nobody else was there: the confirmed version is, and says so.
+        assert_eq!(world.who().map(|(version, _)| version).as_deref(), Some(OLD), "{}", world.trial_log());
+        assert!(world.config_dir.join("pty-supervisor/activation.json").is_file());
+        assert_eq!(world.shell_starts(), 0);
+        return;
     }
+    assert_eq!(world.selection(), (Slot::B, Some(Slot::A)), "writer lock must wait until after Commit");
+    assert!(world.trial_log().contains("writer"), "{}", world.trial_log());
     assert_eq!(fs::read(&store).unwrap(), b"would be quarantined");
     assert!(!world.config_dir.join("sessions.index.json").exists());
     assert_eq!(world.shell_starts(), 0);
@@ -1924,14 +1941,14 @@ fn supervisor_unverified_at_manual_rollback_keeps_the_selection() {
     place_product(&previous, &versioned("0.4.9"));
     selection::write(&world.install, &Selection::new(Slot::A, Some(Slot::B)).unwrap()).unwrap();
     fs::write(world.config_dir.join("sessions.json"), br#"{"version":1,"sessions":[],"past_sessions":[]}"#).unwrap();
-    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    something_unknown_is_kept(&world);
     let mut child = Command::new(layout::product_path(&world.install, Slot::A))
         .args(["update", "rollback", "--config"]).arg(&world.config)
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     let _ = child.stdin.take().unwrap().write_all(b"ROLLBACK\n");
     let result = child.wait_with_output().unwrap();
     assert_eq!(world.selection(), (Slot::A, Some(Slot::B)));
-    assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("supervisor"), "{result:?}");
+    assert!(!result.status.success() && String::from_utf8_lossy(&result.stderr).contains("something unknown is among the terminals"), "{result:?}");
 }
 
 /// BT-008 AT-TRIAL: on trial the candidate starts no shell, leaves every
@@ -2605,6 +2622,109 @@ fn the_page_keeps_its_tabs_when_the_update_fails() {
     assert_eq!(world.selection(), (Slot::A, None));
 }
 
+/// BT-001 FR-16: nobody has asked for it. Started by its own entry, and with
+/// a version before it that knows of kept terminals, bt leaves the programs
+/// alone when it is updated and when it is killed, and Quit ends them.
+#[test]
+fn the_programs_in_the_tabs_go_on_over_an_update_and_a_crash() {
+    struct Ends<'a>(&'a World);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            for pid in fs::read_to_string(&self.0.count).unwrap_or_default().lines().filter_map(|l| l.split(' ').next()?.parse().ok()) {
+                if std::thread::panicking() && stub_runs(pid) {
+                    ProcessId { pid, created: browser_terminal::update::process::created_at(pid).unwrap_or(0) }.kill();
+                }
+            }
+        }
+    }
+    let world = World::new();
+    let _ends = Ends(&world);
+    let picks = world.picks();
+    let env = [("BT_DEBUG_KEEP_TERMINALS", ""), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let shells: Vec<u32> = fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect();
+    let go_on = |host: &Host| {
+        assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
+        assert_eq!(world.shell_starts(), 2, "{}", host.output());
+        assert!(shells.iter().all(|pid| stub_runs(*pid)), "{}", host.output());
+    };
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    let pid = world.wait_serving("0.5.1");
+    world.wait_headline("updated to 0.5.1");
+    assert_eq!(host.exit_code(Duration::from_secs(20)), Some(0), "{}", host.output());
+    go_on(&host);
+
+    kill_product(pid);
+    world.wait_nobody_answers();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(shells.iter().all(|pid| stub_runs(*pid)));
+    let mut next = world.start_host(&env);
+    let pid = world.wait_serving("0.5.1");
+    go_on(&next);
+
+    world.pick(&format!("quit@{pid}"));
+    assert_eq!(next.exit_code(Duration::from_secs(60)), Some(0), "{}", next.output());
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)) && !world.config_dir.join("pty-supervisor").exists());
+}
+
+/// BT-007 FR-11: until the switch from the Node version is through, the
+/// installer can go back, and ends this server with all that it has started.
+#[test]
+fn new_terminals_are_kept_once_the_switch_from_the_node_version_is_through() {
+    use browser_terminal::installer::progress::{self, Initial, Reached, Record};
+    let world = World::new();
+    let picks = world.picks();
+    let initial = Initial { node_tree: world.root.clone(), config: world.config.clone(), node_running: false, node_registered: false };
+    let record = Record::begin(initial, 1);
+    progress::write(&world.install, &record.at(Reached::NodeStopped, 2)).unwrap();
+    let mut host = world.start_host(&[("BT_DEBUG_KEEP_TERMINALS", ""), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    world.wait_serving(OLD);
+    let kept = |id: &str| world.config_dir.join("pty-supervisor").join(id).join("startup").exists();
+    let first = world.create_session("first");
+    wait_for("its shell", Duration::from_secs(20), || world.shell_starts() == 1);
+    assert!(!kept(&first) && host.output().contains("the switch from the Node version is not through yet"), "{}", host.output());
+    // The same server, and nobody told it.
+    progress::write(&world.install, &record.at(Reached::Done, 3)).unwrap();
+    let second = world.create_session("second");
+    wait_for("its shell", Duration::from_secs(20), || world.shell_starts() == 2);
+    assert!(!kept(&first) && kept(&second), "{}", host.output());
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+}
+
+/// Two servers of one install, each with a config of its own: one of them
+/// updates it, and the other is not the confirmed version any more. It goes on
+/// with its terminals, closes them and ends them at Quit (BT-005 FR-21).
+#[test]
+fn a_server_goes_on_with_its_terminals_when_another_one_has_updated_the_install() {
+    let world = World::new();
+    let picks = world.picks();
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_KEEP_TERMINALS", ""), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    let shells: Vec<u32> = fs::read_to_string(&world.count).unwrap().lines().map(|l| l.split(' ').next().unwrap().parse().unwrap()).collect();
+    let state = world.config_dir.join("pty-supervisor");
+    let kept = |id: &str| state.join(id).join("startup").exists();
+    assert!(before.iter().all(|(id, _, _)| kept(id)), "{}", host.output());
+    let next = layout::product_path(&world.install, Slot::B);
+    fs::create_dir_all(next.parent().unwrap()).unwrap();
+    place_product(&next, &versioned("0.5.1"));
+    selection::write(&world.install, &Selection::new(Slot::B, Some(Slot::A)).unwrap()).unwrap();
+
+    // Both answer still, a new one ends with this server, and one is closed.
+    let third = world.create_session("third");
+    wait_for("its shell", Duration::from_secs(20), || world.shell_starts() == 3);
+    assert!(!kept(&third), "{}", host.output());
+    world.type_line(&before[0].0, "typed after the update");
+    wait_for("what was typed", Duration::from_secs(20), || world.transcript(&before[0].0).contains("typed after the update"));
+    assert_eq!(world.post(&format!("/api/sessions/{}/close", before[0].0), json!({})).status, 200);
+    wait_for("the closed one to end", Duration::from_secs(20), || !kept(&before[0].0));
+    assert_eq!(shells.iter().filter(|pid| stub_runs(**pid)).count(), 1, "{}", host.output());
+    world.pick("quit");
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)) && !state.exists());
+}
+
 /// When Quit comes (BT-002 FR-49), and who is asked.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Quit {
@@ -2819,10 +2939,24 @@ fn a_quit_right_after_an_update_leaves_it_on_record() {
     assert_eq!((world.headline().as_str(), world.sessions()), ("updated to 0.5.1", before), "{}", world.trial_log());
 }
 
-/// A holder record appears after the selection changed, before restore.
-/// The candidate must keep the commit and show a read-only hold.
+/// Every tab waits, and says why; nobody starts a second shell for one.
+fn all_wait(world: &World, before: &[(String, String, bool)], shells: usize) {
+    let rows = world.get("/sessions").json().unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), before.len(), "{rows:?}");
+    for (id, _, _) in before {
+        let row = rows.iter().find(|row| row["id"] == *id).unwrap();
+        let why = row["held"].as_str().unwrap_or_default();
+        assert!(why.contains("the terminals that were kept cannot be told") && row["alive"] != true, "{row}");
+    }
+    assert_eq!(world.shell_starts(), shells);
+    assert!(world.config_dir.join("pty-supervisor/activation.json").is_file());
+}
+
+/// What nobody knows appears after the selection changed, before the restore:
+/// the candidate keeps the commit and serves, and its tabs wait.
 #[test]
-fn supervisor_state_after_commit_keeps_selection_and_closes_the_run_as_failed() {
+fn supervisor_state_after_commit_keeps_the_selection_and_the_tabs_wait() {
     let world = World::new();
     let gate = world.root.join("wait after commit");
     fs::write(&gate, []).unwrap();
@@ -2840,98 +2974,71 @@ fn supervisor_state_after_commit_keeps_selection_and_closes_the_run_as_failed() 
     assert_eq!(world.shell_starts(), before.len());
     let stamp = world.store_stamp();
     assert!(!stamp.is_empty());
-    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    something_unknown_is_kept(&world);
     fs::remove_file(&gate).unwrap();
-    wait_for("committed with service failed", Duration::from_secs(30), || {
-        world.headline().starts_with("update to 0.5.1 committed; service failed")
-    });
-    assert_eq!(world.who().unwrap().0, "0.5.1");
-    let list = world.get("/sessions").json().unwrap();
-    let rows = list.as_array().unwrap();
-    assert_eq!(rows.len(), before.len());
-    for (id, _, _) in &before {
-        assert!(rows.iter().any(|r| r["id"] == *id && r["restore_pending"] == true && r["alive"].is_null()));
-    }
-    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
-    assert_eq!(world.post("/update/apply", json!({})).status, 503);
-    let journal = Journal::open(&world.install, "e2e").unwrap();
-    let run = journal.latest().unwrap();
-    assert_eq!(run.phase, browser_terminal::update::journal::Phase::Closed);
-    assert!(run.detail.as_deref().unwrap().contains("supervisor"));
-    assert_eq!(world.shell_starts(), before.len());
-    assert_eq!(world.store_stamp(), stamp);
+    world.wait_serving("0.5.1");
+    world.wait_headline("updated to 0.5.1");
+    all_wait(&world, &before, before.len());
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
 }
 
-/// The predecessor already owns the writer lock. A failed trial may
-/// return the port to it, but it must recheck before restarting shells.
+/// It appears before an update: that is not applied, and the version that
+/// is there goes on with its own tabs, whose programs were its own.
 #[test]
-fn supervisor_state_also_holds_the_predecessor_after_a_failed_handover() {
+fn supervisor_state_that_nobody_knows_stops_an_update() {
     let world = World::new();
     let picks = world.picks();
     let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
     let pid = world.who().unwrap().1;
     world.releases.publish("0.5.1", Wrong::Nothing);
-    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    something_unknown_is_kept(&world);
     let (code, answer) = world.apply();
     assert_eq!((code, answer["state"].as_str()), (202, Some("handing_over")), "{answer}");
-    wait_for("the old version to report a hold", Duration::from_secs(60), || {
-        world.request("GET", "/sessions", None).ok().and_then(|r| r.json())
-            .is_some_and(|v| v[0]["restore_pending"] == true)
-    });
+    wait_for("the old version to resume", Duration::from_secs(60), || host.output().contains("update: service resumed as v0.5.0"));
+    assert!(host.output().contains("something unknown is among them"), "{}\n{}", host.output(), world.trial_log());
     assert_eq!(world.who(), Some((OLD.to_string(), pid)));
     assert_eq!(world.selection(), (Slot::A, None));
-    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
-    let saved = world.store_stamp();
+    assert_eq!(world.sessions(), before);
+    assert!(world.config_dir.join("pty-supervisor/activation.json").is_file());
     world.pick("quit");
-    assert_eq!(host.exit_code(Duration::from_secs(30)), Some(0), "{}", host.output());
-    assert_eq!(world.store_stamp(), saved);
-    assert_eq!(world.shell_starts(), before.len());
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
 }
 
 /// BT-001 FR-7/16: OS refusal of the confirmed executable makes the
-/// launcher try the previous version. It, too, checks before restoring.
+/// launcher try the previous version. It, too, looks before it restores.
 #[test]
-fn supervisor_state_also_blocks_the_previous_version_with_saved_tabs() {
+fn supervisor_state_also_holds_the_tabs_of_the_previous_version() {
     let world = World::new();
     let picks = world.picks();
-    let (mut host, _) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    let (mut host, before) = world.host_with_two_tabs(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
     world.pick("quit");
     assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
-    let saved = world.stored();
-    let stamp = world.store_stamp();
-    assert!(!saved.is_empty());
     let broken = layout::product_path(&world.install, Slot::B);
     fs::create_dir_all(broken.parent().unwrap()).unwrap();
     place_product(&broken, b"invalid executable");
     selection::write(&world.install, &Selection::new(Slot::B, Some(Slot::A)).unwrap()).unwrap();
-    fs::create_dir(world.config_dir.join("pty-supervisor")).unwrap();
+    something_unknown_is_kept(&world);
     fs::remove_file(&picks).unwrap();
-    let shown = world.root.join("held menu.txt");
-    let mut previous = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
-                                         ("BT_DEBUG_TRAY_SHOWN", shown.to_str().unwrap())]);
-    wait_for("the previous version's read-only list", Duration::from_secs(30), || {
-        previous.child.try_wait().unwrap().is_some() || world.request("GET", "/sessions", None).is_ok_and(|r| r.status == 200)
-    });
-    assert!(previous.child.try_wait().unwrap().is_none(), "{}", previous.output());
-    let list = world.get("/sessions").json().unwrap();
-    let rows = list.as_array().unwrap();
-    assert_eq!(rows.len(), saved.len());
-    for row in rows {
-        assert!(saved.contains_key(row["id"].as_str().unwrap()));
-        assert_eq!(row["restore_pending"], true);
-        assert_ne!(row["alive"], true);
-    }
-    assert_eq!(world.post("/api/sessions", json!({})).status, 503);
-    wait_for("the reason in the tray", Duration::from_secs(5), || {
-        said_by_the_update_item(&shown).iter().any(|line| line.contains("Restore on hold") && line.contains("supervisor"))
-    });
+    let mut previous = world.start_host(&[("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())]);
+    world.wait_serving(OLD);
+    all_wait(&world, &before, 2);
     world.pick("quit");
-    assert_eq!(previous.exit_code(Duration::from_secs(30)), Some(0), "{}", previous.output());
-    assert_eq!(world.shell_starts(), 2);
-    assert_eq!(world.store_stamp(), stamp);
-    assert_eq!(world.stored(), saved);
+    assert_eq!(previous.exit_code(Duration::from_secs(60)), Some(0), "{}", previous.output());
+    // Without it, the same version has them back.
+    fs::remove_dir_all(world.config_dir.join("pty-supervisor")).unwrap();
+    let mut previous = world.start_host(&[]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before);
+    assert_eq!(world.shell_starts(), 4);
     assert_eq!(world.selection(), (Slot::B, Some(Slot::A)));
+    // And an update from there is the way out (BT-001 FR-8).
+    world.releases.publish("0.5.2", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    world.wait_serving("0.5.2");
+    world.wait_headline("updated to 0.5.2");
+    assert_eq!(previous.exit_code(Duration::from_secs(20)), Some(0), "{}", previous.output());
+    assert_eq!(world.sessions(), before);
 }
 
 #[cfg(all(feature = "supervisor-lab", debug_assertions))]

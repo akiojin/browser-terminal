@@ -9,8 +9,11 @@
 //
 //   {"do":"type","text":…}            typed as a person does, then Enter
 //   {"do":"back"}                     waits until the page is connected again
-//   {"do":"shows","word":…}           waits for a word in the page's own rows
-//   {"do":"sees","words":[…]}         the same for all of them, in this order
+//   {"do":"shows","word":…,"order":…} waits for the answer to an order in the
+//                                     page's own rows
+//   {"do":"sees","words":[…],"all":[…]}   whether these are there, in this order
+//                                     (what that is where a CLI folds them:
+//                                     real-cli-sees.js)
 //   {"do":"narrow"}                   other columns and back: rows and pictures
 //   {"do":"state"}                    where the page is, when something went wrong
 //   {"do":"quit"}
@@ -20,43 +23,59 @@ const path = require('path');
 const readline = require('readline');
 const { sleep } = require('./lib');
 const { launchBrowser, allLines, attached } = require('./ui');
+const { sees, answers } = require('./real-cli-sees');
 
 const [base, token, session, pictures] = process.argv.slice(2);
 const say = (answer) => process.stdout.write(`${JSON.stringify(answer)}\n`);
 const picture = (page, name) => page.screenshot({ path: path.join(pictures, `${name}.png`) });
 
-async function shows(page, word) {
-  const until = Date.now() + 30000;
-  while (Date.now() < until) {
-    // (A narrow terminal breaks a word across two rows.)
-    if ((await allLines(page)).join('').includes(word)) return true;
-    await sleep(100);
-  }
-  return false;
-}
-
 // How often the server said that output is lost.
 let lost = 0;
+// Whether a row of the terminal was clicked: it has the keyboard then, and a
+// click in its middle would open or close another.
+let clicked = false;
+
+// What of the page the checks look at, and what a person does there.
+const view = (page) => ({
+  rows: () => allLines(page),
+  screen: () => page.evaluate(() => Array.from({ length: term.rows }, (_, row) => term.lineText(row).replace(/\s+$/, ''))),
+  full: () => page.evaluate(() => term.altActive),
+  // (A browser of its own, which has nothing of this one's.)
+  async anew() {
+    const other = await (await page.context().browser().newContext({ viewport: page.viewportSize() })).newPage();
+    try {
+      await other.goto(`${base}/?token=${encodeURIComponent(token)}&session=${session}`);
+      await attached(other, session);
+      let last = null;
+      for (const until = Date.now() + 15000; Date.now() < until; await sleep(500)) {
+        const now = await other.evaluate(() => Array.from({ length: term.rows }, (_, row) => term.lineText(row).replace(/\s+$/, '')));
+        if (last && now.some(Boolean) && now.join('\n') === last.join('\n')) break;
+        last = now;
+      }
+      await picture(other, 'anew');
+      return last;
+    } finally { await other.context().close(); }
+  },
+  async click(row, column) {
+    const at = await page.evaluate(([y, x]) => {
+      const box = termEl.getBoundingClientRect();
+      const style = getComputedStyle(termEl);
+      return { x: box.left + (parseFloat(style.paddingLeft) || 0) + (x + 0.5) * charW, y: box.top + (parseFloat(style.paddingTop) || 0) + (y + 0.5) * lineH };
+    }, [row, column]);
+    await page.mouse.click(at.x, at.y);
+    clicked = true;
+  },
+  key: (name) => page.keyboard.press(name),
+  async wheel(way) { await page.hover('#termwrap'); await page.mouse.wheel(0, way * 200); },
+  picture: (name) => picture(page, name),
+});
 
 const steps = {
-  async sees(page, { words }) {
-    const until = Date.now() + 30000;
-    for (;;) {
-      const text = (await allLines(page)).join('');
-      let at = 0;
-      const missing = words.filter((word) => {
-        const found = text.indexOf(word, at);
-        if (found >= 0) at = found + word.length;
-        return found < 0;
-      });
-      if (!missing.length || Date.now() > until) {
-        return { ok: words.length > 0 && !missing.length, missing, times: words.map((word) => text.split(`step.cjs ${word}`).length - 1) };
-      }
-      await sleep(100);
-    }
+  async sees(page, { words, all }) {
+    return sees(view(page), words, all);
   },
   async type(page, { text }) {
-    await page.click('#termwrap');
+    if (!clicked) await page.click('#termwrap');
     await page.keyboard.type(text, { delay: 5 });
     // (A CLI takes an Enter that comes with the text for a line break.)
     await sleep(500);
@@ -82,8 +101,8 @@ const steps = {
     await picture(page, 'back');
     return { ok: same, ms: Date.now() - from };
   },
-  async shows(page, { word }) {
-    return { ok: await shows(page, word) };
+  async shows(page, { word, order }) {
+    return answers(view(page), word, order);
   },
   async narrow(page) {
     const at = [];

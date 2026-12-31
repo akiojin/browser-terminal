@@ -60,17 +60,24 @@ pub fn log(install: &Path, line: &str) {
     }
 }
 
-/// Fault injection (debug builds): stay at the point named by
-/// `BT_DEBUG_UPDATE_WAIT_AT` for as long as the file named by
-/// `BT_DEBUG_UPDATE_GATE` is there.
+/// Fault injection (debug builds): stay at a point named by
+/// `BT_DEBUG_UPDATE_WAIT_AT` (more than one: with commas) for as long as the
+/// file named by `BT_DEBUG_UPDATE_GATE` is there: a minute at most, or the
+/// seconds it holds.
 pub fn wait_at(install: &Path, point: &str) {
-    if !cfg!(debug_assertions) || !std::env::var("BT_DEBUG_UPDATE_WAIT_AT").is_ok_and(|at| at == point) {
+    wait_at_until(install, point, &|| false);
+}
+
+/// The same, and not longer than until it is `over`.
+pub fn wait_at_until(install: &Path, point: &str, over: &dyn Fn() -> bool) {
+    if !cfg!(debug_assertions) || !std::env::var("BT_DEBUG_UPDATE_WAIT_AT").is_ok_and(|at| at.split(',').any(|at| at == point)) {
         return;
     }
     let Some(gate) = std::env::var_os("BT_DEBUG_UPDATE_GATE") else { return };
     log(install, &format!("waiting at {point}"));
-    let until = Instant::now() + Duration::from_secs(60);
-    while Path::new(&gate).exists() && Instant::now() < until {
+    let most = std::fs::read_to_string(&gate).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(60);
+    let until = Instant::now() + Duration::from_secs(most);
+    while !over() && Path::new(&gate).exists() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
@@ -348,7 +355,7 @@ impl Candidate {
             std::thread::sleep(pause);
         };
         build::die_at("candidate:permit-taken");
-        wait_at(&self.install, "candidate:permit-taken");
+        wait_at_until(&self.install, "candidate:permit-taken", &|| !self.order.predecessor.is_running());
 
         // Confirmed (FR-23.3): the predecessor's end is seen, and this
         // process has lived on for a while since.

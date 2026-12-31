@@ -1660,7 +1660,7 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             // after: that is all (BT-002 FR-49).
             let mut picked = || std::iter::from_fn(|| resident.picks.try_recv().ok()).any(|pick| pick == ItemId::Quit);
             let asked = trial_asked.load(Ordering::Acquire) || heard.is_asked() || picked();
-            let brings_back = predecessor_gone && !(asked && !supervisor::anything_goes_on(&area));
+            let brings_back = predecessor_gone && !supervisor::login_is_ending() && !(asked && !goes_on_after_all(&area));
             if let Some(installed) = &installed {
                 trial::log(&installed.dir, &format!("not confirmed: {why} (predecessor gone: {predecessor_gone})"));
                 if why == trial::ASKED_TO_END {
@@ -1690,6 +1690,19 @@ async fn serve(args: &Args, resident: &mut Resident) -> Served {
             Served::Exit(1)
         }
     }
+}
+
+/// Whether kept terminals go on although bt was asked to end. Those that end
+/// with the login as well stay until the last host has gone, and a little.
+fn goes_on_after_all(area: &std::path::Path) -> bool {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while supervisor::anything_goes_on(area) {
+        if std::time::Instant::now() >= until {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
 }
 
 /// What there is to say about it, and whether all of it is over.

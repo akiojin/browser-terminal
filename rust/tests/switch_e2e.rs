@@ -91,6 +91,8 @@ struct World {
     /// runs, to another machine's product — and that one is not this
     /// machine's to end.
     seen: std::sync::Mutex<Vec<ProcessId>>,
+    /// Whether terminals are kept, as they are by default.
+    keeps: bool,
 }
 
 impl World {
@@ -126,6 +128,7 @@ impl World {
             task: format!("browser-terminal-test-switch-{id}"),
             root,
             seen: Default::default(),
+            keeps: false,
         }
     }
 
@@ -172,16 +175,28 @@ impl World {
         self.agents().join("com.akiojin.browser-terminal.plist")
     }
 
+    /// As people have it: terminals are kept.
+    fn keeping(mut self) -> World {
+        self.keeps = true;
+        self
+    }
+
     fn env(&self) -> Vec<(String, String)> {
         let text = |path: PathBuf| path.to_string_lossy().into_owned();
-        vec![
+        let mut env: Vec<(String, String)> = vec![
             if cfg!(windows) { ("APPDATA".into(), text(self.root.join("appdata"))) } else { ("HOME".into(), text(self.root.join("home"))) },
             ("BT_NO_TRAY".into(), "1".into()),
             ("BT_DEBUG_AUTOSTART_KEY".into(), self.place().key),
             ("BT_DEBUG_NODE_TASK".into(), self.task.clone()),
             ("BT_DEBUG_SWITCH_QUIET_MS".into(), "300".into()),
             ("NODE_STUB_STATE".into(), text(self.root.join("node state"))),
-        ]
+        ];
+        // What the installer does where terminals are kept is to refuse
+        // (FR-27, below). Elsewhere the shells end with the product.
+        if !self.keeps {
+            env.push(("BT_DEBUG_KEEP_TERMINALS".into(), "0".into()));
+        }
+        env
     }
 
     /// The Node version's command line.
@@ -830,7 +845,7 @@ fn a_switch_that_does_not_pass_step_one_changes_nothing() {
 #[test]
 fn a_failure_in_steps_two_to_five_brings_the_node_version_back() {
     for point in ["place", "plan", "stop", "stopped", "start", "serving"] {
-        let world = World::with_node_data();
+        let world = World::with_node_data().keeping();
         world.node_running_and_registered();
         let registration = world.run_value();
 
@@ -965,7 +980,7 @@ fn a_node_version_that_does_not_stop_fails_the_switch_and_stays() {
 #[test]
 fn the_installer_killed_after_any_step_and_run_again_completes_the_switch() {
     for point in ["checked", "placed", "planned", "stopping-node", "node-stopped", "serving", "switching", "unregistered", "registered"] {
-        let world = World::with_node_data();
+        let world = World::with_node_data().keeping();
         world.node_running_and_registered();
         let node_registration = world.run_value();
         let store_before = fs::read_to_string(world.store()).unwrap();
@@ -1023,7 +1038,7 @@ fn after_the_machine_went_down_in_the_middle_of_step_six_the_installer_starts_ru
 /// it, and nothing is undone (the Rust version goes on serving).
 #[test]
 fn the_entry_is_never_registered_next_to_a_node_registration() {
-    let world = World::with_node_data();
+    let world = World::with_node_data().keeping();
     world.node_running_and_registered();
     let node_registration = world.run_value();
     let (code, said) = world.switch(&[("NODE_STUB_AUTOSTART_OFF_DOES_NOTHING", "1")]);
@@ -1037,6 +1052,26 @@ fn the_entry_is_never_registered_next_to_a_node_registration() {
     let (code, again) = world.switch(&[]);
     assert_eq!(code, Some(0), "{again}");
     world.assert_switched();
+}
+
+/// A switch that was cut off, and an ordinary install in its place: nobody
+/// goes back from there, so that terminals can be kept (BT-001 FR-16).
+#[test]
+fn an_ordinary_install_that_goes_through_closes_a_switch_that_was_begun() {
+    let world = World::with_node_data();
+    world.node_running_and_registered();
+    let (code, said) = world.switch(&[("BT_DEBUG_SWITCH_DIE_AT", "serving")]);
+    assert_eq!(code, Some(97), "{said}");
+    world.rust_pid();
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(1), "the Node version is registered: {said}");
+    assert_eq!(world.record().unwrap().reached, Reached::Serving);
+    world.node(&["autostart", "off"]);
+    let (code, said) = world.install(&["--yes"], &[]);
+    assert_eq!(code, Some(0), "{said}");
+    assert!(said.contains("the switch from the Node version that was begun here is closed"), "{said}");
+    assert_eq!(world.record().unwrap().reached, Reached::Done);
+    world.kill_any();
 }
 
 /// AC-4: the look of step 3, by the installed product itself, while the
@@ -2410,7 +2445,7 @@ fn supervisor_state_blocks_install_before_selection_or_stop() {
     for args in [&["--no-start"][..], &["--yes"][..]] {
         let (code, said) = world.install(args, &[("BT_DEBUG_SWITCH_DIE_AT", "upgrade-committed")]);
         assert_eq!(code, Some(1), "{said}");
-        assert!(said.contains("supervisor"), "{said}");
+        assert!(said.contains("supervisor") && said.contains("Quit in its tray icon") && said.contains("Nothing was changed"), "{said}");
         assert_eq!(world.serving(), Some((OLDER.to_string(), old_pid)));
         assert_eq!(selection::read(&world.install).unwrap(), selection);
     }

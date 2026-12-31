@@ -105,7 +105,8 @@ false` in the config turns all of it off.
 The store keeps two things apart:
 
 - **Open tabs** (`sessions` in `sessions.json`) — the sessions that are
-  restored at start, each with a fresh shell.
+  restored at start, each with its program where that was kept (see
+  "Kept terminals" below), and with a fresh shell otherwise.
 - **Past sessions** (`past_sessions`) — sessions whose tab was closed, by
   its × or because its shell exited. The name, cwd, timestamps and
   scrollback tail are kept. They are never restored on their own and get
@@ -858,9 +859,10 @@ browser-terminal update apply --end-sessions <ticket>  # go on if the sessions a
 ```
 
 `update` has to be the first argument. Open tabs are no reason not to
-apply (BT-004 version 2, Issue #129): the sessions are saved, their shells
-end, and the new version brings every tab back as an open tab — the same
-id and name, a fresh shell, the history from the store.
+apply (BT-004 version 2, Issue #129): the sessions are saved, and the new
+version brings every tab back as an open tab — the same id and name, the
+history from the store. Where the terminals are kept (below) their programs
+go on; otherwise their shells end, and each tab gets a fresh one.
 
 * **The ordinary way** (`update apply`, the tray's update item). If
   nothing runs in any session it is applied at once. If something does —
@@ -913,7 +915,8 @@ What happens on `apply`, in order:
    and verified by size and SHA-256. Nothing else has changed so far.
 2. **The sessions.** (After the notice, if there was one.) The pages are told
    `{"type":"updating"}`, the final save is taken, and only when it is on
-   disk are the shells ended. The tabs stay open tabs (Issue #81). From
+   disk are the shells ended, or let go where they are kept (below). The
+   tabs stay open tabs (Issue #81). From
    the final save on this process saves nothing more, and what a console
    still writes while it is torn down is not history. A final save that
    fails ends nothing: `failed: final save`, service as before.
@@ -951,7 +954,8 @@ not confirmed.
 
 If it does not come to the permit — the candidate does not start, dies,
 or is not ready in time — the old version ends it, withdraws the order,
-takes the port again and gives every tab a fresh shell again
+takes the port again and gives every tab a fresh shell, or the program
+that was kept for it, again
 (`{"type":"resumed"}` to pages still attached); the record says the update
 failed and the old version is back. If the old version dies before the
 permit, the candidate does not confirm itself: it gives back the lock and
@@ -962,6 +966,20 @@ version selected, a kill anywhere after it leaves the new one selected,
 and the next ordinary start closes the run in the record
 (`update: 0.5.0 -> 0.5.1: …` on its console) — "updated" only when the new
 version actually served.
+
+**Kept terminals** (Windows and macOS; BT-001 FR-15 and FR-16, BT-003 FR-86).
+Each new tab's program runs under a holder: a copy of the product under
+`<install>/holders/`, outside the slots, one process per tab. On an update,
+a restart or the loss of the server nothing of it ends. The old version
+saves and lets go; the new one takes each terminal up where the save ends,
+and nobody starts a second shell for it. New ones are kept only where the
+version before this one, which a rollback would bring back, looks for kept
+terminals too (it is asked with `--launch-probe`), and where bt was started
+by its own entry, and once a switch from the Node version is through (until
+then the installer can go back); the log says why not. Then, or where a holder cannot be
+started, the shell runs in the server as before, and steps 2 and 6 end it
+and start a fresh one. Quit ends them all (BT-005 FR-21), and so does the
+end of the login (FR-22).
 
 Files under `<install>/update/`: `journal.json` (the record of the runs),
 `trial.json` (the order of the handover under way), `permit.json`,
@@ -1118,15 +1136,14 @@ menu's code. They differ in where the icon lives:
   is applied. A look that gets no answer leaves the item as it was, and
   none is made while an update is announced or applied.
 - **Stop server / Start server.** Stop ends the serving exactly as Ctrl+C
-  does — the tabs are saved, the clients told, the shells ended, the port
-  given back — and keeps the process, its place as the install's host,
+  does — the tabs are saved, the clients told, the shells ended (not
+  those of an installed copy on Windows and macOS, see below), the port given back — and keeps the process, its place as the install's host,
   and the icon. Start is a fresh start from the same process: the tabs
   are restored. A start that cannot begin (the port is taken, the config
   does not read) says so and leaves the process stopped. Quit is Ctrl+C.
-  Where holders keep the terminals (Issue #291; no ordinary build yet),
-  Stop ends only the serving: the coordinator stays, takes the output and
-  saves it, and Start gives it the config as it is then. Start and Quit
-  say how many terminals go on, or end.
+  Where holders keep the terminals, Stop ends only the serving: the
+  coordinator stays, takes the output and saves it, and Start gives it the
+  config as it is then. Start and Quit say how many terminals go on, or end.
 - **Developer mode** is `update_channel = "rc"` in the config file: that
   one line comes or goes, the rest of the file stays byte for byte
   (`config::set_update_channel`), and the running update host asks the
@@ -1191,7 +1208,7 @@ what each pick leads to. Real binaries, Windows (`tests/update_e2e.rs`):
 | Check | Requirement |
 |---|---|
 | `autostart on` registers `"<install>\btw.exe"`; an update — candidate and all — leaves the value byte for byte; the new version reads it as its own and removes it | FR-8 – FR-11, AC-4 |
-| Stop: nobody answers, the process stays; the settings change meanwhile; Start: the same process serves the same tabs, each with a new shell; it is still the host; Quit ends it, also while stopped | FR-1, FR-3, FR-4 |
+| Stop: nobody answers, the process stays; the settings change meanwhile; Start: the same process serves the same tabs, each with the program that it had; it is still the host; Quit ends it, also while stopped | FR-1, FR-3, FR-4 |
 | An update picked with tabs open stages and ends nothing, however often it is picked; without tabs it is applied | FR-4, BT-004 |
 
 Real binaries, macOS (`tests/macos_e2e.rs`; the icon really appears in

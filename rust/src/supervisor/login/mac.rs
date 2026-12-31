@@ -100,6 +100,12 @@ pub fn is_ending() -> bool {
     false
 }
 
+pub fn is_former(login: &Login) -> bool {
+    let own = current();
+    // (SSH, or a service, comes beside a login and not after it.)
+    own.is_ok_and(|own| own.owner == login.owner && own.session != login.session) && on_screen()
+}
+
 pub fn current() -> io::Result<Login> {
     match audit()?.session {
         n if n > 0 => Ok(Login {

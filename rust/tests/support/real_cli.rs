@@ -2,13 +2,16 @@
 //! lost and is away for 30 seconds (BT-008 FR-20, AC-9). By hand, on the real
 //! machines: it uses the CLI that is installed there, as whoever runs it.
 //!
-//! `BT_ACCEPT_CLI`: `claude`, `codex`, or `stand-in` to try the test itself,
+//! `BT_ACCEPT_CLI`: `claude`, `codex`, or `stand-in` (`stand-in-full`) to try the test itself,
 //! which counts for nothing. `BT_ACCEPT_MODEL`: the model, which settles what a
 //! run costs. `BT_ACCEPT_DIR`: the folder the CLI works in, for this test only,
 //! which the CLI trusts already (how: `spikes/291/ACCEPTANCE.md`, and not by
 //! opening it plainly).
 //! `BT_ACCEPT_OUT`: where the results and pictures go. `BT_ACCEPT_RUNS`: of each
-//! kind (3). `BT_ACCEPT_WAY`: only `handover` or only `lost`.
+//! kind (3). `BT_ACCEPT_WAY`: only `handover` or only `lost`. `BT_ACCEPT_THESE`:
+//! these and no others, as in `handover 2,lost 1`. `BT_ACCEPT_ABOUT`: a file
+//! with what the check has said, which has to be so still. A file `halt` in
+//! `BT_ACCEPT_OUT`: no further run begins.
 //! For Codex `CODEX_HOME` has to be a folder for this test only, too.
 //! `BT_ACCEPT_PAGE=0`: without a browser, and `BT_ACCEPT_COMMAND`: something
 //! else in place of the CLI. Neither counts.
@@ -118,18 +121,27 @@ fn command(cli: &str) -> String {
         // and has no network.
         "codex" => {
             let mut all = format!("{} --ask-for-approval never --sandbox workspace-write --model '{}'", program(cli), model());
+            // Without `plugins=false`, one that is signed in with ChatGPT gets the
+            // plugins of that account into its folder, also with `remote_plugin`
+            // off: seen with 0.180.0 on a Mac, 2026-12-31.
             let off = [
-                "notify=[]", "features.hooks=false", "features.apps=false", "features.remote_plugin=false",
-                "features.memories=false", "features.multi_agent=false", "web_search=disabled",
+                "notify=[]", "features.hooks=false", "features.apps=false", "features.plugins=false", "features.remote_plugin=false",
+                "features.memories=false", "features.external_agent_memory_import=false", "features.multi_agent=false", "web_search=disabled",
                 "sandbox_workspace_write.network_access=false", "project_doc_max_bytes=0", "check_for_update_on_startup=false",
             ];
             let servers = servers("").into_iter().map(|name| format!("mcp_servers.{name}.enabled=false"));
-            for set in off.into_iter().map(String::from).chain(servers) {
+            // (Those that are no feature also keep it from the server in the background that
+            // all the Codex of a user share: what it runs is below itself.)
+            // Windows has no sandbox until one is chosen. The other kind asks for
+            // an administrator, and the answer would stay in its settings.
+            let sandbox = cfg!(windows).then(|| "windows.sandbox=unelevated".to_owned());
+            for set in off.into_iter().map(String::from).chain(sandbox).chain(servers) {
                 all.push_str(&format!(" -c '{set}'"));
             }
             all
         }
         "stand-in" => "node stand-in.cjs".into(),
+        "stand-in-full" => "node stand-in.cjs full".into(),
         other => panic!("BT_ACCEPT_CLI: {other}?"),
     }
 }
@@ -147,7 +159,7 @@ fn servers(set: &str) -> Vec<String> {
 
 /// What has to be so before a real CLI is asked anything.
 fn ready_for(cli: &str) {
-    if cli == "stand-in" {
+    if cli.starts_with("stand-in") {
         return;
     }
     let work = setting("BT_ACCEPT_DIR").expect("BT_ACCEPT_DIR: a folder that the CLI trusts already");
@@ -191,7 +203,7 @@ fn same_in_the_tab(cli: &str, work: &Path, enter: impl FnOnce(&str)) {
     enter("node tab.cjs tab");
     let read = || serde_json::from_slice::<Value>(&fs::read(work.join("tab")).ok()?).ok();
     wait_for("what is set in the tab", Duration::from_secs(60), || read().is_some());
-    if cli != "stand-in" {
+    if !cli.starts_with("stand-in") {
         let none: [&str; 0] = [];
         assert_eq!(strange(cli, &read().unwrap()), none, "set in the tab, by the startup files of its shell: nothing was started");
     }
@@ -282,7 +294,7 @@ fn about(cli: &str) -> Value {
     json!({
         "commit": git("rev-parse HEAD"), "changed": git("status --porcelain").is_none_or(|said| !said.is_empty()),
         "bt": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS, "os_build": ask_cli(system),
-        "cli_version": (cli != "stand-in").then(|| version_of(&program(cli))),
+        "cli_version": (!cli.starts_with("stand-in")).then(|| version_of(&program(cli))),
         "started_from": "the console entry, by the test",
         "command": command(cli),
     })
@@ -497,7 +509,27 @@ impl Drop for Trial {
             self.tell();
             end_all_in(&self.world.config_dir.join("pty-supervisor"));
         }
-        let _ = fs::remove_file(&self.note);
+        note_the_test(&self.note);
+    }
+}
+
+/// This test, with nothing started yet: from its first moment to its last there
+/// is a note by which it can be ended.
+fn note_the_test(note: &Path) {
+    let me = ProcessId::current();
+    write_note(note, &json!({"test": {"pid": me.pid, "created": me.created}, "root": null, "hosts": []}));
+}
+/// (Whole at any time: whoever ends the test may read it just now.)
+fn write_note(note: &Path, said: &Value) {
+    let new = note.with_extension("new");
+    fs::write(&new, said.to_string()).unwrap();
+    // (Somebody who reads it can keep Windows from it for a moment.)
+    wait_for("the note", Duration::from_secs(5), || fs::rename(&new, note).is_ok());
+}
+struct Noted(PathBuf);
+impl Drop for Noted {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -508,19 +540,24 @@ fn note_what_runs(note: &Path, world: &World, host: Option<ProcessId>) {
     let hosts: Vec<_> = host.map(|p| json!({"pid": p.pid, "created": p.created})).collect();
     let me = ProcessId::current();
     let said = json!({"test": {"pid": me.pid, "created": me.created}, "root": world.root, "hosts": hosts});
-    fs::write(note, said.to_string()).unwrap();
+    write_note(note, &said);
 }
 /// The test, its folder and its hosts.
-fn note_of(note: &Path) -> Option<(ProcessId, PathBuf, Vec<ProcessId>)> {
+fn note_of(note: &Path) -> Option<(ProcessId, Option<PathBuf>, Vec<ProcessId>)> {
     let said: Value = serde_json::from_slice(&fs::read(note).ok()?).ok()?;
     let who = |v: &Value| Some(ProcessId { pid: v["pid"].as_u64()? as u32, created: v["created"].as_u64()? });
     let hosts = said["hosts"].as_array()?.iter().filter_map(who).collect();
-    Some((who(&said["test"])?, said["root"].as_str()?.into(), hosts))
+    Some((who(&said["test"])?, said["root"].as_str().map(PathBuf::from), hosts))
 }
 fn end_what_a_broken_run_left(note: &Path) {
     let Some((test, root, hosts)) = note_of(note) else { return };
     assert!(!test.is_running(), "another run of this test uses {}", note.parent().unwrap().display());
-    for host in hosts {
+    let Some(root) = root else { return fs::remove_file(note).unwrap() };
+    // (Also one that has taken over since, and is not noted yet.)
+    let writer = fs::read(root.join(CONFIG_DIR).join("bt-writer.json")).ok();
+    let writer = writer.and_then(|said| serde_json::from_slice::<Value>(&said).ok());
+    let writer = writer.and_then(|said| Some(ProcessId { pid: said["pid"].as_u64()? as u32, created: said["created"].as_u64()? }));
+    for host in hosts.into_iter().chain(writer) {
         host.kill();
     }
     end_all_in(&root.join(CONFIG_DIR).join("pty-supervisor"));
@@ -534,7 +571,7 @@ fn end_what_a_broken_run_left(note: &Path) {
 
 /// The folder is this test's own: whatever else is in it stays, and stops it.
 fn take_folder(work: &Path) {
-    const OWN: [&str; 11] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "tab.cjs", "log", "nonce", "stop", "watch", "seen", "tab", "tab.new"];
+    const OWN: [&str; 12] = [".bt-acceptance", "step.cjs", "stand-in.cjs", "tab.cjs", "log", "nonce", "stop", "watch", "seen", "tab", "tab.new", "here"];
     fs::create_dir_all(work).unwrap();
     let names = fs::read_dir(work).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned());
     // (A CLI has a folder of its own there.)
@@ -543,7 +580,7 @@ fn take_folder(work: &Path) {
     let strange = if taken { other } else { OWN[1..].iter().map(|n| n.to_string()).filter(|n| work.join(n).exists()).chain(other).collect() };
     assert!(strange.is_empty(), "{} is not this test's own: {strange:?}", work.display());
     fs::write(work.join(OWN[0]), "for rust/tests/support/real_cli.rs only\n").unwrap();
-    for name in ["log", "nonce", "stop", "watch", "seen", "tab", "tab.new"] {
+    for name in ["log", "nonce", "stop", "watch", "seen", "tab", "tab.new", "here"] {
         let _ = fs::remove_file(work.join(name));
     }
     for name in ["step.cjs", "stand-in.cjs", "tab.cjs"] {
@@ -684,13 +721,14 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         .collect();
     // The page has what ran while nobody was there, in its own rows.
     let args: Vec<_> = alone.iter().map(|s| s["arg"].clone()).collect();
-    let sees = t.page.as_mut().map(|page| page.asked(json!({"do": "sees", "words": args})));
+    let all: Vec<_> = t.steps().iter().map(|s| s["arg"].clone()).collect();
+    let sees = t.page.as_mut().map(|page| page.asked(json!({"do": "sees", "words": args, "all": all})));
     // A new order, and the CLI's answer to it: a word that nobody typed.
     let order = number();
     let answer: String = order.chars().rev().collect();
     t.enter(&format!("Please run this command: node step.cjs {order}"));
     wait_for("the new command", Duration::from_secs(90), || !t.arg_starts(&order).is_empty());
-    let shown = t.page.as_mut().map(|page| page.asked(json!({"do": "shows", "word": answer})));
+    let shown = t.page.as_mut().map(|page| page.asked(json!({"do": "shows", "word": answer, "order": order})));
     t.wait_quiet();
     let narrow = t.page.as_mut().map(|page| page.asked(json!({"do": "narrow"})));
     let twice = narrow.as_ref().map(|n| {
@@ -762,7 +800,10 @@ fn run(cli: &str, way: &str, n: usize, out: &Path) -> Value {
         "missing": missing, "holes": holes, "left": left,
         // For a person to look at beside the pictures.
         "the_order_on_the_screen_wide_narrow_wide": twice,
-        "times_on_the_page": sees.map(|s| s["times"].clone()),
+        "times_on_the_page": sees.as_ref().map(|s| s["times"].clone()),
+        // (All of it: where the CLI folds what is done, how that was opened.)
+        "what_the_page_showed": sees,
+        "what_the_page_answered": shown,
     })
 }
 
@@ -770,7 +811,7 @@ fn with_page() -> bool {
     setting("BT_ACCEPT_PAGE").as_deref() != Some("0")
 }
 fn counts(cli: &str) -> bool {
-    cli != "stand-in" && with_page() && setting("BT_ACCEPT_COMMAND").is_none()
+    !cli.starts_with("stand-in") && with_page() && setting("BT_ACCEPT_COMMAND").is_none()
 }
 
 /// Both tests by hand use the same folder: one after the other.
@@ -802,6 +843,27 @@ fn what_a_real_cli_is_started_with() {
     eprintln!("a tab has the same settings");
 }
 
+/// Ends a run that is under way, or what is left of one whose window was
+/// closed. No CLI is opened and no model is asked.
+#[test]
+#[ignore = "by hand, to break off a run with a real CLI (BT-008 FR-20)"]
+fn what_a_run_left_is_ended() {
+    let note = PathBuf::from(setting("BT_ACCEPT_OUT").expect("BT_ACCEPT_OUT")).join("running");
+    if let Some((test, _, _)) = note_of(&note) {
+        // (Its browser and its bt too. Itself first, so that it starts no more.)
+        let own = if test.is_running() { below(test) } else { vec![] };
+        test.kill();
+        wait_for("the end of that test", Duration::from_secs(10), || !test.is_running());
+        for process in own {
+            process.kill();
+        }
+        end_what_a_broken_run_left(&note);
+        eprintln!("BT291_LEFT ended");
+    } else {
+        eprintln!("BT291_LEFT nothing");
+    }
+}
+
 #[test]
 #[ignore = "by hand, with a real CLI (BT-008 FR-20)"]
 fn a_real_cli_goes_on_without_its_host() {
@@ -811,35 +873,61 @@ fn a_real_cli_goes_on_without_its_host() {
     let runs = setting("BT_ACCEPT_RUNS").map_or(3, |n| n.parse().unwrap());
     let out = setting("BT_ACCEPT_OUT").map_or(std::env::temp_dir().join("bt-accept"), PathBuf::from);
     fs::create_dir_all(&out).unwrap();
-    end_what_a_broken_run_left(&out.join("running"));
+    let note = out.join("running");
+    end_what_a_broken_run_left(&note);
+    note_the_test(&note);
+    let _noted = Noted(note);
     // Every run is on record from its start: one that was broken off, too.
     let record = |line: Value| {
         eprintln!("BT291_CLI {line}");
         let file = fs::OpenOptions::new().create(true).append(true).open(out.join("results.jsonl"));
-        writeln!(file.unwrap(), "{line}").unwrap();
+        // (In one piece: the record is read meanwhile.)
+        file.unwrap().write_all(format!("{line}\n").as_bytes()).unwrap();
     };
-    let about = about(&cli);
-    let mut failed = 0;
+    // `step.cjs` ends its round when nobody writes this any more: a CLI that
+    // outlives this test must not go on spending.
+    if let Some(work) = setting("BT_ACCEPT_DIR").map(PathBuf::from) {
+        std::thread::spawn(move || loop {
+            let _ = fs::write(work.join("here"), now_ms().to_string());
+            std::thread::sleep(Duration::from_secs(5));
+        });
+    }
     let only = setting("BT_ACCEPT_WAY");
-    let ways = ["handover", "lost"].into_iter();
-    for way in ways.filter(|way| only.as_deref().is_none_or(|o| o == *way)) {
-        for n in 1..=runs {
-            record(json!({"cli": cli, "way": way, "n": n, "begun_ms": now_ms(), "about": about}));
-            let run = std::panic::AssertUnwindSafe(|| run(&cli, way, n, &out));
-            match std::panic::catch_unwind(run) {
-                Ok(result) => {
-                    failed += usize::from(result["passed"] != true);
-                    record(result);
-                }
-                Err(why) => {
-                    let said = why.downcast_ref::<String>().cloned();
-                    let said = said.or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string()));
-                    record(json!({"cli": cli, "way": way, "n": n, "counts": counts(&cli), "passed": false, "broken_off": said}));
-                    // (No more of them: each costs something.)
-                    std::panic::resume_unwind(why);
-                }
+    let ways = ["handover", "lost"].into_iter().filter(|way| only.as_deref().is_none_or(|o| o == *way));
+    let mut these: Vec<_> = ways.flat_map(|way| (1..=runs).map(move |n| (way, n))).collect();
+    if let Some(asked) = setting("BT_ACCEPT_THESE") {
+        let one = |one: &str| match one.split_once(' ') {
+            Some(("handover", n)) => ("handover", n.parse().unwrap()),
+            Some(("lost", n)) => ("lost", n.parse().unwrap()),
+            _ => panic!("BT_ACCEPT_THESE: {one:?}?"),
+        };
+        these = asked.split(',').map(one).collect();
+    }
+    for (way, n) in these {
+        // (Looked at after the note is written: whoever ends this writes that
+        // first, and then looks for the note.)
+        assert!(!out.join("halt").exists(), "told to stop, before {way} {n}: nothing was asked");
+        // (A CLI can update itself.) What was checked is what runs.
+        let about = about(&cli);
+        if let Some(checked) = setting("BT_ACCEPT_ABOUT") {
+            let checked: Value = serde_json::from_slice(&fs::read(checked).unwrap()).unwrap();
+            assert_eq!(about, checked, "not what was checked: check again, nothing was asked");
+        }
+        record(json!({"cli": cli, "way": way, "n": n, "begun_ms": now_ms(), "about": about}));
+        let run = std::panic::AssertUnwindSafe(|| run(&cli, way, n, &out));
+        match std::panic::catch_unwind(run) {
+            Ok(result) => {
+                let passed = result["passed"] == true;
+                record(result);
+                // (No more of them: each costs something.)
+                assert!(passed, "see {}", out.display());
+            }
+            Err(why) => {
+                let said = why.downcast_ref::<String>().cloned();
+                let said = said.or_else(|| why.downcast_ref::<&str>().map(|s| s.to_string()));
+                record(json!({"cli": cli, "way": way, "n": n, "counts": counts(&cli), "passed": false, "broken_off": said}));
+                std::panic::resume_unwind(why);
             }
         }
     }
-    assert_eq!(failed, 0, "see {}", out.display());
 }

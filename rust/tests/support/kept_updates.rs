@@ -641,13 +641,22 @@ fn a_login_that_ends_during_an_update_closes_no_tab() {
     let kept = Kept(World::new());
     let world = &kept.0;
     let picks = world.picks();
-    let env = [KEEP, ("BT_DEBUG_WATCH_LOGIN", "1"), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap())];
+    // (The old version is still the one to decide, however fast this is.)
+    let gate = world.root.join("gate");
+    fs::write(&gate, []).unwrap();
+    let env = [
+        KEEP,
+        ("BT_DEBUG_WATCH_LOGIN", "1"),
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:before-permit"),
+    ];
     let (mut host, before) = world.host_with_two_tabs(&env);
     let (old, shells) = (world.who().unwrap().1, kept.shells());
     world.releases.publish("0.5.1", Wrong::Nothing);
     let (code, answer) = world.apply();
     assert_eq!(code, 202, "{answer}");
-    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("on trial"));
+    wait_for("the trial", Duration::from_secs(60), || world.trial_log().contains("waiting at predecessor:before-permit"));
     let ends = world.config_dir.join("login-ends");
     fs::write(&ends, []).unwrap();
     wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
@@ -661,6 +670,128 @@ fn a_login_that_ends_during_an_update_closes_no_tab() {
     world.wait_serving(OLD);
     assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
     wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
+    kept.close();
+}
+
+/// The same where the old version has left, and only the next one is there: a
+/// system ends that too, or tells it to end. Neither is one that brings bt
+/// back, and what comes with the next login has every tab.
+fn a_login_ends_with_the_next_version_alone(point: &str, killed: bool) {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let gate_name = gate.to_str().unwrap();
+    let mut env = vec![KEEP, ("BT_DEBUG_WATCH_LOGIN", "1"), ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()), ("BT_DEBUG_UPDATE_GATE", gate_name)];
+    let waits = match point {
+        "before the commit" => {
+            env.push(("BT_DEBUG_UPDATE_WAIT_AT", "candidate:before-commit"));
+            "waiting at candidate:before-commit"
+        }
+        "after the commit" => {
+            env.push(("BT_DEBUG_UPDATE_WAIT_AFTER_COMMIT", gate_name));
+            "waiting after commit"
+        }
+        _ => "now serving as v0.5.1",
+    };
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for(waits, Duration::from_secs(60), || world.trial_log().contains(waits));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    let next = world.who().unwrap().1;
+    assert_ne!(next, old);
+    let next = ProcessId { pid: next, created: browser_terminal::update::process::created_at(next).unwrap() };
+
+    let ends = world.config_dir.join("login-ends");
+    fs::write(&ends, []).unwrap();
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
+    std::thread::sleep(Duration::from_secs(1));
+    if killed {
+        next.kill();
+    } else {
+        world.pick(&format!("quit@{}", next.pid));
+        // (It looks for each by itself.)
+        std::thread::sleep(Duration::from_millis(500));
+        fs::remove_file(&gate).unwrap();
+    }
+    wait_for("the next version to end", Duration::from_secs(60), || !next.is_running());
+    // Nobody comes back, and no shell is started, until the next login.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!((world.who(), kept.shells().len()), (None, 2), "{}", world.trial_log());
+    let _ = fs::remove_file(&gate);
+    fs::remove_file(&ends).unwrap();
+
+    let committed = world.selection().0 == Slot::B;
+    assert_eq!(committed, !(killed && point == "before the commit"), "{}", world.trial_log());
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(if committed { "0.5.1" } else { OLD });
+    assert_eq!(world.sessions(), before, "{}", world.trial_log());
+    wait_for("a new shell for each tab", Duration::from_secs(20), || kept.shells().len() == 4);
+    kept.close();
+}
+
+#[test]
+fn a_login_that_ends_before_the_commit_closes_no_tab() {
+    for killed in [true, false] {
+        a_login_ends_with_the_next_version_alone("before the commit", killed);
+    }
+}
+
+#[test]
+fn a_login_that_ends_after_the_commit_closes_no_tab() {
+    for killed in [true, false] {
+        a_login_ends_with_the_next_version_alone("after the commit", killed);
+    }
+}
+
+#[test]
+fn a_login_that_ends_just_after_an_update_closes_no_tab() {
+    for killed in [true, false] {
+        a_login_ends_with_the_next_version_alone("serving", killed);
+    }
+}
+
+/// The same where the old version had taken too long to leave: the next one is
+/// not confirmed then, and doesn't bring bt back for programs that are ending.
+#[test]
+fn a_login_that_ends_after_a_late_handover_brings_nothing_back() {
+    let kept = Kept(World::new());
+    let world = &kept.0;
+    let (picks, gate) = (world.picks(), world.root.join("gate"));
+    fs::write(&gate, []).unwrap();
+    let env = [
+        KEEP,
+        ("BT_DEBUG_WATCH_LOGIN", "1"),
+        ("BT_DEBUG_TRAY_PICKS", picks.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_GATE", gate.to_str().unwrap()),
+        ("BT_DEBUG_UPDATE_WAIT_AT", "predecessor:after-permit"),
+    ];
+    let (mut host, before) = world.host_with_two_tabs(&env);
+    let (old, shells) = (world.who().unwrap().1, kept.shells());
+    world.releases.publish("0.5.1", Wrong::Nothing);
+    let (code, answer) = world.apply();
+    assert_eq!(code, 202, "{answer}");
+    wait_for("the old version to be late", Duration::from_secs(55), || {
+        world.trial_log().contains("to leave all the same")
+    });
+    let ends = world.config_dir.join("login-ends");
+    fs::write(&ends, []).unwrap();
+    world.pick(&format!("quit@{old}"));
+    assert_eq!(host.exit_code(Duration::from_secs(60)), Some(0), "{}", host.output());
+    wait_for("the end of the trial", Duration::from_secs(20), || world.trial_log().contains("not confirmed: it was asked to end"));
+    // (Their files are for the next bt to clear away.)
+    wait_for("the programs to end", Duration::from_secs(20), || !shells.iter().any(|pid| stub_runs(*pid)));
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(world.who().is_none() && !world.trial_log().contains("answers again"), "{}", world.trial_log());
+    for file in [&ends, &gate] {
+        fs::remove_file(file).unwrap();
+    }
+    let _next = world.start_host(&[KEEP]);
+    world.wait_serving(OLD);
+    assert_eq!(world.sessions(), before, "{}\n{}", host.output(), world.trial_log());
     kept.close();
 }
 
@@ -794,9 +925,17 @@ fn a_program_that_waits_for_its_terminal_gets_the_answer_after_an_update() {
             let page = world.attach(&id);
             wait_for("the history", Duration::from_secs(20), || !page.texts.lock().unwrap().is_empty());
             page.say(&json!({ "type": "terminal_reset" }));
-            shows(&page);
+            // (As the page does, it answers every state that it is sent: when
+            // another one follows, the first says nothing any more.)
+            let mut answered = 0;
             wait_for("input to be taken", Duration::from_secs(20), || {
-                page.texts.lock().unwrap().iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
+                let texts = page.texts.lock().unwrap().clone();
+                let states = texts.iter().filter(|t| t.contains(r#""type":"terminal_state""#));
+                for state in states.skip(answered) {
+                    page.say(&serde_json::from_str(state).unwrap());
+                    answered += 1;
+                }
+                answered > 0 && texts.iter().any(|t| t.contains("terminal_hold") && t.contains("null"))
             });
         }
         let pages = [world.attach(&id), world.attach(&id)];

@@ -9,6 +9,10 @@
 //! What had cut itself off from all three before (a service that has gone to
 //! the background by itself) cannot be told from any other program of the
 //! user, and is left alone.
+//!
+//! So is the server that all the Codex of a user share. Whichever of them comes
+//! first starts it, and is still there as its parent: it would end with the
+//! tab of that one, and the work of all the other tabs with it.
 use crate::update::process::created_at;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -26,6 +30,7 @@ struct Entry {
 }
 
 pub(crate) struct Family {
+    shell: libc::pid_t,
     /// Every process found so far, and when it was created. (0: that may not
     /// be asked, as it belongs to another user. Such a number says nothing of
     /// a later look.)
@@ -47,6 +52,7 @@ impl Family {
     /// still a child of this process: its number is its own until then.
     pub fn of(shell: libc::pid_t) -> Family {
         Family {
+            shell,
             known: HashMap::from([(shell, created_at(shell as u32).unwrap_or(0))]),
             sessions: HashSet::from([shell]),
         }
@@ -66,6 +72,12 @@ impl Family {
         // (The number of a session is not given out while anything is in it.)
         self.known.retain(|pid, at| *at != 0 && created.get(pid).is_none_or(|now| now == at));
         self.sessions.retain(|id| created.get(id).is_none_or(|_| self.known.contains_key(id)));
+        let shell = self.shell;
+        let leads = |e: &&Entry| e.session == e.pid && e.pid != shell;
+        // (One that was found before it had become the server is none of ours.)
+        let servers: HashSet<_> = all.iter().filter(leads).map(|e| e.pid).filter(|pid| self.known.contains_key(pid) && serves_all(*pid)).collect();
+        self.known.retain(|pid, _| !servers.contains(pid));
+        self.sessions.retain(|id| !servers.contains(id));
         loop {
             let before = self.known.len();
             for e in &all {
@@ -81,7 +93,7 @@ impl Family {
                     // (What a debugger was attached to is none; what it has
                     // started ends with it.)
                     let at = at();
-                    if *parent != 0 && !e.traced && (at == 0 || at >= *parent) {
+                    if *parent != 0 && !e.traced && (at == 0 || at >= *parent) && !(leads(&e) && serves_all(e.pid)) {
                         self.known.insert(e.pid, at);
                         if e.session == e.pid {
                             self.sessions.insert(e.session);
@@ -117,6 +129,49 @@ impl Family {
             unsafe { libc::kill(pid, signal) };
         }
     }
+}
+
+/// Whether it is a server that the Codex of a user share, or what keeps that up
+/// to date: `codex app-server … --listen unix://`, `codex app-server daemon
+/// pid-update-loop` (codex-rs/app-server-daemon of 0.180.0). One that belongs to
+/// a single program talks with it through its standard input.
+fn serves_all(pid: libc::pid_t) -> bool {
+    arguments(pid).is_some_and(|all| shared_server(&all))
+}
+fn shared_server(all: &[Vec<u8>]) -> bool {
+    let [program, what, rest @ ..] = all else { return false };
+    let name = program.rsplit(|b| *b == b'/').next().unwrap_or_default();
+    let has = |two: [&str; 2]| rest.windows(2).any(|w| w[0] == two[0].as_bytes() && w[1] == two[1].as_bytes());
+    name.starts_with(b"codex") && what == b"app-server" && (has(["--listen", "unix://"]) || has(["daemon", "pid-update-loop"]))
+}
+
+/// What a process of this user was started with, its name first.
+#[cfg(not(target_os = "macos"))]
+fn arguments(pid: libc::pid_t) -> Option<Vec<Vec<u8>>> {
+    let all = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let all = all.strip_suffix(b"\0").unwrap_or(&all);
+    Some(all.split(|b| *b == 0).map(<[u8]>::to_vec).collect())
+}
+#[cfg(target_os = "macos")]
+fn arguments(pid: libc::pid_t) -> Option<Vec<Vec<u8>>> {
+    // (As long as the arguments and the environment of a process can be.)
+    let mut all = vec![0u8; 1024 * 1024];
+    let mut size = all.len();
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: a name of three numbers, and a buffer of the size given.
+    let done = unsafe { libc::sysctl(name.as_mut_ptr(), 3, all.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    all.truncate(size);
+    if done == 0 { arguments_in(&all) } else { None }
+}
+/// How many there are, the program's file, some zeros, and then each of them.
+#[cfg(any(target_os = "macos", test))]
+fn arguments_in(all: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let (count, rest) = all.split_first_chunk::<4>()?;
+    let count = usize::try_from(i32::from_ne_bytes(*count)).ok()?;
+    let rest = &rest[rest.iter().position(|b| *b == 0)?..];
+    let rest = &rest[rest.iter().position(|b| *b != 0)?..];
+    let found: Vec<_> = rest.split(|b| *b == 0).take(count).map(<[u8]>::to_vec).collect();
+    (found.len() == count).then_some(found)
 }
 
 /// Whether anything of the terminal session that this process began still
@@ -224,6 +279,44 @@ mod tests {
         stays.wait().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!((known, sessions), (1, false));
+    }
+
+    #[test]
+    fn the_server_that_all_share_is_told_by_how_it_was_started() {
+        let told = |line: &str| shared_server(&line.split(' ').map(|w| w.as_bytes().to_vec()).collect::<Vec<_>>());
+        for yes in [
+            "/u/.codex/packages/app-server-daemon/current/bin/codex app-server --listen unix:// --managed-daemon",
+            "/u/x/codex app-server --remote-control --listen unix://",
+            "codex app-server daemon pid-update-loop",
+        ] {
+            assert!(told(yes), "{yes}");
+        }
+        for no in [
+            "codex", "codex app-server", "codex app-server --listen stdio://", "codex exec app-server --listen unix://",
+            "node app-server --listen unix://", "/codex/x app-server --listen unix://", "codex --listen unix://",
+        ] {
+            assert!(!told(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_of_a_process_are_read() {
+        let mut said = 3i32.to_ne_bytes().to_vec();
+        said.extend(b"/x/codex\0\0\0\0codex\0app-server\0\0PATH=/bin\0");
+        assert_eq!(arguments_in(&said).unwrap(), [&b"codex"[..], b"app-server", b""]);
+        for short in [&said[..3], &said[..10], &said[..14], &said[..24]] {
+            assert_eq!(arguments_in(short).filter(|all| all.len() == 3 && all[1] == b"app-server"), None);
+        }
+        let mut one = std::process::Command::new("sleep").arg("600").spawn().unwrap();
+        // (It is this program until it has become the other.)
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut read = arguments(one.id() as libc::pid_t);
+        while read.as_ref().is_none_or(|all| all[0] != b"sleep") && std::time::Instant::now() < until {
+            read = arguments(one.id() as libc::pid_t);
+        }
+        one.kill().unwrap();
+        one.wait().unwrap();
+        assert_eq!(read.unwrap(), [b"sleep".to_vec(), b"600".to_vec()]);
     }
 
     /// The second audit of #405, R1: the flag is the one of the system's

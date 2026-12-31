@@ -324,7 +324,10 @@ fn an_ordinary_server_is_not_restarted_and_ends_its_own_sessions() {
     };
     assert_eq!(ask("POST", "/api/sessions", TOKEN).status, 200);
     let (said, code) = run(&["restart"]);
-    assert!(code == Some(1) && said.contains("would end the programs in them"), "{said}");
+    // (An installed copy could keep them, and has these as its own: it was not
+    // started by its entry.)
+    let ends = if cfg!(any(windows, target_os = "macos")) { "would end with it" } else { "would end the programs in them" };
+    assert!(code == Some(1) && said.contains(ends), "{said}");
     // Elsewhere there is nothing yet that they could speak of.
     #[cfg(any(windows, target_os = "macos"))]
     {

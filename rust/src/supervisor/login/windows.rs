@@ -96,6 +96,12 @@ fn logon_sid() -> io::Result<String> {
     }
 }
 
+/// (Windows ends all of a logon before it lets the user in again. The same
+/// user can have two at once, where neither is ending.)
+pub fn is_former(_: &Login) -> bool {
+    false
+}
+
 pub fn is_ending() -> bool {
     // SAFETY: a plain query.
     unsafe { GetSystemMetrics(SM_SHUTTINGDOWN) != 0 }

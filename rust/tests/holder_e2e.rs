@@ -972,10 +972,14 @@ mod operator {
     }
 
     #[cfg(unix)]
-    fn gone(holder: &browser_terminal::update::process::ProcessId) {
+    #[track_caller]
+    fn gone(process: &browser_terminal::update::process::ProcessId) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while holder.is_running() {
-            assert!(std::time::Instant::now() < deadline);
+        while process.is_running() {
+            if std::time::Instant::now() > deadline {
+                let all = Command::new("ps").args(["-axo", "pid,ppid,pgid,stat,wchan,tty,command"]).output().unwrap();
+                panic!("{} stays\n{}", process.pid, String::from_utf8_lossy(&all.stdout));
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }

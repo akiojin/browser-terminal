@@ -315,6 +315,19 @@ fn a_large_output_arrives_complete_and_in_order() {
     assert_eq!((expected, after_exit), (200_000, 0));
 }
 
+/// bt under `nohup`, or in the background of a script, ignores signals. Its
+/// tabs' programs don't: Ctrl+C and the hangup have to end them. (The alarm
+/// stands for all of them: nothing else in this process has a use for it.)
+#[test]
+fn a_shell_does_not_ignore_what_this_process_ignores() {
+    // SAFETY: an ignored signal, in a process that never gets it.
+    unsafe { libc::signal(libc::SIGALRM, libc::SIG_IGN) };
+    let (sink, rx) = collecting_sink();
+    let _pty = UnixPtyBackend.spawn(&sh_spec("kill -ALRM $$; echo it-goes-on"), sink).unwrap();
+    let (bytes, _) = read_to_exit(&rx, Duration::from_secs(10));
+    assert!(!text(&bytes).contains("it-goes-on"), "{}", tail(&bytes));
+}
+
 #[test]
 fn output_written_right_before_the_exit_is_never_lost() {
     // The last thing the program does is write; it exits without
@@ -638,6 +651,27 @@ fn ending_a_kept_terminal_ends_all_that_its_program_has_started() {
     assert!(other.try_wait().unwrap().is_none(), "another program was ended too");
     let _ = other.kill();
     let _ = other.wait();
+}
+
+/// BT-003 FR-90: the server that all the Codex of a user share is started by one
+/// of them, which is still there. It is none of the tab, nor is what it runs.
+/// The same with a program of its own is.
+#[test]
+fn the_server_that_other_tabs_use_stays() {
+    let dir = std::env::temp_dir().join(format!("bt-shared-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // (bash takes the first word for its script, whatever it is called itself.)
+    std::fs::write(dir.join("app-server"), "trap '' HUP\nsleep 600 &\necho \"<$$><$!>\"\n: > up$$\nwait\n").unwrap();
+    let start = |listen: &str, up: usize| {
+        format!("perl -MPOSIX -e 'if (!fork) {{ POSIX::setsid(); exec {{\"/bin/bash\"}} \"/x/codex\", \"app-server\", \"--listen\", \"{listen}\" }} sleep 600' & while [ $(ls | grep -c up) -lt {up} ]; do sleep 0.1; done; ")
+    };
+    let script = format!("cd '{}'; {}{}echo all up; while :; do sleep 1; done", dir.display(), start("unix://", 1), start("stdio://", 2));
+    let (pty, end, _rx, pids) = kept(&script, 4);
+    let _left: Vec<_> = pids.iter().map(|pid| KillOnDrop(*pid)).collect();
+    assert_eq!(end().unwrap(), Vec::<u32>::new());
+    assert!(!runs(pty.pid() as libc::pid_t));
+    assert_eq!(pids.iter().map(|pid| runs(*pid)).collect::<Vec<_>>(), [true, true, false, false], "{pids:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The audit of #405, R1: it was not ended the first time (the system may
