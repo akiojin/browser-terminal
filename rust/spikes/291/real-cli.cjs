@@ -127,7 +127,7 @@ function told({ way, n, result: one }) {
   const wrong = Object.entries(one.checks ?? {}).filter(([, ok]) => ok !== true).map(([name]) => name);
   const times = [...new Set(Object.values(one.times_on_the_page ?? {}))].filter((n) => n !== 1);
   return `${one.passed && one.counts ? '合格  ' : one.passed ? '合格（数えない）' : '不合格'} ${way} ${n}  新しいコマンド ${one.of_these_its_own?.length ?? '?'}` +
-    `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}${one.what_the_page_showed?.looks?.length ? '  画面が見比べの間に変わった（写真を見る）' : ''}` +
+    `${one.missing?.length || one.holes ? `  欠け ${one.missing?.length ?? 0}/${one.holes}` : ''}${times.length ? `  画面に 1 回でない番号あり` : ''}${one.what_the_page_showed?.looks?.length ? '  新しく開いたページと違う行があった（写真を見る）' : ''}${one.what_the_page_showed?.opened?.includes('keys') ? '  畳んだ行がクリックでは開かず、キーで開いた' : ''}` +
     `${wrong.length ? `  違うか見ていない項目: ${wrong.join(', ')}` : ''}${one.broken_off !== undefined ? `  途中で止まった: ${String(one.broken_off).split('\n')[0].slice(0, 160)}` : ''}`;
 }
 const model = (about) => /--model '([^']*)'/.exec(about.command)?.[1] ?? 'なし';

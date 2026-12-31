@@ -22,8 +22,8 @@
 //                                               and in again at once
 //   node logout.cjs again <folder>              the logon that counts, meanwhile; a
 //                                               folder of its own
-//   node logout.cjs shared <folder> <codex>     two real Codex that share a server, signed
-//                                               in as nobody; a folder of its own
+//   node logout.cjs shared <folder> <codex> [CODEX_HOME]   two real Codex that share a
+//                                               server; the home is that of the test
 //
 // The build has to know `quit@<pid>` in `BT_DEBUG_TRAY_PICKS`: `count` tries
 // that first.
@@ -935,19 +935,23 @@ async function again(folder) {
 
 // --- the server that all the Codex of a user share (Unix) ----------------------
 /// Two tabs, a Codex in each, with nothing of the user's: a folder of their own
-/// and nobody signed in, so that no model can be asked. The first one starts
-/// the server. It has to outlive that one's tab, and bt.
-async function shared(folder, codex) {
+/// and nobody signed in, or that of the test. Nothing is typed, so no model is
+/// asked. The first one starts the server. It has to outlive that one's tab,
+/// and bt.
+async function shared(folder, codex, signedIn) {
   if (WINDOWS) throw new Error('only on macOS and Linux');
   const { all, made_by } = setup(folder);
   if (os.userInfo().username !== made_by) throw new Error('not the logon that prepared it');
   if (!codex || !path.isAbsolute(codex) || /['\n]/.test(codex) || !fs.statSync(codex).isFile()) throw new Error('which codex? Its whole path.');
   const own = all.find((one) => one.name === 'counts');
-  const home = path.join(folder, 'codex-home');
-  if (fs.existsSync(home)) throw new Error('一度使ったフォルダーです。新しく用意してください。');
+  // (Without a sign-in Codex 0.180.0 shows its sign-in first, and no server has
+  // begun by then: seen on a Mac. So the one of the test, after its runs.)
+  const home = signedIn ? path.resolve(signedIn) : path.join(folder, 'codex-home');
+  if (signedIn && (!fs.existsSync(path.join(home, 'auth.json')) || path.resolve(os.homedir(), '.codex') === home || home.includes("'"))) throw new Error('the CODEX_HOME of the test, signed in');
+  if (!signedIn && fs.existsSync(home)) throw new Error('一度使ったフォルダーです。新しく用意してください。');
   fs.mkdirSync(path.join(home, 'app-server-daemon'), { recursive: true });
   // (No updates of itself, which would fetch something.)
-  write(path.join(home, 'app-server-daemon', 'settings.json'), { remoteControlEnabled: false, shutdownGraceSeconds: 5, updater: { autoUpdateEnabled: false } });
+  if (!fs.existsSync(path.join(home, 'app-server-daemon', 'settings.json'))) write(path.join(home, 'app-server-daemon', 'settings.json'), { remoteControlEnabled: false, shutdownGraceSeconds: 5, updater: { autoUpdateEnabled: false } });
   const listed = () => new Map(run('ps', ['-axwwo', 'pid=,args='], { env: { ...process.env, LC_ALL: 'C' } }).split('\n').map((line) => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean).map((found) => [+found[1], found[2]]));
   const isServer = (args) => / app-server .*--listen unix:/.test(args ?? '');
   const wrong = [];
@@ -957,8 +961,9 @@ async function shared(folder, codex) {
   try {
     await until('bt to answer', 60, () => host(own));
     const tabs = [];
-    const lands = path.join(folder, 'codex-work');
-    fs.mkdirSync(lands);
+    // (The test's folder is trusted already: no question comes first.)
+    const lands = signedIn ? path.join(path.dirname(home), 'cli') : path.join(folder, 'codex-work');
+    fs.mkdirSync(lands, { recursive: true });
     for (const name of ['first', 'second']) {
       const before = new Set(processes().keys());
       const tab = (await ask(own, 'POST', '/api/sessions', { name, profile: 'quiet' }))?.body;
@@ -1050,7 +1055,7 @@ async function clean(folder) {
 
 const [step, where, more] = process.argv.slice(2);
 const steps = { prepare: (folder) => prepare(folder, more && path.resolve(more)), arm, start: (folder) => start(folder, more === '--rehearse'), count, judge, disarm, clean, sleep, block: (folder) => block(folder, more === '--rehearse'), 'called-off': after,
-  quick: (folder) => quick(folder, more === '--rehearse'), again, shared: (folder) => shared(folder, more),
+  quick: (folder) => quick(folder, more === '--rehearse'), again, shared: (folder) => shared(folder, more, process.argv[5]),
   // (What a double click opens on a Mac.)
   open: (folder) => begin(folder, setup(folder).all.find((one) => one.name === more)) };
 if (!steps[step] || !where) {

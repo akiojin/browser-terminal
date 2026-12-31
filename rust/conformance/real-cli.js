@@ -40,6 +40,9 @@ async function shows(page, word) {
 
 // How often the server said that output is lost.
 let lost = 0;
+// Whether a row of the terminal was clicked: it has the keyboard then, and a
+// click in its middle would open or close another.
+let clicked = false;
 
 const steps = {
   async sees(page, { words }) {
@@ -70,6 +73,7 @@ const steps = {
           return { x: box.left + (parseFloat(style.paddingLeft) || 0) + (x + 0.5) * charW, y: box.top + (parseFloat(style.paddingTop) || 0) + (y + 0.5) * lineH };
         }, [row, column]);
         await page.mouse.click(at.x, at.y);
+        clicked = true;
       },
       key: (name) => page.keyboard.press(name),
       async wheel(way) { await page.hover('#termwrap'); await page.mouse.wheel(0, way * 200); },
@@ -77,7 +81,7 @@ const steps = {
     }, words);
   },
   async type(page, { text }) {
-    await page.click('#termwrap');
+    if (!clicked) await page.click('#termwrap');
     await page.keyboard.type(text, { delay: 5 });
     // (A CLI takes an Enter that comes with the text for a line break.)
     await sleep(500);
