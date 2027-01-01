@@ -138,11 +138,15 @@ impl Doubt {
 enum Parsing {
     Ground,
     Esc,
-    Charset(usize),
-    Hash,
-    /// An escape string; it ends with BEL or ESC \.
+    /// ESC and an intermediate (`ESC (`, `ESC #`), the first one; whether
+    /// there are more.
+    Inter(char, bool),
+    /// An OSC. It says something only when BEL or ST ends it (BT-009 FR-54).
+    Osc,
+    /// The ESC that ended it: that of an ST, or of what cut it off?
+    OscEsc,
+    /// A DCS, SOS, PM or APC, which mean nothing: ESC, CAN and SUB end them.
     Str,
-    StrEsc,
     Csi,
 }
 
@@ -160,8 +164,6 @@ pub struct Follower {
     at: u64,
     safe: u64,
     parsing: Parsing,
-    /// OSC, and not one of the other strings, which mean nothing.
-    osc: bool,
     text: String,
     units: usize,
     over: bool,
@@ -226,7 +228,6 @@ impl Follower {
             at,
             safe: at,
             parsing: Parsing::Ground,
-            osc: false,
             text: String::new(),
             units: 0,
             over: false,
@@ -373,17 +374,15 @@ impl Follower {
                         self.over = false;
                         Parsing::Csi
                     }
-                    ']' | 'P' | 'X' | '^' | '_' => {
+                    ']' => {
                         self.text.clear();
                         self.units = 0;
                         self.over = false;
-                        self.osc = c == ']';
-                        Parsing::Str
+                        Parsing::Osc
                     }
-                    '(' => Parsing::Charset(0),
-                    ')' => Parsing::Charset(1),
-                    '#' => Parsing::Hash,
-                    '\u{1b}' => Parsing::Esc,
+                    'P' | 'X' | '^' | '_' => Parsing::Str,
+                    ' '..='/' => Parsing::Inter(c, false),
+                    '\0'..='\u{1f}' | '\u{7f}'.. => self.inside(c),
                     'c' => {
                         self.reset();
                         Parsing::Ground
@@ -394,30 +393,42 @@ impl Follower {
                     }
                 }
             }
-            Parsing::Charset(g) => {
-                self.screen.pen.charsets[g] = c == '0';
-                self.parsing = Parsing::Ground;
-            }
-            Parsing::Hash => {
-                if c == '8' {
-                    self.screen.align();
-                }
-                self.parsing = Parsing::Ground;
-            }
-            Parsing::Str => match c {
-                '\u{7}' => self.end_string(),
-                '\u{1b}' => self.parsing = Parsing::StrEsc,
-                _ if self.units < STRING_MAX => {
-                    if self.osc {
-                        self.text.push(c);
+            Parsing::Inter(first, more) => match c {
+                ' '..='/' => self.parsing = Parsing::Inter(first, true),
+                '0'..='~' => {
+                    match first {
+                        // (A set named by two characters is none that is drawn.)
+                        '(' => self.screen.pen.charsets[0] = c == '0' && !more,
+                        ')' => self.screen.pen.charsets[1] = c == '0' && !more,
+                        '#' if c == '8' && !more => self.screen.align(),
+                        _ => {}
                     }
+                    self.parsing = Parsing::Ground;
+                }
+                _ => self.parsing = self.inside(c),
+            },
+            Parsing::Osc => match c {
+                '\u{7}' => self.end_osc(),
+                '\u{18}' | '\u{1a}' => self.parsing = Parsing::Ground,
+                '\u{1b}' => self.parsing = Parsing::OscEsc,
+                _ if self.units < STRING_MAX => {
+                    self.text.push(c);
                     self.units += c.len_utf16();
                 }
                 _ => self.over = true,
             },
-            Parsing::StrEsc => match c {
-                '\\' => self.end_string(),
-                _ => self.parsing = Parsing::Str,
+            Parsing::OscEsc => match c {
+                '\\' => self.end_osc(),
+                '\u{1b}' => {}
+                // It was cut off, and the ESC begins something else.
+                _ => {
+                    self.parsing = Parsing::Esc;
+                    self.char(c);
+                }
+            },
+            Parsing::Str => match c {
+                '\u{1b}' | '\u{18}' | '\u{1a}' => self.parsing = self.inside(c),
+                _ => {}
             },
             Parsing::Csi => match c {
                 '\u{40}'..='\u{7e}' => {
@@ -432,16 +443,22 @@ impl Follower {
                 '\u{30}'..='\u{3f}' if self.text.len() < PARAMS_MAX => self.text.push(c),
                 '\u{30}'..='\u{3f}' => self.over = true,
                 '\u{20}'..='\u{2f}' if self.inter.len() < 4 => self.inter.push(c),
-                '\u{1b}' => self.parsing = Parsing::Esc,
-                _ => {}
+                _ => self.parsing = self.inside(c),
             },
         }
     }
-    fn end_string(&mut self) {
-        self.parsing = Parsing::Ground;
-        if self.osc {
-            self.screen.osc(&self.text, self.over);
+    /// What goes on after a character inside a sequence that is no part of
+    /// it: ESC begins another one, CAN and SUB cancel it, the rest is passed over.
+    fn inside(&self, c: char) -> Parsing {
+        match c {
+            '\u{1b}' => Parsing::Esc,
+            '\u{18}' | '\u{1a}' => Parsing::Ground,
+            _ => self.parsing,
         }
+    }
+    fn end_osc(&mut self) {
+        self.parsing = Parsing::Ground;
+        self.screen.osc(&self.text, self.over);
     }
 }
 
