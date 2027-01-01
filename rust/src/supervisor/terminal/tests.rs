@@ -233,6 +233,34 @@ fn a_sequence_may_be_cut_anywhere() {
     }
 }
 
+/// How a sequence ends, and how it is cut off (BT-009 FR-54): the inputs the
+/// page and the server's other readers are held to (`tests/sequence_ends.rs`).
+#[test]
+fn a_sequence_ends_where_it_ends_on_the_page() {
+    #[derive(Deserialize)]
+    struct Ends {
+        name: String,
+        text: String,
+        row: String,
+    }
+    let inputs: Vec<Ends> =
+        serde_json::from_str(include_str!("../../../../tests/sequence-ends.json")).unwrap();
+    assert!(inputs.len() >= 20);
+    for Ends { name, text, row } in inputs {
+        let mut shown = Follower::new(20, 3);
+        shown.feed(row.as_bytes());
+        let shown = serde_json::to_value(shown.state().unwrap().1).unwrap();
+        for cut in 0..=text.len() {
+            let mut f = Follower::new(20, 3);
+            f.feed(&text.as_bytes()[..cut]);
+            f.feed(&text.as_bytes()[cut..]);
+            assert_eq!(f.safe(), text.len() as u64, "{name}: nothing is open");
+            let state = serde_json::to_value(f.state().unwrap().1).unwrap();
+            assert_eq!(state["main"], shown["main"], "{name}, cut at {cut}");
+        }
+    }
+}
+
 #[test]
 fn every_final_byte_does_what_it_does_on_the_page() {
     let start =

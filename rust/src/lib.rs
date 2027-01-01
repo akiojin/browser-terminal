@@ -25,7 +25,9 @@
 //! * [`preview`] — the last lines of a past session, for the list of them
 //! * [`stages`] — how long the stages of the first read take (opt-in)
 //! * [`outbox`] — one client's outgoing queue: memory first, then a file
-//! * [`osc7`] — working-directory reports from the shell
+//! * [`readers`] — what is read out of a session's output as it goes by:
+//!   the bell, the title, the working directory, the shell's commands
+//! * [`osc7`] — what a working-directory report says
 //! * [`install`] — how this process was launched, the launch probe, and
 //!   the housekeeping the fixed launcher leaves to the product
 //! * [`launcher_swap`] — replacing the launcher's entry binaries
@@ -40,7 +42,6 @@
 pub mod applog;
 pub mod audit;
 pub mod autostart;
-pub mod bell;
 pub mod bundle;
 pub mod commands;
 pub mod config;
@@ -62,6 +63,7 @@ pub mod plain;
 pub mod preview;
 pub mod profiles;
 pub mod pty;
+pub mod readers;
 pub mod restore;
 pub mod scrollback;
 pub mod split;

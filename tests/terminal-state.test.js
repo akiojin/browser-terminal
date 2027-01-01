@@ -32,7 +32,7 @@ const PAGE = ("scrollback scrollbackLimit termFg termBg bells syncClosed lastCel
   "histBroken histOldest fed whole rowVer replayGuard onResponse onClipboard onImageRefused onCellSize " +
   "printed escapes").split(" ");
 // Where a sequence stands. The state is taken where none is begun.
-const PARSER = "state escBuf csiPrefix csiInter oscBuf oscKind oscMax oscOver".split(" ");
+const PARSER = "state escBuf csiPrefix csiInter oscBuf oscMax oscOver".split(" ");
 
 function dump(t) {
   assert.strictEqual(t.state, "ground");
@@ -126,7 +126,11 @@ function randomCase(seed, images) {
         const box = images && r(2) ? [pick(["auto", "3", "9px", "50%", ""]), pick(["auto", "2", "20px", "30%", ""]), pick(["1", "0"])] : [cell(), cell(), "0"];
         return E + "]7373;bt;image;" + [1 + r(9), 1 + r(90), 1 + r(90), ...box, r(2)].join(";") + "\x07";
       }
-      case 20: return pick([E + "[>4;1m", E + "[>1u", E + "[<u", E + "[?u", E + "[!p", E + "[?2026$p", E + "P1$r0m" + E + "\\", E + "_G" + E + "\\", E + "[1\x07;2H", E + "[2" + E + "[H", E + "c"]);
+      case 20:
+        // (Only where the cases are not kept: how strings and sequences are cut off, BT-009 FR-54.)
+        if (images && r(2)) return pick([E + "]0;t", E + "]8;;https://a.example/x", E + "]133;A", E + "Pq", E + "X", E + "^", E + "_x", E, E + "[3", E + "[?25", E + "(", E + ")", E + "#", E + "%", E + "(%"]) +
+          pick(["\x07", "\x18", "\x1a", E, E + E + "\\", E + "\\", E + "[31m", E + "]8;;\x07", E + "(0", "\u65e5", "\u009c", "\r", "0", "8", ""]);
+        return pick([E + "[>4;1m", E + "[>1u", E + "[<u", E + "[?u", E + "[!p", E + "[?2026$p", E + "P1$r0m" + E + "\\", E + "_G" + E + "\\", E + "[1\x07;2H", E + "[2" + E + "[H", E + "c"]);
       case 21: return E + "[1;1H" + pick(["", "x"]);
       case 22: return pick(["wide wide wide 漢字 text ", "0123456789abcdefghij"]);
       default: return { hex: pick(["c3", "e3", "e381", "f09f98", "ff", "80", "c328", "e381c3a9", "eda080", "f48fbfbf", "c0af"]) };
@@ -235,7 +239,7 @@ const NAMED = {
   "intermediates and prefixes": [[10, 3], ["ab" + E + "[?2J" + E + "[1$r" + E + "[!p" + E + "[>1s" + E + "[2;2H" + E + "[?1s" + E + "[1;1H" + E + "[<u" + E + "[uX"]],
   "numbers that are large, missing, with colons": [[10, 4], [E + "[99999999999;99999999999H" + E + "[;3Hx" + E + "[4:3ma" + E + "[38:5:1mb" + E + "[9999999999Dc"]],
   "a reset": [[10, 3], [E + "[?1049h" + E + "[?1000h" + E + "[2;3r" + E + "[31mx" + E + "cy"]],
-  "what does not end a string": [[20, 2], ["a" + E + "]0;t\x18\x1a\r\n\u009cb" + E + "\x18c" + E + E + "\\d" + E + "[31me\x07f" + E + "Px\x18" + E + E + "\\g" + E + "\\h"]],
+  "what ends a string, and what does not": [[20, 2], ["a" + E + "]0;t\x18\x1a\r\n\u009cb" + E + "\x18c" + E + E + "\\d" + E + "[31me\x07f" + E + "Px\x18" + E + E + "\\g" + E + "\\h"]],
   "what ends a sequence, and what does not": [[20, 2], ["a" + E + "[1\x18\x1a2mb" + E + "\x18c" + E + "[3\u009b4md" + E + "[あ1mf"]],
   // another size
   "narrower: long lines fold": [[20, 4], ["a line that is longer\r\nあいうえおかきくけこ\r\n$ ", [9, 4]]],

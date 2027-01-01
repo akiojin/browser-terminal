@@ -487,11 +487,12 @@ impl Core {
             }
         }
         let cap = self.cfg.scrollback_cap;
-        if let Some(cwd) = session.osc7.feed(&bytes) {
+        let read = session.readers.feed(&bytes);
+        if let Some(cwd) = read.cwd {
             session.cwd = cwd;
             session.cwd_tracked = true;
         }
-        session.title = session.titles.feed(&bytes).unwrap_or_default();
+        session.title = read.title.unwrap_or_default();
         if let Some((terminal, start, behind)) = recorded {
             let end = (base + bytes.len()) as u64;
             // What was printed before this program began says nothing of its
@@ -500,8 +501,7 @@ impl Core {
                 Ok(terminal) => terminal.about.title.clone(),
                 Err(_) => {
                     let own = (start as usize).saturating_sub(base).min(bytes.len());
-                    let title = TitleTracker::default().feed(&bytes[own..]);
-                    title.unwrap_or_default()
+                    Readers::default().feed(&bytes[own..]).title.unwrap_or_default()
                 }
             };
             let recent = &bytes[bytes.len().saturating_sub(follow::RECENT)..];
@@ -514,8 +514,6 @@ impl Core {
             terminal.behind = behind;
             session.terminal = Some(terminal);
         }
-        session.commands.feed(&bytes);
-        session.bells.feed(&bytes);
         session.scrollback = History::continued(&bytes, base, cap);
         // (What is asked by a sequence that is still open is asked when the
         // rest of it comes: that is new, and nobody has answered it.)
