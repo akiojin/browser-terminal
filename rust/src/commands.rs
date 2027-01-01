@@ -3,6 +3,9 @@
 //! starts), `B` (what is typed starts), `C` (the command runs) and
 //! `D[;code]` (it ended, with that exit code).
 //!
+//! The marks and the text between them are found in the output by
+//! [`crate::readers`].
+//!
 //! A shell says these only when it is set up to (the README shows how);
 //! of one that is not, nothing is known here.
 
@@ -14,8 +17,6 @@ pub const MAX_COMMANDS: usize = 100;
 pub const MAX_COMMAND_BYTES: usize = 4 * 1024;
 /// The most kept of a command's output, in bytes (its end).
 pub const MAX_OUTPUT_BYTES: usize = 64 * 1024;
-/// As much of an OSC as is read to know whether it is one of ours.
-const MAX_OSC: usize = 64;
 
 /// One command, as `/api/commands` gives it (field order is the wire order).
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -39,26 +40,9 @@ struct Entry {
     truncated: bool,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
-enum State {
-    #[default]
-    Ground,
-    Esc,
-    /// After `ESC (`, `ESC )` or `ESC #`: the next byte is theirs.
-    EscOne,
-    Csi,
-    Osc,
-    OscEsc,
-    /// DCS, SOS, PM, APC: to their end.
-    Str,
-    StrEsc,
-}
-
 /// One session's commands.
 #[derive(Debug, Default)]
 pub struct Commands {
-    state: State,
-    osc: Vec<u8>,
     /// A mark was seen: the shell is set up.
     integrated: bool,
     /// What is typed since `B` (no `C` yet).
@@ -87,85 +71,18 @@ impl Commands {
         self.integrated
     }
 
-    /// Take in a chunk of the shell's output.
-    pub fn feed(&mut self, data: &[u8]) {
-        for &b in data {
-            self.state = match (self.state, b) {
-                (State::Ground, 0x1b) => State::Esc,
-                (State::Ground, _) => {
-                    self.text(b);
-                    State::Ground
-                }
-                (State::Esc, b'[') => State::Csi,
-                (State::Esc, b']') => {
-                    self.osc.clear();
-                    State::Osc
-                }
-                (State::Esc, b'P' | b'X' | b'^' | b'_') => State::Str,
-                (State::Esc, b'(' | b')' | b'#') => State::EscOne,
-                (State::Esc, 0x1b) => State::Esc,
-                (State::Esc, _) => State::Ground,
-                (State::EscOne, _) => State::Ground,
-                (State::Csi, 0x40..=0x7e) => {
-                    // The cursor is put somewhere while a line is typed: the
-                    // screen is drawn again (a Windows console does so when
-                    // its size changes), and what was read so far is that
-                    // drawing — the prompt, empty rows — not what is typed.
-                    // What is typed is what follows.
-                    if matches!(b, b'H' | b'f') {
-                        if let Some(typed) = &mut self.typing {
-                            typed.clear();
-                        }
-                    }
-                    State::Ground
-                }
-                (State::Csi, 0x1b) => State::Esc,
-                (State::Csi, _) => State::Csi,
-                (State::Osc, 0x07) => {
-                    self.mark();
-                    State::Ground
-                }
-                (State::Osc, 0x1b) => State::OscEsc,
-                (State::Osc, _) => {
-                    if self.osc.len() < MAX_OSC {
-                        self.osc.push(b);
-                    }
-                    State::Osc
-                }
-                (State::OscEsc, b'\\') => {
-                    self.mark();
-                    State::Ground
-                }
-                // (Anything else after ESC ends the string without a mark.)
-                (State::OscEsc, b'[') => State::Csi,
-                (State::OscEsc, b']') => {
-                    self.osc.clear();
-                    State::Osc
-                }
-                (State::OscEsc, _) => State::Ground,
-                (State::Str, 0x1b) => State::StrEsc,
-                (State::Str, _) => State::Str,
-                (State::StrEsc, b'\\') => State::Ground,
-                (State::StrEsc, 0x1b) => State::StrEsc,
-                (State::StrEsc, _) => State::Str,
-            };
-        }
-    }
-
-    /// A byte of text (not of a control sequence).
-    fn text(&mut self, b: u8) {
-        // (Of the control characters, the ends of lines and the tab are text.)
-        if b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t') || b == 0x7f {
-            return;
-        }
+    /// Text of the output, as it was written: characters, the ends of
+    /// lines and tabs — no other control character, and nothing of a
+    /// control sequence.
+    pub(crate) fn text(&mut self, text: &[u8]) {
         if let Some(typed) = &mut self.typing {
             // (Past the limit the first line is over: the rest may be output.)
             if typed.len() < MAX_COMMAND_BYTES + MAX_OUTPUT_BYTES {
-                typed.push(b);
+                typed.extend_from_slice(text);
             }
         } else if self.running {
             if let Some(entry) = self.list.back_mut() {
-                entry.output.push(b);
+                entry.output.extend_from_slice(text);
                 if entry.output.len() > MAX_OUTPUT_BYTES * 2 {
                     cut_start(&mut entry.output);
                     entry.truncated = true;
@@ -174,33 +91,41 @@ impl Commands {
         }
     }
 
-    /// The OSC that just ended, if it is one of the marks.
-    fn mark(&mut self) {
-        let Some(rest) = self.osc.strip_prefix(b"133;") else { return };
-        let (kind, params) = match rest.split_first() {
-            Some((kind, params)) if params.first().is_none_or(|b| *b == b';') => (*kind, params.get(1..).unwrap_or(&[])),
-            _ => return,
-        };
-        match kind {
-            b'A' => {
+    /// The cursor is put somewhere (`CSI H`, `CSI f`). While a line is
+    /// typed, that is the screen drawn again (a Windows console does so
+    /// when its size changes), and what was read so far is that drawing —
+    /// the prompt, empty rows — not what is typed. What is typed is what
+    /// follows.
+    pub(crate) fn cursor_placed(&mut self) {
+        if let Some(typed) = &mut self.typing {
+            typed.clear();
+        }
+    }
+
+    /// An `OSC 133`: the fields after the number. What is not a mark
+    /// changes nothing.
+    pub(crate) fn mark(&mut self, fields: &[&[u8]]) {
+        let Some((kind, params)) = fields.split_first() else { return };
+        match *kind {
+            b"A" => {
                 // A prompt: what ran is over (a shell may say no D), and
                 // what was typed and never run is dropped.
                 self.end(None);
                 self.typing = None;
             }
-            b'B' => {
+            b"B" => {
                 self.end(None);
                 self.typing = Some(Vec::new());
             }
-            b'C' => {
+            b"C" => {
                 self.end(None);
                 let mut command = self.typing.take().unwrap_or_default();
                 command.truncate(MAX_COMMAND_BYTES);
                 self.push(Entry { command: trimmed(&command).to_vec(), ..Entry::default() });
                 self.running = true;
             }
-            b'D' => {
-                let code = params.split(|b| *b == b';').next().and_then(|p| std::str::from_utf8(p).ok()).and_then(|p| p.parse::<i64>().ok());
+            b"D" => {
+                let code = params.first().and_then(|p| std::str::from_utf8(p).ok()).and_then(|p| p.parse::<i64>().ok());
                 if self.running {
                     self.end(code);
                 } else if let Some(typed) = self.typing.take() {
@@ -251,8 +176,6 @@ impl Commands {
     pub fn shell_restarted(&mut self) {
         self.end(None);
         self.typing = None;
-        self.state = State::Ground;
-        self.osc.clear();
     }
 
     /// The commands numbered above `since`, oldest first; the last one may
@@ -300,29 +223,30 @@ fn cut_start(bytes: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::readers::Readers;
 
-    fn fed(chunks: &[&[u8]]) -> Commands {
-        let mut c = Commands::default();
+    fn fed(chunks: &[&[u8]]) -> Readers {
+        let mut c = Readers::default();
         for chunk in chunks {
             c.feed(chunk);
         }
         c
     }
 
-    fn brief(c: &Commands) -> Vec<(u64, &'static str, Option<i64>, String, String)> {
-        c.view(0).into_iter().map(|v| (v.n, v.state, v.exit, v.command, v.output)).collect()
+    fn brief(c: &Readers) -> Vec<(u64, &'static str, Option<i64>, String, String)> {
+        c.commands.view(0).into_iter().map(|v| (v.n, v.state, v.exit, v.command, v.output)).collect()
     }
 
     #[test]
     fn the_marks_of_a_shell_give_its_commands_with_their_exit_codes() {
-        let mut c = Commands::default();
-        assert!(!c.integrated());
+        let mut c = Readers::default();
+        assert!(!c.commands.integrated());
         assert_eq!(brief(&c), []);
         c.feed(b"banner\r\n");
-        assert!(!c.integrated(), "text is no mark");
+        assert!(!c.commands.integrated(), "text is no mark");
         // A prompt, with the colours a prompt has.
         c.feed(b"\x1b]133;A\x07\x1b[32m$ \x1b[0m\x1b]133;B\x07");
-        assert!(c.integrated());
+        assert!(c.commands.integrated());
         assert_eq!(brief(&c), [(1, "typing", None, String::new(), String::new())]);
         c.feed(b"echo \x1b[1mhi\x1b[0m");
         assert_eq!(brief(&c), [(1, "typing", None, "echo hi".to_string(), String::new())]);
@@ -338,8 +262,8 @@ mod tests {
             [(1, "done", Some(0), "echo hi".to_string(), "hi\r\n".to_string()), (2, "done", Some(1), "false".to_string(), String::new())]
         );
         // Only what is newer than what the caller has.
-        assert_eq!(c.view(1).iter().map(|v| v.n).collect::<Vec<_>>(), [2]);
-        assert_eq!(c.view(2), []);
+        assert_eq!(c.commands.view(1).iter().map(|v| v.n).collect::<Vec<_>>(), [2]);
+        assert_eq!(c.commands.view(2), []);
         // The text of the prompt is nobody's.
         c.feed(b"\x1b]133;A\x07prompt> ");
         assert_eq!(brief(&c).len(), 2);
@@ -356,7 +280,7 @@ mod tests {
         assert_eq!(brief(&c), [(1, "done", Some(-3), String::new(), String::new())]);
         // What is not a mark: another OSC, 133 with no letter, a letter with more to it, 1337.
         let c = fed(&[b"\x1b]133\x07\x1b]133;\x07\x1b]133;CD\x07\x1b]1337;C\x07\x1b]133;Z\x07\x1b]7;file://h/p\x07x"]);
-        assert!(!c.integrated());
+        assert!(!c.commands.integrated());
         assert_eq!(brief(&c), []);
     }
 
@@ -376,7 +300,7 @@ mod tests {
         assert_eq!(brief(&c), [(1, "done", None, "a".to_string(), "out".to_string()), (2, "running", None, "b".to_string(), String::new())]);
         // A D with nothing before it (the first prompt of a shell) is no command.
         let c = fed(&[b"\x1b]133;D;0\x07"]);
-        assert!(c.integrated());
+        assert!(c.commands.integrated());
         assert_eq!(brief(&c), []);
     }
 
@@ -394,11 +318,11 @@ mod tests {
 
     #[test]
     fn only_so_many_commands_and_so_much_of_each_are_kept() {
-        let mut c = Commands::default();
+        let mut c = Readers::default();
         for i in 0..(MAX_COMMANDS + 5) {
             c.feed(format!("\x1b]133;B\x07c{i}\r\n\x1b]133;C\x07\x1b]133;D;0\x07").as_bytes());
         }
-        let view = c.view(0);
+        let view = c.commands.view(0);
         assert_eq!(view.len(), MAX_COMMANDS);
         assert_eq!((view[0].n, view[0].command.as_str()), (6, "c5"), "the numbers are not given again");
         assert_eq!(view.last().unwrap().n, (MAX_COMMANDS + 5) as u64);
@@ -407,18 +331,18 @@ mod tests {
         let filler = "あ".repeat(MAX_OUTPUT_BYTES);
         c.feed(filler.as_bytes());
         c.feed(b"the end");
-        let running = &c.view(0)[0];
+        let running = &c.commands.view(0)[0];
         assert!(running.truncated && running.output.len() <= MAX_OUTPUT_BYTES && running.output.ends_with("あthe end"));
         assert!(!running.output.contains('\u{fffd}'));
         c.feed(b"\x1b]133;D;0\x07");
-        let done = &c.view(0)[0];
+        let done = &c.commands.view(0)[0];
         assert!(done.truncated && done.output.len() <= MAX_OUTPUT_BYTES && done.output.ends_with("the end") && !done.output.starts_with("start"));
         // What was typed: its start.
         let mut c = fed(&[b"\x1b]133;B\x07"]);
         c.feed("x".repeat(MAX_COMMAND_BYTES + 100).as_bytes());
-        assert_eq!(c.view(0)[0].command.len(), MAX_COMMAND_BYTES);
+        assert_eq!(c.commands.view(0)[0].command.len(), MAX_COMMAND_BYTES);
         c.feed(b"\r\n\x1b]133;C\x07\x1b]133;D\x07");
-        assert_eq!(c.view(0)[0].command.len(), MAX_COMMAND_BYTES);
+        assert_eq!(c.commands.view(0)[0].command.len(), MAX_COMMAND_BYTES);
     }
 
     #[test]

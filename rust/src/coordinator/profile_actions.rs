@@ -187,11 +187,8 @@ impl Core {
         session.alive = true;
         session.held = None;
         session.away.clear();
-        session.osc7 = Osc7Tracker::default();
-        session.titles = TitleTracker::default();
+        session.readers.shell_restarted();
         session.title.clear();
-        session.bells = BellTracker::default();
-        session.commands.shell_restarted();
         session.shell_starts();
         session.images.restart();
         session.sized(INITIAL_COLS, INITIAL_ROWS);

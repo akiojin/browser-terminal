@@ -55,6 +55,9 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }
+# Reads the control sequences in a shell's output (src/readers.rs). Without
+# `std`, on purpose: with it, a string that never ends is kept without a limit.
+vte = { version = "0.15", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
