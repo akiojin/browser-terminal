@@ -161,7 +161,8 @@ directly. Humans can of course use it as a plain browser terminal too.
   restarts, updates itself or crashes. The page comes back to the same
   tabs, and what the programs printed meanwhile is there. **Quit** in the
   tray menu, a sign-out and a shutdown still end them; the tabs come back
-  with a fresh shell. A new install does this from the first tab (after a
+  with a fresh shell. (Windows may have ended bt and the programs already
+  when you cancel a sign-out or a shutdown halfway: open bt again then.) A new install does this from the first tab (after a
   switch from the Node version, from the first tab opened then). Coming
   from v0.5.6 or older, the programs still end at that update and at the
   one after it. To run the installer again over an existing bt, choose
