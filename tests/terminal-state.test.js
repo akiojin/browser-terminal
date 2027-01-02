@@ -241,6 +241,9 @@ const NAMED = {
   "a reset": [[10, 3], [E + "[?1049h" + E + "[?1000h" + E + "[2;3r" + E + "[31mx" + E + "cy"]],
   "what ends a string, and what does not": [[20, 2], ["a" + E + "]0;t\x18\x1a\r\n\u009cb" + E + "\x18c" + E + E + "\\d" + E + "[31me\x07f" + E + "Px\x18" + E + E + "\\g" + E + "\\h"]],
   "what ends a sequence, and what does not": [[20, 2], ["a" + E + "[1\x18\x1a2mb" + E + "\x18c" + E + "[3\u009b4md" + E + "[あ1mf"]],
+  "a link that is cut off is none": [[20, 2], ["a" + E + "]8;;https://example.com/a\x18b" + E + "]8;;https://example.com/b" + E + "[1mc" + E + "]8;;https://example.com/c" + E + E + "\\d"]],
+  "an intermediate, and what it goes on to": [[20, 2], ["a" + E + "%Gb" + E + " Fc" + E + "(%0q" + E + "(0q" + E + "(\x18q" + E + ")" + E + "[1mq" + E + "(Bq" + E + "##8"]],
+  "what is no end of a string that means nothing": [[20, 2], ["a" + E + "P\x07b\x18c" + E + "_d" + E + "[1me" + E + "^f" + E + "]133;A\x07g" + E + "Xh\x1ai"]],
   // another size
   "narrower: long lines fold": [[20, 4], ["a line that is longer\r\nあいうえおかきくけこ\r\n$ ", [9, 4]]],
   "narrower and wider again": [[20, 4], ["a line that is longer\r\n$ ls", [7, 4], [20, 4]]],
