@@ -20,7 +20,7 @@ impl Rng {
 /// What can be read, in order: ASCII letters printed, '|' where another program begins.
 #[derive(Clone, Default)]
 struct Vis {
-    st: u8, // 0 ground 1 esc 2 csi 3 str 4 str-esc
+    st: u8, // 0 ground 1 esc 2 csi 3 osc 4 another string
     out: String,
 }
 impl Vis {
@@ -34,17 +34,17 @@ impl Vis {
                 }
                 (0, _) => 0,
                 (1, b'[') => 2,
-                (1, b']' | b'P' | b'X' | b'^' | b'_') => 3,
+                (1, b']') => 3,
+                (1, b'P' | b'X' | b'^' | b'_') => 4,
                 (1, 0x1b) => 1,
                 (1, _) => 0,
                 (2, 0x40..=0x7e) => 0,
                 (2, 0x1b) => 1,
                 (2, _) => 2,
-                (3, 7) => 0,
-                (3, 0x1b) => 4,
-                (3, _) => 3,
-                (_, b'\\') => 0,
-                _ => 3,
+                // (BT-009 FR-54.)
+                (3, 7) | (3.., 0x18 | 0x1a) => 0,
+                (3.., 0x1b) => 1,
+                (string, _) => string,
             }
         }
     }
